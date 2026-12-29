@@ -19,4 +19,10 @@ Apple M3 Max, arm64 macOS 27.2.1, Python 3.14.4, Zig 0.17.1, Lean 4.35.0. The te
 
 With seven samples the p95 is the maximum. This is a smoke measurement. It does not establish a 150 ms edit budget, a subsecond check, a speedup from summaries, performance against direct Zig or the proposed 40-function gate.
 
-No registry publication or prior version exists. Upgrade and post-release rehearsals are inapplicable. Independent fresh-agent onboarding is blocked for this development snapshot. No release-readiness claim is made.
+## Independent onboarding
+
+**Passed unaided on 29 December 2026.** An independent agent followed the [README at the tested revision](https://github.com/roninjin10/zag/blob/e3ca6bf88952490ee2138696ce5031d43ec77b50/README.md) from a fresh clone with empty build caches, the tools listed above and no private project hints. The agent bypassed a host Git rule that rewrote SSH URLs to HTTPS for the clone process only and selected the documented prerequisites on `PATH`.
+
+The starter printed `Hello, Zag!`. The first check took 2.76 seconds and reported `kernel replay accepted 5`. The gated object linked and ran, and the receipt recheck passed. Adding the documented `Cost.lean` policy without compiler changes raised the replay count to six. The gated object and the ordinary objects built before and after the policy change were byte-identical, all with SHA-256 `27d5f6d9571599ae6bb503536db5cf775f9c7af3fe35221fff5fe252727ebfad`.
+
+The rehearsal excluded the optional patched compiler rebuild. No registry publication or prior version exists. Upgrade and post-release rehearsals are inapplicable. No release-readiness claim is made.
