@@ -1,0 +1,30 @@
+extern "c" fn puts(s: [*:0]const u8) c_int;
+
+export fn copy(dst: [*]u8, src: [*]const u8, n: usize) void {
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        dst[i] = src[i];
+    }
+}
+
+export fn plus(a: u32, b: u32) u32 {
+    return a +% b;
+}
+
+export fn main() c_int {
+    const greeting = comptime "Hello, " ++ "Zag!";
+    var out: [greeting.len:0]u8 = undefined;
+    copy(&out, greeting, greeting.len);
+    out[greeting.len] = 0;
+    _ = puts(&out);
+    return if (plus(0xffffffff, 2) == 1) 0 else 1;
+}
+
+proof use "Arithmetic.lean";
+proof Arithmetic.wrap(plus) by exact Arithmetic.wrap_ok;
+proof Arithmetic.leaf(plus, @text(plus)) by exact Arithmetic.leaf_ok;
+proof use "Copy.lean";
+proof Copy.Summary(copy) by exact Copy.summary;
+proof Copy.Framed(copy) by exact Copy.framed;
+proof use "Meter.lean";
+proof Meter.Exact(copy) by count_traffic;

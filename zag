@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+"""Zag bootstrap driver. No package manager or proof dependencies on the runtime path."""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+from compiler.capture import reflect, text_words, require
+
+ROOT = Path(__file__).resolve().parent
+LIB = ROOT / "lib"
+ZIG = (ROOT / ".zigversion").read_text().strip()
+LEAN = (ROOT / "lean-toolchain").read_text().strip()
+TARGET = "aarch64-macos.15.0...15.0"
+FLAGS = ["-O", "ReleaseFast", "-fllvm", "-fstrip", "-fomit-frame-pointer",
+         "-target", TARGET, "-mcpu", "baseline"]
+IDENT = r"[A-Za-z][A-Za-z0-9_]*"
+USE = re.compile(r'proof use "([A-Za-z0-9_./-]+\.lean)";')
+REQUEST = re.compile(rf"proof ({IDENT}(?:\.{IDENT})*)\((.+)\) by (.+);")
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def tool(name):
+    found = shutil.which(name)
+    if not found:
+        raise ValueError(f"missing {name} on PATH (see README.md)")
+    # Keep the name of the symlink for elan dispatch.
+    return os.path.abspath(found)
+
+
+def invoke(argv, cwd, **options):
+    return subprocess.run(argv, cwd=cwd, check=True, **options)
+
+
+def split_source(raw):
+    lines = raw.splitlines(keepends=True)
+    i = next((i for i, line in enumerate(lines) if line.startswith(b"proof ")), len(lines))
+    return b"".join(lines[:i]), lines[i:]
+
+
+def claims(lines, parent, ir, obj):
+    libraries, goals, subjects = {}, [], {}
+    for raw in lines:
+        line = raw.decode().strip()
+        if not line or line.startswith("//"):
+            continue
+        if m := USE.fullmatch(line):
+            path = (parent / m[1]).resolve()
+            require(parent in path.parents, "proof imports must stay under the source directory")
+            require(m[1] not in libraries, f"duplicate import {m[1]}")
+            libraries[m[1]] = path.read_bytes()
+            continue
+        m = REQUEST.fullmatch(line)
+        require(m, f"bad proof directive: {line}")
+        prop, names, tactic = m.groups()
+        args = []
+        for arg in map(str.strip, names.split(",")):
+            native = re.fullmatch(rf"@text\(({IDENT})\)", arg)
+            name = native[1] if native else arg
+            require(re.fullmatch(IDENT, name), f"invalid subject {arg}")
+            key = "text_" + name if native else name
+            if native:
+                data = "Zag.Text := ⟨[" + ", ".join(map(hex, text_words(obj, name))) + "]⟩"
+            else:
+                data = "Zag.Fn := " + reflect(ir, name)
+            require(subjects.setdefault(key, data) == data, f"ambiguous subject {key}")
+            args.append("Zag.Subject." + key)
+        goals.append((" ".join([prop] + args), tactic))
+    require(goals, "no proof declarations")
+    return libraries, subjects, goals
+
+
+def assemble(core, libraries, subjects, goals):
+    parts = [core, "\n"]
+    for name, data in subjects.items():
+        parts.append(f"def Zag.Subject.{name} : {data}\n")
+    for name, contents in libraries.items():
+        parts.append(f"\n-- {name}\n{contents.decode()}\n")
+    for i, (statement, tactic) in enumerate(goals):
+        parts.append(f"\ntheorem Zag.checked{i} : {statement} := by {tactic}\n")
+    return "".join(parts).encode()
+
+
+def publish(path, obj):
+    """The only checked artifact publication point. Never replace another build."""
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".zag-", delete=False) as tmp:
+        staging = Path(tmp.name)
+        try:
+            tmp.write(obj)
+            tmp.flush()
+            os.link(staging, path)
+        finally:
+            staging.unlink()
+
+
+def verify(opts, work, source, original, proof, zig, started):
+    obj = (work / "unit.o").read_bytes()
+    ir = (work / "unit.ll").read_bytes()
+    libraries, subjects, goals = claims(proof, source.parent, ir.decode(), obj)
+    core = (LIB / "Core.lean").read_text() + (LIB / "Exec.lean").read_text()
+    script = assemble(core, libraries, subjects, goals)
+    if opts.command == "reflect":
+        sys.stdout.buffer.write(script)
+        return
+    captured = time.monotonic()
+    lean = tool("lean")
+    (work / "lean-toolchain").write_text(LEAN + "\n")
+    env = {k: v for k, v in os.environ.items() if k not in ("LEAN_PATH", "LEAN_SRC_PATH")}
+    version = invoke([lean, "--version"], work, stdout=subprocess.PIPE, env=env).stdout.decode().strip()
+    require(f"version {LEAN.split(':v')[1]}," in version, f"need {LEAN}, got {version}")
+    checker = (LIB / "Replay.lean").read_bytes()
+    record = {
+        "format": "zag/1", "zig": ZIG, "lean": version, "flags": FLAGS,
+        "scope": "logical model of selected pre-optimization LLVM definitions or explicit @text",
+        "source": sha(original), "runtime": sha((work / "unit.zig").read_bytes()),
+        "ir": sha(ir), "object": sha(obj), "proof": sha(script),
+        "libraries": {k: sha(v) for k, v in libraries.items()},
+        "replay": sha(checker), "compiler": sha(Path(zig).read_bytes()),
+        "driver": sha(Path(__file__).read_bytes()),
+        "decoder": sha((ROOT / "compiler/capture.py").read_bytes()),
+        "goals": [statement for statement, _ in goals],
+    }
+    if opts.against:
+        old = json.loads(opts.against.read_text())
+        require(isinstance(old, dict), "bad receipt")
+        changed = sorted(k for k in old.keys() | record.keys() if record.get(k) != old.get(k))
+        require(old == record, "stale receipt: " + ", ".join(changed))
+    print(f"Zig {ZIG} · {TARGET} baseline · ReleaseFast · object {record['object'][:16]}")
+    for statement in record["goals"]:
+        print(f"  goal  {statement}")
+    sys.stdout.flush()
+    (work / "Proof.lean").write_bytes(script)
+    (work / "Replay.lean").write_bytes(checker)
+    common = [lean, "-j2"]
+    invoke(common + ["-DwarningAsError=true", "-o", "Proof.olean", "Proof.lean"],
+           work, env=env, timeout=opts.timeout)
+    elaborated = time.monotonic()
+    invoke(common + ["--run", "Replay.lean"] + record["goals"], work, env=env, timeout=opts.timeout)
+    require(source.read_bytes() == original and
+            all((source.parent / k).read_bytes() == v for k, v in libraries.items()),
+            "stale: input changed during verification")
+    require((work / "unit.o").read_bytes() == obj and (work / "unit.ll").read_bytes() == ir,
+            "build outputs changed during verification")
+    if opts.record:
+        with opts.record.open("x") as out:
+            json.dump(record, out, indent=2)
+            out.write("\n")
+    if opts.emit_object:
+        publish(opts.emit_object, obj)
+        print(f"Emitted {opts.emit_object} · sha256 {record['object']}")
+    print("Checked model claims only. Source validity, callers and backend preservation are open.")
+    print(f"capture {captured-started:.3f}s · elaborate {elaborated-captured:.3f}s · "
+          f"replay {time.monotonic()-elaborated:.3f}s")
+
+
+def main():
+    started = time.monotonic()
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    for name, help_text in [("run", "compile, link and execute"), ("build", "emit executable or object"),
+                            ("reflect", "print the generated Lean program and obligations"),
+                            ("check", "capture, elaborate and replay all requested claims")]:
+        p = sub.add_parser(name, help=help_text)
+        p.add_argument("file", type=Path)
+        if name == "build":
+            p.add_argument("-o", type=Path, required=True)
+            p.add_argument("-c", action="store_true", help="object only")
+        if name == "check":
+            p.add_argument("--emit-object", type=Path, metavar="NEW.o",
+                           help="publish the captured object after successful replay only")
+            p.add_argument("--record", type=Path, help="create a new JSON receipt after replay")
+            p.add_argument("--against", type=Path, help="require a matching receipt and recheck")
+            p.add_argument("--timeout", type=float, default=90, help="seconds per Lean phase")
+    opts = parser.parse_args()
+    source = opts.file.resolve()
+    require(source.suffix == ".zag", "expected a .zag file")
+    if opts.command == "check":
+        for path in (opts.emit_object, opts.record):
+            if path and os.path.lexists(path):
+                raise ValueError(f"{path} already exists and has NOT been checked. Use a fresh output path.")
+        if opts.emit_object and opts.record:
+            require(opts.emit_object.resolve() != opts.record.resolve(), "outputs must be distinct")
+    original = source.read_bytes()
+    runtime, proof = split_source(original)
+    checking = opts.command in ("reflect", "check")
+    zig = tool("zig")
+    with tempfile.TemporaryDirectory(prefix="zag-") as tmp:
+        work = Path(tmp)
+        actual = invoke([zig, "version"], work, stdout=subprocess.PIPE).stdout.decode().strip()
+        require(actual == ZIG, f"need Zig {ZIG}, got {actual}")
+        (work / "unit.zig").write_bytes(runtime)
+        argv = [zig, "build-obj", "unit.zig", "-femit-bin=unit.o"] + FLAGS
+        if checking:
+            argv.append("--verbose-llvm-ir=unit.ll")
+        invoke(argv, work)
+        if checking:
+            verify(opts, work, source, original, proof, zig, started)
+            return
+        output = work / "unit.o"
+        if opts.command == "run" or not opts.c:
+            output = work / "program"
+            invoke([tool("cc"), "unit.o", "-o", output], work)
+        if opts.command == "run":
+            return subprocess.run([output]).returncode
+        require(opts.o.resolve() != source, "output would overwrite source")
+        shutil.copy2(output, opts.o)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except subprocess.TimeoutExpired:
+        sys.exit("zag: unknown (verification timed out)")
+    except subprocess.CalledProcessError as exc:
+        sys.exit(f"zag: {Path(exc.cmd[0]).name} failed ({exc.returncode})")
+    except (ValueError, OSError) as exc:
+        sys.exit(f"zag: {exc}")

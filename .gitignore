@@ -1,0 +1,5 @@
+.zag/
+__pycache__/
+*.olean*
+*.o
+.DS_Store

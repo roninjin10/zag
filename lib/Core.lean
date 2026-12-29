@@ -1,0 +1,52 @@
+import Init
+
+/- Zag 0.1. The captured object is data. Programs need not use the interpreter below. -/
+namespace Zag
+
+inductive Ty where
+  | ptr (readOnly : Bool)
+  | int (bits : Nat)
+  | void
+  deriving Repr, DecidableEq
+
+inductive Operand where
+  | reg (id : Nat)
+  | lit (value : Nat)
+  deriving Repr, DecidableEq
+
+inductive Op where
+  | add | sub | mul | ult | ule | eq | ne
+  deriving Repr, DecidableEq
+
+inductive Inst where
+  | alloc (dst : Nat) (ty : Ty)
+  | load (dst : Nat) (ty : Ty) (addr : Operand)
+  | store (ty : Ty) (value addr : Operand)
+  | offset (dst : Nat) (base index : Operand)
+  | binary (dst : Nat) (op : Op) (bits : Nat) (nuw : Bool) (a b : Operand)
+  deriving Repr, DecidableEq
+
+inductive Exit where
+  | jump (target : Nat)
+  | branch (cond : Operand) (yes no : Nat)
+  | ret (value : Option Operand)
+  deriving Repr, DecidableEq
+
+structure Block where
+  label : Nat
+  body : List Inst
+  exit : Exit
+  deriving Repr, DecidableEq
+
+structure Fn where
+  params : List Ty
+  result : Ty
+  blocks : List Block
+  deriving Repr, DecidableEq
+
+/-- Object words from the named Mach-O text symbol. -/
+structure Text where
+  words : List Nat
+  deriving Repr, DecidableEq
+
+end Zag
