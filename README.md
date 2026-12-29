@@ -27,6 +27,17 @@ cd zag
 
 Expect `Hello, Zag!` and `kernel replay accepted 5`. A nonzero exit means failure. If Zig reports an unknown option or the version check fails, check `which zig` and `zig version` in that shell. No package install, network access or Lean invocation is needed for a runtime build. The repository is private. You need read access to clone it. Only check trusted projects. Zig comptime, Lean tactics and commands run with your user permissions.
 
+## Check post-Sema AIR
+
+The [optional compiler build](docs/compiler.md) applies pinned Zean instrumentation to the Zig 0.17.1 release. With that compiler on PATH, run the following.
+
+```sh
+./zag run examples/air.zag
+./zag check examples/air.zag
+```
+
+Expect five checked claims. Two arithmetic examples compare AIR, unoptimized LLVM IR and the emitted AArch64 words. The byte-copy example proves that its AIR and LLVM models return the same outcome under **every** memory handler at the stated fuel budget. It transfers the frame and access-count results to AIR. A stock compiler cannot satisfy an `@air` request.
+
 ## Gate a build
 
 ```sh
@@ -55,7 +66,7 @@ Use a fresh path per build. The checker stages the captured bytes privately and 
 ./zag reflect examples/hello.zag > "$out/Proof.lean"
 ```
 
-Inspect the generated definitions and goals with `reflect`. Edit `i < n` to `i <= n` in a scratch copy of the examples and run **only** `check` on that mutation. It should fail. Do not execute the out-of-bounds loop. Proof diagnostics use line numbers in the generated file.
+Use `./zag watch examples/hello.zag` to follow source and proof library edits. Each edit invalidates the current result and cancels obsolete checks. Stop with Ctrl-C. Watch performs fresh checks and never publishes objects. Inspect the generated definitions and goals with `reflect`. Edit `i < n` to `i <= n` in a scratch copy of the examples and run **only** `check` on that mutation. It should fail. Do not execute the out-of-bounds loop. Proof diagnostics use line numbers in the generated file.
 
 To add a policy, put this in `examples/Cost.lean` in your working copy.
 

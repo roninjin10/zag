@@ -1,0 +1,35 @@
+export fn plus(a: u32, b: u32) u32 {
+    return a +% b;
+}
+
+export fn pipeline(a: u32, b: u32) u32 {
+    return (a +% b) *% (a -% b);
+}
+
+export fn copy(dst: [*]u8, src: [*]const u8, n: usize) void {
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        dst[i] = src[i];
+    }
+}
+
+extern "c" fn puts(s: [*:0]const u8) c_int;
+export fn main() c_int {
+    if (plus(0xffffffff, 2) != 1 or pipeline(7, 3) != 40) return 1;
+    var dst = [2]u8{ 0, 0 };
+    copy(&dst, "OK", 2);
+    if (dst[0] != 'O' or dst[1] != 'K') return 1;
+    _ = puts("Zag scalar pipeline passed.");
+    return 0;
+}
+
+proof use "Arithmetic.lean";
+proof use "Air.lean";
+proof AirProof.Agrees(@air(plus), plus, @text(plus)) by exact AirProof.agrees;
+proof AirProof.SameResult(@air(pipeline), pipeline, @text(pipeline)) by exact AirProof.pipeline;
+proof use "Copy.lean";
+proof use "Meter.lean";
+proof use "AirCopy.lean";
+proof AirCopy.Agreement(@air(copy), copy) by exact AirCopy.agreement;
+proof Copy.Framed(@air(copy)) by exact Copy.framed_of _ AirCopy.summary;
+proof Meter.Exact(@air(copy)) by exact Meter.ofSummary _ AirCopy.summary;

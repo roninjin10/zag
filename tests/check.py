@@ -6,6 +6,9 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
+import select
+import time
 import subprocess
 import sys
 import tempfile
@@ -89,6 +92,47 @@ class ZagTest(unittest.TestCase):
                 "--emit-object", self.obj, fails="unknown")
         self.assertFalse(self.obj.exists())
 
+    def test_edited_during_replay(self):
+        with subprocess.Popen([ZAG, "check", self.src, "--emit-object", self.obj],
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as child:
+            header = child.stdout.readline()
+            self.assertIn("Zig 0.17.1", header)
+            with (self.tmp / "Copy.lean").open("a") as model:
+                model.write("\n-- superseded\n")
+            output, _ = child.communicate(timeout=90)
+            self.assertNotEqual(0, child.returncode)
+            self.assertIn("input changed", output)
+            self.assertNotIn("kernel replay accepted", output)
+            self.assertFalse(self.obj.exists())
+
+    def test_watch(self):
+        with subprocess.Popen([ZAG, "watch", self.src], stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, bufsize=0) as child:
+            log = bytearray()
+
+            def until(marker):
+                deadline = time.monotonic() + 50
+                while marker not in log:
+                    ready, _, _ = select.select([child.stdout], [], [], max(0, deadline-time.monotonic()))
+                    self.assertTrue(ready, log.decode())
+                    data = os.read(child.stdout.fileno(), 16384)
+                    self.assertTrue(data, log.decode())
+                    log.extend(data)
+
+            try:
+                until(b" pending")
+                model = self.tmp / "Meter.lean"
+                old = model.read_text()
+                model.write_text(old + "\nthis does not elaborate\n")
+                until(b" failed")
+                self.assertNotIn(b"kernel replay accepted", log)
+                model.write_text(old)
+                until(b" checked")
+                self.assertIn(b"kernel replay accepted 5", log)
+            finally:
+                child.send_signal(signal.SIGINT)
+                child.wait(timeout=5)
+
     def test_changed_program(self):
         old = self.src.read_text()
         for before, after in [("i < n", "i <= n"), ("dst[i] = src[i]", "dst[i] = src[i] +% 1"),
@@ -118,6 +162,14 @@ class ZagTest(unittest.TestCase):
                     proof + "\nend Bad\n")
                 command(ZAG, "check", self.src, "--emit-object", self.obj, fails=reason)
                 self.assertFalse(self.obj.exists())
+
+    def test_native_decide_is_not_a_proof(self):
+        self.src.write_text('export fn f(x: u32) u32 { return x; }\nproof use "Bad.lean";\n'
+                            'proof Bad.claim(f) by unfold Bad.claim; native_decide;\n')
+        (self.tmp / "Bad.lean").write_text(
+            "def Bad.claim (p : Zag.Fn) : Prop := p.blocks.length = 1\n")
+        command(ZAG, "check", self.src, "--emit-object", self.obj, fails="axiom")
+        self.assertFalse(self.obj.exists())
 
     def test_observation_policy(self):
         for name, count in [("gas", 2), ("arena", 3)]:

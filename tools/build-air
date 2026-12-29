@@ -1,0 +1,37 @@
+#!/bin/bash
+# Optional Apple Silicon macOS build. Invoke from the Zag root.
+set -euo pipefail
+: "${1:?usage: tools/build-air NEW-DIRECTORY [PINNED-ZEAN-CHECKOUT]}"
+root=$(cd "$(dirname "$0")/.." && pwd)
+pin=68f76f88e57704c54c64f8885fbe44f27fe4019f
+test "$(zig version)" = 0.17.1
+prefix=$(brew --prefix)
+bootstrap=$(dirname "$(command -v zig)")
+test -f "$bootstrap/lib/std/std.zig" || { echo 'Put the extracted Zig release directory on PATH' >&2; exit 1; }
+mkdir "$1"
+build=$(cd "$1" && pwd)
+if test -n "${2:-}"; then
+    zean=$(cd "$2" && pwd)
+else
+    zean="$build/zean"
+    git init -q "$zean"
+    git -C "$zean" fetch --depth 1 https://github.com/okcontract/zean.git "$pin"
+    git -C "$zean" checkout -q --detach FETCH_HEAD
+fi
+cd "$build"
+curl -fSL https://ziglang.org/download/0.17.1/zig-0.17.1.tar.xz -o zig.tar.xz
+echo '1e89bf06610b769a8c77676c6c8d54b093a0db60f4891f2f91014829012f0e24  zig.tar.xz' | shasum -a 256 -c -
+mkdir zig-src
+tar xf zig.tar.xz -C zig-src --strip-components=1 --exclude 'zig-0.17.1/lib'
+ln -s "$bootstrap/lib" zig-src/lib
+python3 "$root/tools/patch.py" zig-src "$zean"
+cmake -S zig-src -B cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DZIG_SHARED_LLVM=ON \
+    "-DCMAKE_PREFIX_PATH=$prefix/opt/llvm@22;$prefix/opt/lld@22"
+cmake --build cmake --target zigcpp --parallel 2
+cd zig-src
+export ZIG_GLOBAL_CACHE_DIR="$build/global-cache" ZIG_LIB_DIR="$PWD/lib"
+zig build -j2 -Doptimize=small -Dstrip=true -Dversion-string=0.17.1 -Denable-llvm \
+    "-Dconfig_h=$build/cmake/config.h" -Dno-lib -Dno-langref \
+    --search-prefix "$prefix/opt/zstd" --prefix "$build/install"
+ln -s "$bootstrap/lib" "$build/install/lib"
+echo "Patched compiler: $build/install/bin/zig"

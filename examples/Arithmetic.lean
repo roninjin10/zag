@@ -10,15 +10,29 @@ theorem wrap_ok : wrap Subject.plus := by
   intro a b _ _
   rfl
 
-/-- Experimental A64 model. Decode 32-bit ADD (unshifted register) into W0,
-    followed by RET X30. Only W0 and W1 are supplied by the caller. -/
-def decode (text : Text) (a b : Nat) : Option Nat := do
-  let [ins, 0xd65f03c0] := text.words | none
-  guard (ins / 2^21 == 0x58 && ins / 2^10 % 64 == 0 && ins % 32 == 0)
-  let reg := fun (r : Nat) => [a,b][r]?
-  let x ← reg (ins / 2^5 % 32)
-  let y ← reg (ins / 2^16 % 32)
-  return (x + y) % 2^32
+/-- Small A64 leaf model. W0 and W1 are arguments. Only W0 through W17
+    may be written. No memory, stack, relocations or control flow except RET X30. -/
+abbrev Registers := Nat → Option Nat
+
+def instruction (regs : Registers) (ins : Nat) : Option Registers := do
+  let rd := ins % 32
+  guard (rd < 18)
+  let x ← regs (ins / 2^5 % 32)
+  let y ← regs (ins / 2^16 % 32)
+  let v ← match ins / 2^21, ins / 2^10 % 64 with
+    | 0x58, 0 => some (x + y)              -- ADD Wd, Wn, Wm
+    | 0x258, 0 => some (x + 2^32 - y)      -- SUB Wd, Wn, Wm
+    | 0xd8, 31 => some (x * y)             -- MADD with WZR (MUL)
+    | _, _ => none
+  return fun r => if r == rd then some (v % 2^32) else regs r
+
+def leafSteps (regs : Registers) : List Nat → Option Nat
+  | [] => none
+  | [0xd65f03c0] => regs 0
+  | ins :: rest => do leafSteps (← instruction regs ins) rest
+
+def decode (text : Text) (a b : Nat) : Option Nat :=
+  leafSteps (fun i => [a,b][i]?) text.words
 
 def leaf (p : Fn) (code : Text) : Prop :=
   ∀ a b : Nat, a < 2^32 → b < 2^32 →

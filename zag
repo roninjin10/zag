@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 
+from compiler.air import admit
 from compiler.capture import reflect, text_words, require
 
 ROOT = Path(__file__).resolve().parent
@@ -49,7 +50,8 @@ def split_source(raw):
     return b"".join(lines[:i]), lines[i:]
 
 
-def claims(lines, parent, ir, obj):
+def claims(lines, parent, ir, obj, work):
+    air = {}
     libraries, goals, subjects = {}, [], {}
     for raw in lines:
         line = raw.decode().strip()
@@ -66,11 +68,13 @@ def claims(lines, parent, ir, obj):
         prop, names, tactic = m.groups()
         args = []
         for arg in map(str.strip, names.split(",")):
-            native = re.fullmatch(rf"@text\(({IDENT})\)", arg)
-            name = native[1] if native else arg
+            native = re.fullmatch(rf"@(text|air)\(({IDENT})\)", arg)
+            name = native[2] if native else arg
             require(re.fullmatch(IDENT, name), f"invalid subject {arg}")
-            key = "text_" + name if native else name
-            if native:
+            key = native[1] + "_" + name if native else name
+            if native and native[1] == "air":
+                data, air[name] = admit(work / "air", name, (work / "unit.zig").read_bytes())
+            elif native:
                 data = "Zag.Text := ⟨[" + ", ".join(map(hex, text_words(obj, name))) + "]⟩"
             else:
                 data = "Zag.Fn := " + reflect(ir, name)
@@ -78,7 +82,7 @@ def claims(lines, parent, ir, obj):
             args.append("Zag.Subject." + key)
         goals.append((" ".join([prop] + args), tactic))
     require(goals, "no proof declarations")
-    return libraries, subjects, goals
+    return libraries, subjects, goals, air
 
 
 def assemble(core, libraries, subjects, goals):
@@ -107,7 +111,7 @@ def publish(path, obj):
 def verify(opts, work, source, original, proof, zig, started):
     obj = (work / "unit.o").read_bytes()
     ir = (work / "unit.ll").read_bytes()
-    libraries, subjects, goals = claims(proof, source.parent, ir.decode(), obj)
+    libraries, subjects, goals, air = claims(proof, source.parent, ir.decode(), obj, work)
     core = (LIB / "Core.lean").read_text() + (LIB / "Exec.lean").read_text()
     script = assemble(core, libraries, subjects, goals)
     if opts.command == "reflect":
@@ -120,15 +124,21 @@ def verify(opts, work, source, original, proof, zig, started):
     version = invoke([lean, "--version"], work, stdout=subprocess.PIPE, env=env).stdout.decode().strip()
     require(f"version {LEAN.split(':v')[1]}," in version, f"need {LEAN}, got {version}")
     checker = (LIB / "Replay.lean").read_bytes()
+    with open(zig, "rb") as compiler:
+        compiler_id = hashlib.file_digest(compiler, "sha256").hexdigest()
+    capture_flags = ["--verbose-llvm-ir=unit.ll"]
+    if air:
+        capture_flags.extend(["-fno-incremental", "--semantic-export=<private workspace>/air"])
     record = {
-        "format": "zag/1", "zig": ZIG, "lean": version, "flags": FLAGS,
-        "scope": "logical model of selected pre-optimization LLVM definitions or explicit @text",
+        "format": "zag/1", "zig": ZIG, "lean": version, "flags": FLAGS + capture_flags,
+        "scope": "selected LLVM, @air and @text models only",
         "source": sha(original), "runtime": sha((work / "unit.zig").read_bytes()),
-        "ir": sha(ir), "object": sha(obj), "proof": sha(script),
+        "air": air, "ir": sha(ir), "object": sha(obj), "proof": sha(script),
         "libraries": {k: sha(v) for k, v in libraries.items()},
-        "replay": sha(checker), "compiler": sha(Path(zig).read_bytes()),
+        "replay": sha(checker), "compiler": compiler_id,
         "driver": sha(Path(__file__).read_bytes()),
-        "decoder": sha((ROOT / "compiler/capture.py").read_bytes()),
+        "decoder": {name: sha((ROOT / "compiler" / name).read_bytes())
+                    for name in ("capture.py", "air.py", "structured.py")},
         "goals": [statement for statement, _ in goals],
     }
     if opts.against:
@@ -146,12 +156,22 @@ def verify(opts, work, source, original, proof, zig, started):
     invoke(common + ["-DwarningAsError=true", "-o", "Proof.olean", "Proof.lean"],
            work, env=env, timeout=opts.timeout)
     elaborated = time.monotonic()
-    invoke(common + ["--run", "Replay.lean"] + record["goals"], work, env=env, timeout=opts.timeout)
+    result = invoke(common + ["--run", "Replay.lean"] + record["goals"], work,
+                    env=env, timeout=opts.timeout, stdout=subprocess.PIPE, text=True)
     require(source.read_bytes() == original and
             all((source.parent / k).read_bytes() == v for k, v in libraries.items()),
             "stale: input changed during verification")
-    require((work / "unit.o").read_bytes() == obj and (work / "unit.ll").read_bytes() == ir,
+    require((LIB / "Core.lean").read_text() + (LIB / "Exec.lean").read_text() == core
+            and (LIB / "Replay.lean").read_bytes() == checker, "stale: proof runtime changed")
+    require((work / "unit.o").read_bytes() == obj and (work / "unit.ll").read_bytes() == ir
+            and (work / "unit.zig").read_bytes() == split_source(original)[0]
+            and (work / "Proof.lean").read_bytes() == script
+            and (work / "Replay.lean").read_bytes() == checker
+            and all(sha((work / "air" / (sha(("unit." + n).encode()) + ".json")).read_bytes()) == v
+                    for n, v in air.items()),
             "build outputs changed during verification")
+    require(result.stdout.strip() == f"kernel replay accepted {len(goals)}",
+            "missing replay acknowledgement")
     if opts.record:
         with opts.record.open("x") as out:
             json.dump(record, out, indent=2)
@@ -159,6 +179,7 @@ def verify(opts, work, source, original, proof, zig, started):
     if opts.emit_object:
         publish(opts.emit_object, obj)
         print(f"Emitted {opts.emit_object} · sha256 {record['object']}")
+    print(result.stdout.strip())
     print("Checked model claims only. Source validity, callers and backend preservation are open.")
     print(f"capture {captured-started:.3f}s · elaborate {elaborated-captured:.3f}s · "
           f"replay {time.monotonic()-elaborated:.3f}s")
@@ -170,6 +191,7 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
     for name, help_text in [("run", "compile, link and execute"), ("build", "emit executable or object"),
                             ("reflect", "print the generated Lean program and obligations"),
+                            ("watch", "recheck on edits and cancel stale checks"),
                             ("check", "capture, elaborate and replay all requested claims")]:
         p = sub.add_parser(name, help=help_text)
         p.add_argument("file", type=Path)
@@ -185,6 +207,9 @@ def main():
     opts = parser.parse_args()
     source = opts.file.resolve()
     require(source.suffix == ".zag", "expected a .zag file")
+    if opts.command == "watch":
+        from compiler.watch import watch
+        return watch(source, USE, Path(__file__).resolve())
     if opts.command == "check":
         for path in (opts.emit_object, opts.record):
             if path and os.path.lexists(path):
@@ -203,6 +228,9 @@ def main():
         argv = [zig, "build-obj", "unit.zig", "-femit-bin=unit.o"] + FLAGS
         if checking:
             argv.append("--verbose-llvm-ir=unit.ll")
+            if any(b"@air(" in line and line.lstrip().startswith(b"proof ") for line in proof):
+                (work / "air").mkdir()
+                argv.extend(["-fno-incremental", "--semantic-export=" + str(work / "air")])
         invoke(argv, work)
         if checking:
             verify(opts, work, source, original, proof, zig, started)
@@ -223,6 +251,8 @@ if __name__ == "__main__":
     except subprocess.TimeoutExpired:
         sys.exit("zag: unknown (verification timed out)")
     except subprocess.CalledProcessError as exc:
+        if exc.stdout:
+            print(exc.stdout, file=sys.stderr)
         sys.exit(f"zag: {Path(exc.cmd[0]).name} failed ({exc.returncode})")
     except (ValueError, OSError) as exc:
         sys.exit(f"zag: {exc}")

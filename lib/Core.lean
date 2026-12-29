@@ -50,3 +50,25 @@ structure Text where
   deriving Repr, DecidableEq
 
 end Zag
+
+namespace Zag
+
+/-- Scalar post-Sema AIR profile. Arguments are the leading SSA values,
+    followed by one unsigned wrapping u32 value per instruction. -/
+inductive Arith where
+  | add | sub | mul
+  deriving Repr, DecidableEq
+
+structure AirInst where
+  op : Arith
+  lhs : Nat
+  rhs : Nat
+  deriving Repr, DecidableEq
+
+structure Air where
+  arity : Nat
+  body : List AirInst
+  result : Nat
+  deriving Repr, DecidableEq
+
+end Zag
