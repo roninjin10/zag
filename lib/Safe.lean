@@ -42,6 +42,7 @@ structure State where
   vars : Nat → Word
   heap : Nat → Option Buffer
   calls : Nat
+  input : Nat → UInt8
 
 def State.get (s : State) (i : Nat) : Buffer := (s.heap i).getD (blank 0)
 def State.put (s : State) (i : Nat) (b : Option Buffer) : State :=
@@ -54,12 +55,14 @@ inductive Bin | add | sub | mul | xor | band | bor
 inductive Expr
 | val (n : Nat)
 | reg (i : Nat)
+| inputByte (indexReg : Nat)
 | len (r : Ref)
 | bin (op : Bin) (a b : Expr)
 
 def Expr.eval (s : State) : Expr → Word
   | .val n => UInt64.ofNat n
   | .reg i => s.vars i
+  | .inputByte i => (s.input (s.vars i).toNat).toUInt64
   | .len r => UInt64.ofNat (s.get r.slot).size
   | .bin op a b =>
     let x := a.eval s
@@ -184,7 +187,10 @@ def run (a : Oracle) : Nat → Env → State → Cmd → Out
 def Live (e : Env) (s : State) : Prop := ∀ i, (s.heap i).isSome = (e i).isSome
 def Good (e : Env) (o : Out) : Prop := o.code ≠ .fault ∧ Live e o.state
 
-def initial (inputs : Nat → Word) : State := ⟨inputs, fun _ => none, 0⟩
+-- The length occupies register 1. No source register except 1 is an
+-- input to the text launcher. The stream itself is immutable.
+def initial (inputs : Nat → Word) : State :=
+  ⟨inputs, fun _ => none, 0, fun i => (inputs (i + 2)).toUInt8⟩
 
 def Safe (p : Cmd) : Prop :=
   ∀ (a : Oracle) (fuel : Nat) (inputs : Nat → Word),

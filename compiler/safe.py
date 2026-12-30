@@ -18,7 +18,7 @@ def ref(r):
 def expr(x):
     if x[0] == "len":
         return f"(.len {ref(x[1])})"
-    if x[0] in ("reg", "val"):
+    if x[0] in ("reg", "val", "inputByte"):
         return f"(.{x[0]} {x[1]})"
     tag, op, a, b = x
     require(tag == "bin", "unknown safe expression")
@@ -90,6 +90,37 @@ pub fn zagFailRequest() bool {{
     remaining -= 1;
     return remaining == 0;
 }}""")
+    if launch and funcs[launch].text_entry:
+        # The process receives one OS argument. The input stream is borrowed
+        # only by this trusted adapter, then copied into a fresh allocation.
+        call = f"app.{launch}(bytes)"
+        if funcs[launch].fallible:
+            call = "try " + call
+        out.append(f"""const safe = @import("safe.zig");
+extern "c" fn strlen(text: [*:0]const u8) usize;
+extern "c" fn printf(fmt: [*:0]const u8, ...) c_int;
+extern "c" fn puts(text: [*:0]const u8) c_int;
+fn textEntry(text: [*:0]const u8) safe.Error!u64 {{
+    const n = strlen(text);
+    const bytes = try safe.alloc(n);
+    defer safe.free(bytes);
+    var i: u64 = 0;
+    while (i < n) {{
+        try safe.write(bytes, i, text[i]);
+        i +%= 1;
+    }}
+    return {call};
+}}
+export fn main(argc: c_int, argv: [*][*:0]const u8) c_int {{
+    if (argc != 2) return 64;
+    const value = textEntry(argv[1]) catch |err| switch (err) {{
+        error.OutOfMemory => {{ _ = puts("OutOfMemory"); return 1; }},
+        error.Bounds => {{ _ = puts("Bounds"); return 2; }},
+    }};
+    _ = printf("%llu\\n", value);
+    return 0;
+}}""")
+        return ("\n".join(out) + "\n").encode()
     for name, f in funcs.items():
         params = ", ".join(f"a{i}: u64" for i in range(len(f.args)))
         args = ", ".join(f"a{i}" for i in range(len(f.args)))
@@ -182,14 +213,23 @@ def run(opts, root, flags, zig_pin, lean_pin, tool, publish):
     runtime = base[lib/"safe.zig"]
     original = source.read_bytes()
     entries, funcs, files = admit(source,runtime,original)
+    text_input = any(f.text_entry for f in funcs.values())
+    if text_input:
+        require(emit or output is None, "byte-slice inputs require an executable, no raw pointer ABI")
+        local = source.parent / "safe.zig"
+        require(not local.exists() or local.read_bytes() == runtime, "safe.zig must match the installed runtime")
+        files["safe.zig"] = runtime
     launcher = None
-    if emit:
+    if emit or text_input:
         launcher = getattr(opts, "entry", None)
         if launcher is None:
             require(len(entries) == 1, "choose --entry " + "|".join(entries))
             launcher = next(iter(entries))
         require(launcher in entries, "unknown entry, choose " + "|".join(entries))
-    if opts.command == "run":
+    if opts.command == "run" and text_input:
+        require(opts.text is not None and not opts.arg, "byte-slice input requires --text STRING")
+    elif opts.command == "run":
+        require(opts.text is None, "use --arg NUMBER for scalar entries")
         require(len(opts.arg) == len(funcs[launcher].args),
                 f"{launcher} expects {len(funcs[launcher].args)} arguments. Repeat --arg NUMBER.")
         require(all(0 <= n < 2**64 for n in opts.arg), "expected unsigned 64-bit arguments")
@@ -249,7 +289,7 @@ def run(opts, root, flags, zig_pin, lean_pin, tool, publish):
                 return "zag/" + path.name
             return "external/" + str(path.relative_to(policy.parent))
         receipt = {
-            "format":"zag/safe/1", "scope":"all declared scalar entries in the sequential Safe Zig profile",
+            "format":"zag/safe/1", "scope":"all public entries in the sequential Safe Zig profile",
             "zig":zig_pin, "lean":version, "compiler":compiler_id, "flags":compiler_flags,
             "source":digest(original), "zig_inputs":{k:digest(v) for k,v in files.items()},
             "wrapper":digest(native["entry.zig"]), "launcher":launcher, "object":digest(obj),
@@ -289,5 +329,6 @@ def run(opts, root, flags, zig_pin, lean_pin, tool, publish):
             if output:
                 print(f"Emitted {output} · sha256 {digest(artifact)}")
         if opts.command == "run":
-            return subprocess.run([work/"program", *map(str,opts.arg)]).returncode
+            args = [opts.text] if text_input else list(map(str,opts.arg))
+            return subprocess.run([work/"program", *args]).returncode
         return 0

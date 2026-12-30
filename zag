@@ -391,6 +391,7 @@ def main():
             p.add_argument("--entry", help="select a scalar launcher for --safe (all entries still checked)")
         if name == "run":
             p.add_argument("--arg", action="append", default=[], type=int, help="unsigned input to --safe (repeatable)")
+            p.add_argument("--text", help="input for a --safe slice entry (one UTF-8 argument)")
             p.add_argument("--fail-at", type=int, help="simulate OOM at allocation request N in a --safe run")
         if name in ("check", "reflect"):
             p.add_argument("--function", metavar="NAME",
@@ -410,7 +411,8 @@ def main():
         except RecursionError as exc:
             raise ValueError("source or expanded proof exceeds the safe nesting limit") from exc
     require(getattr(opts,"entry",None) is None and not getattr(opts,"arg",None) and
-            getattr(opts,"fail_at",None) is None and not (opts.command == "run" and opts.policy is not None),
+            getattr(opts,"fail_at",None) is None and getattr(opts,"text",None) is None and
+            not (opts.command == "run" and opts.policy is not None),
             "use --safe with these launcher options")
     if opts.function is not None:
         require(opts.function, "--function expects a top-level name")

@@ -8,6 +8,7 @@ pub const Bin = enum { add, sub, mul, xor, band, bor };
 pub const Expr = union(enum) {
     val: u64,
     reg: usize,
+    inputByte: usize,
     len: Ref,
     bin: struct { Bin, *const Expr, *const Expr },
 };
@@ -46,7 +47,7 @@ fn permit(comptime env: []const Binding, comptime ref: Ref, comptime need: Acces
 
 fn expression(comptime env: []const Binding, comptime x: *const Expr) void {
     switch (x.*) {
-        .val, .reg => {},
+        .val, .reg, .inputByte => {},
         .len => |r| permit(env, r, .shared),
         .bin => |v| {
             expression(env, v[1]);

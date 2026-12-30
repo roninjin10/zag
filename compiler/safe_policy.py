@@ -167,7 +167,7 @@ def render(node):
 
     def exp(x):
         match x:
-            case ("val" | "reg" as tag, n):
+            case ("val" | "reg" | "inputByte" as tag, n):
                 return f"&.{{.{tag}={n}}}"
             case ("len", r):
                 return "&.{.len=" + ref(r) + "}"

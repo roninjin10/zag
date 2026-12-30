@@ -29,6 +29,10 @@ class Function:
     body: list
     where: str
 
+    @property
+    def text_entry(self):
+        return len(self.args) == 1 and self.args[0][1] in ("shared","mut")
+
 
 class Reader:
     def __init__(self, name, raw):
@@ -510,18 +514,42 @@ class Elaborator:
             if not f.public:
                 continue
             self.at = f.where
-            self.need(f.result == "u64" and all(t == "u64" for _,t in f.args),
-                      "entry points require scalar u64 inputs and a u64 result")
+            self.need(f.result == "u64" and (all(t == "u64" for _,t in f.args) or f.text_entry),
+                      "entry points require scalar u64 inputs or one byte slice, and a u64 result")
             self.need(len(f.args) <= 8, "at most eight scalar entry arguments")
             self.next_id = 0
-            env = {x: Binding("u64", self.fresh()) for x,_ in f.args}
-            programs[name] = self.function(f,env,0)
+            if f.text_entry:
+                self.need(sum(fn.public for fn in self.modules[root].funcs.values()) == 1,
+                          "a text launcher requires exactly one public root")
+                programs[name] = self.text_program(f)
+            else:
+                env = {x: Binding("u64", self.fresh()) for x,_ in f.args}
+                programs[name] = self.function(f,env,0)
             funcs[name] = f
         require(programs, "safe: need at least one pub fn with a scalar result")
         for key, module in self.modules.items():
             for name,f in module.funcs.items():
                 require((key,name) in self.used, f"{f.where}: {name} unreachable from safe entries")
         return programs, funcs
+
+    def text_program(self, f):
+        # The launcher supplies the length in register one and a stream of
+        # scalar bytes. It never gives an application a pointer into argv.
+        size = ("reg", self.fresh())
+        slot = self.fresh()
+        token, i = self.fresh(), self.fresh()
+        r = slot, slot
+        offset = ("reg", i)
+        arg, kind = f.args[0]
+        body = self.function(f, {arg: Binding(kind, slot, token)}, 0)
+        return ("localBuf", r, size, sequence([
+            ("atom", ("set", i, ("val", 0))),
+            ("loop", ("lt", offset, size), sequence([
+                ("atom", ("store", r, offset, ("inputByte", i))),
+                ("atom", ("set", i, ("bin", "add", offset, ("val", 1)))),
+            ])),
+            ("loan", r, token, kind == "mut", ("val", 0), size, body),
+        ]))
 
 
 def admit(source, runtime, original=None):

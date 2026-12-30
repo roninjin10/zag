@@ -143,6 +143,29 @@ fn plus(x: u64, y: u64) u64 { return x +% y; }
         command(*self.build)
         self.assertEqual(command(self.target,str(2**64-1)),str(2**64-2)+"\n")
 
+    def test_byte_entry(self):
+        plain = self.app/"bytes.zig"
+        data = json.loads(command(ZAG,"reflect",plain,"--safe"))
+        self.assertIn("inputByte",str(data["sum"]))
+        self.assertIn("kernel replay accepted 1",command(ZAG,"build",plain,"--safe","-o",self.target))
+        for s in ("", "abc", "Zag λ"):
+            self.assertEqual(command(self.target,s),f"{sum(s.encode())}\n")
+        command(ZAG,"run",plain,"--safe","--text","abc","--fail-at","1",fails="OutOfMemory")
+        command(ZAG,"run",plain,"--safe","--arg","5",fails="--text")
+        command(ZAG,"check",plain,"--safe","--emit-object",self.log,fails="no raw pointer ABI")
+        self.assertFalse(self.log.exists())
+
+    def test_mutable_input(self):
+        self.source.write_text("""const safe = @import("safe.zig");
+pub fn edit(data: []u8) safe.Error!u64 {
+    try safe.write(data, 0, 255);
+    return try safe.read(data, 0);
+}
+""")
+        command(*self.build)
+        self.assertEqual(command(self.target,"x"),"255\n")
+        command(self.target,"",fails="Bounds")
+
     def test_nested(self):
         self.source.write_text("""const safe = @import("safe.zig");
 pub fn rounds(n: u64) safe.Error!u64 {
