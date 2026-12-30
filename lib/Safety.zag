@@ -214,8 +214,6 @@ fn preservation() d.Claim {
 pub fn prove(comptime entry: Entry) d.Proof {
     check(&.{}, entry.body);
     return seq(.{
-        d.lemma("atomic", atoms()),
-        d.lemma("preserve", preservation()),
         d.lemma("typed", d.claim(d.eq(.{ "check", "empty", d.subject }, "true"), d.refl)),
         d.intro(.{ "a", "fuel", "inputs" }),
         d.obtain("result", .{ "preserve", "a", "fuel", "empty", .{ "initial", "inputs" },
@@ -223,5 +221,132 @@ pub fn prove(comptime entry: Entry) d.Proof {
         d.constructor, exact("result.1"),
         d.intro(.{"i"}), d.obtain("hh", .{ "result.2", "i" }),
         d.simplify(.{"empty"}, "hh"), exact("hh"),
+    });
+}
+
+// Independent, symbolic typing rules. A mistake in the fast comptime walk
+// cannot supply a derivation at a different entry or weaken the conclusion.
+fn every(comptime xs: anytype) d.Term {
+    var result = d.term(xs[0]);
+    for (1..xs.len) |i| result = d.term(.{ "Bool.and", result, xs[i] });
+    return result;
+}
+
+fn typing() d.Decl {
+    const guard = .{ .{ "g.lhs.ok", "e" }, .{ "g.rhs.ok", "e" } };
+    const changed = .{ "bne", "t", "r.token" };
+    const access = .{ "access", "rw" };
+    const a = .{ "check", "e", "a" };
+    const b = .{ "check", "e", "b" };
+    return d.definition("check", .{.{ "e", "Env" }}, d.implies("Cmd", "Bool"), .{
+        .{ .{"Cmd.skip"}, "true" },
+        .{ .{ "Cmd.atom", "op" }, .{ "op.ok", "e" } },
+        .{ .{ "Cmd.seq", "a", "b" }, every(.{ a, b }) },
+        .{ .{ "Cmd.branch", "g", "a", "b" }, every(guard ++ .{ a, b }) },
+        .{ .{ "Cmd.loop", "g", "b" }, every(guard ++ .{b}) },
+        .{ .{ "Cmd.localBuf", "r", "n", "b" }, every(.{
+            .{ "Option.isNone", .{ "e", "r.slot" } }, .{ "n.ok", "e" },
+            .{ "check", .{ "bind", "e", "r", "Kind.owned" }, "b" },
+        }) },
+        .{ .{ "Cmd.loan", "r", "t", "rw", "lo", "hi", "b" }, every(.{
+            .{ "permits", "e", "r", access }, .{ "lo.ok", "e" }, .{ "hi.ok", "e" }, changed,
+            .{ "check", .{ "rebind", "e", "r", "t", access }, "b" },
+        }) },
+        .{ .{ "Cmd.move", "r", "t", "b" }, every(.{
+            .{ "permits", "e", "r", "Kind.owned" }, changed,
+            .{ "check", .{ "rebind", "e", "r", "t", "Kind.owned" }, "b" },
+        }) },
+    });
+}
+
+fn some(comptime at: anytype) d.Term {
+    return d.term(.{ "Option.isSome", at });
+}
+
+fn theorem(comptime name: Str, comptime bs: anytype, comptime result: anytype, comptime proof: d.Proof) d.Decl {
+    var names: [bs.len]Str = undefined;
+    for (bs, 0..) |b, i| names[i] = b[0];
+    var args: [bs.len]d.Term = undefined;
+    for (bs, 0..) |b, i| args[i] = if (b.len == 3) d.implicit(b[0], b[1]) else d.term(b);
+    return d.theorem(name, d.claim(d.all(args, result), seq(.{ d.intro(names), proof })));
+}
+
+fn atSlot(comptime proof: d.Proof) d.Proof {
+    return seq(.{
+        d.intro(.{"j"}),
+        d.byCases("hj", d.eq("j", "r.slot"), proof,
+            d.using(.{ "State.put", "bind", "hj" }, .{ "h", "j" })),
+    });
+}
+
+// Build the generic theory once per module. Only the last specialization
+// (prove) and additional application claims vary between entries.
+pub fn theory() Str {
+    const env = .{ "e", "Env", .implicit };
+    const state = .{ "s", "State", .implicit };
+    const ref = .{ "r", "Ref", .implicit };
+    const kind = .{ "k", "Kind", .implicit };
+    const live = .{ "Live", "e", "s" };
+    const h = .{ "h", live };
+    const auth = d.eq(.{ "permits", "e", "r", "k" }, "true");
+    const perSlot = .{ "bind", "e", "r", "Kind.owned" };
+    const changed = .{ "rebind", "e", "r", "t", "k" };
+    const someB = .{ "Option.some", "b" };
+    const i = .{ "i", "Nat" };
+    const n = .{ "n", "Nat" };
+    const buf = .{ "b", "Buffer" };
+    const small = .{ "small", .{ "LT.lt", "i", "n" } };
+    const inOld = .{ "LT.lt", "i", "b.size" };
+    const resized = .{ d.field(.{ "resize", "b", "n" }, "byte"), d.pair("i", "small") };
+    return d.theory(.{
+        typing(),
+        theorem("prefixKept", .{ buf, n, i, small, .{ "old", inOld } },
+            d.eq(resized, .{ "b.byte", d.pair("i", "old") }), d.simplify(.{ "resize", "old" }, null)),
+        theorem("suffixZero", .{ buf, n, i, small, .{ "fresh", .{ "Not", inOld } } },
+            d.eq(resized, 0), d.simplify(.{ "resize", "fresh" }, null)),
+        theorem("outside", .{ buf, .{ "w", "Buffer" }, .{ "lo", "Nat" }, .{ "hi", "Nat" },
+            .{ "i", .{ "Fin", "b.size" } },
+            .{ "away", .{ "Or", .{ "LT.lt", "i.val", "lo" }, .{ "LE.le", "hi", "i.val" } } } },
+            d.eq(.{ d.field(.{ "putBack", "b", "w", "lo", "hi" }, "byte"), "i" }, .{ "b.byte", "i" }),
+            seq(.{ d.simp(.{"putBack"}, null), d.split(d.arithmetic, d.refl) })),
+        theorem("present", .{ env, ref, kind, .{ "h", auth } },
+            d.eq(some(.{ "e", "r.slot" }), "true"), seq(.{
+                d.simp(.{"permits"}, "h"),
+                d.inspect("part", .{ "e", "r.slot" }),
+                d.each(d.simpAll),
+            })),
+        theorem("Live.set", .{ env, state, h, .{ "dst", "Nat" }, .{ "x", "Word" } },
+            .{ "Live", "e", .{ "s.set", "dst", "x" } }, exact("h")),
+        theorem("Live.tick", .{ env, state, h }, .{ "Live", "e", "s.tick" }, exact("h")),
+        theorem("Live.replace", .{ env, state, h, i, .{ "hi", d.eq(some(.{ "e", "i" }), "true") }, buf },
+            .{ "Live", "e", .{ "s.put", "i", someB } }, seq(.{
+                d.intro(.{"j"}),
+                d.byCases("hj", d.eq("j", "i"),
+                    seq(.{ d.substitute("j"), d.simplify(.{ "State.put", "hi" }, null) }),
+                    d.using(.{ "State.put", "hj" }, .{ "h", "j" })),
+            })),
+        theorem("Live.fresh", .{ env, state, h, .{ "r", "Ref" }, buf },
+            .{ "Live", perSlot, .{ "s.put", "r.slot", someB } },
+            atSlot(d.simplify(.{ "State.put", "bind", "hj" }, null))),
+        theorem("Live.close", .{ env, state, ref, .{ "h", .{ "Live", perSlot, "s" } },
+            .{ "free", d.eq(.{ "Option.isNone", .{ "e", "r.slot" } }, "true") } },
+            .{ "Live", "e", .{ "s.put", "r.slot", "Option.none" } },
+            atSlot(seq(.{ d.substitute("j"), d.simplify(.{ "State.put", .{ "Option.isNone_iff_eq_none.mp", "free" } }, null) }))),
+        theorem("Live.change", .{ env, state, ref, kind, .{ "hi", auth }, .{ "t", "Nat" } },
+            .{ "Iff", .{ "Live", changed, "s" }, live }, seq(.{
+                d.lemma("same", d.claim(d.all(.{.{ "j", "Nat" }}, d.eq(some(.{ "rebind", "e", "r", "t", "k", "j" }), some(.{ "e", "j" }))), seq(.{
+                    d.intro(.{"j"}),
+                    d.byCases("hj", d.eq("j", "r.slot"),
+                        seq(.{ d.substitute("j"), d.simplify(.{ "rebind", "bind", .{ "present", "hi" } }, null) }),
+                        d.simplify(.{ "rebind", "bind", "hj" }, null)),
+                }))),
+                d.simp(.{ "Live", "same" }, null),
+            })),
+        theorem("failurePreserves", .{ .{ "s", "State" }, .{ "r", "Ref" }, n, .{ "a", "Oracle" },
+            .{ "fails", d.eq(.{ "a", "s.calls" }, "false") } },
+            d.eq(.{ "grow", "a", "s", "r", "n" }, d.pair("Code.oom", "s")),
+            d.simplify(.{ "grow", "fails" }, null)),
+        d.theorem("atomic", atoms()),
+        d.theorem("preserve", preservation()),
     });
 }

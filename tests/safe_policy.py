@@ -1,10 +1,11 @@
 """The Zag proof generator consumes normalized commands, independently of the reader."""
 from pathlib import Path
+import json
 import shutil
 import tempfile
 import unittest
 
-from check import ROOT
+from check import ROOT, ZAG, command
 from compiler.safe_policy import Lower, generate
 
 POLICY = ROOT / "examples/safety-proofs/FirstFailure.zag"
@@ -29,10 +30,36 @@ class SafetyLibrary(unittest.TestCase):
         proofs, files = self.derive(program, POLICY)
         self.assertEqual(set(files), {ROOT / "lib/Safety.zag", ROOT / "lib/Derive.zag", POLICY})
         self.assertEqual(files[POLICY], POLICY.read_bytes())
-        self.assertEqual(len(proofs), 1)
-        self.assertIn("Zag.Subject.sum", proofs[0])
-        self.assertIn("induction fuel", proofs[0])
-        self.assertIn("Code.oom", proofs[0])
+        self.assertEqual(len(proofs.bodies), 1)
+        self.assertIn("Zag.Subject.sum", proofs.bodies[0])
+        self.assertIn("induction fuel", proofs.shared)
+        self.assertIn("Code.oom", proofs.auxiliary)
+        self.assertIn("preserved", proofs.extra[0][0])
+
+    def test_replay_both_properties(self):
+        sample = ROOT / "examples/safe/main.zig"
+        args = (sample, "--safe", "--policy", POLICY)
+        backend = command(ZAG, "reflect", *args, "--backend")
+        self.assertEqual(backend.count("induction fuel"), 1)
+        self.assertIn("theorem Live.change", backend)
+        receipt = json.loads(command(ZAG, "check", *args, "--json"))["receipt"]
+        self.assertEqual(receipt["goals"], [
+            f"{pred} Zag.Subject.{fn}" for pred, fn in (
+                ("Zag.Safe.Safe", "checksum"), ("Zag.Safe.Safe", "lookup"),
+                ("Zag.Policy.checksum", "checksum"), ("Zag.Policy.lookup", "lookup"))
+        ])
+        self.assertIn("external/FirstFailure.zag", receipt["libraries"])
+
+    def test_unproved_claim_blocks_publication(self):
+        app = ROOT / "examples/safe/main.zig"
+        policy, helper = self.root / "Policy.zag", self.root / "Failure.zag"
+        helper.write_text(POLICY.read_text().replace("Code.oom", "Code.ok"))
+        policy.write_text('const f = @import("Failure.zag"); pub const prove = f.prove; pub const theory = f.theory;\n')
+        out = self.root / "checked.o"
+        receipt = self.root / "receipt"
+        command(ZAG, "build", app, "--safe", "--policy", policy, "-c", "-o", out,
+                "--record", receipt, fails="safety proof not established")
+        self.assertFalse(out.exists() or receipt.exists())
 
     def test_additional_policy_has_a_domain(self):
         with self.assertRaisesRegex(ValueError, "must allocate first"):
@@ -51,7 +78,7 @@ class SafetyLibrary(unittest.TestCase):
     def test_transfer(self):
         body = ("move", OWNER, 4, ("atom", ("grow", (2, 4), SIZE)))
         proofs, _ = self.derive(("localBuf", OWNER, SIZE, body))
-        self.assertIn("Zag.Subject.sum", proofs[0])
+        self.assertIn("Zag.Subject.sum", proofs.bodies[0])
 
     def test_lowering_only_accepts_structured_proofs(self):
         lower = Lower("Zag.Subject.sum")

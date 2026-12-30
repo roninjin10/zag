@@ -17,9 +17,9 @@ fn name(comptime text: Str) Str {
     return "\"" ++ text ++ "\"";
 }
 
-fn array(comptime xs: anytype, comptime encode: anytype) Str {
+fn array(comptime xs: anytype, comptime serialize: anytype) Str {
     var out: Str = "[";
-    for (xs, 0..) |x, i| out = out ++ (if (i == 0) "" else ",") ++ encode(x);
+    for (xs, 0..) |x, i| out = out ++ (if (i == 0) "" else ",") ++ serialize(x);
     return out ++ "]";
 }
 
@@ -29,7 +29,7 @@ fn expr(comptime x: anytype) Str {
     return switch (@typeInfo(T)) {
         .int, .comptime_int => std.fmt.comptimePrint("{d}", .{x}),
         .pointer => name(x),
-        .@"struct" => "[\"app\"," ++ array(x, expr) ++ "]",
+        .@"struct", .array => "[\"app\"," ++ array(x, expr) ++ "]",
         else => @compileError("expected term, name, number or application"),
     };
 }
@@ -88,8 +88,8 @@ pub fn apply(comptime t: anytype) Proof {
 pub fn obtain(comptime label: Str, comptime t: anytype) Proof {
     return step("obtain", .{ label, t });
 }
-pub fn lemma(comptime label: Str, comptime theorem: Claim) Proof {
-    return .{ .ir = "[\"lemma\",[" ++ name(label) ++ "," ++ theorem.statement.ir ++ "," ++ theorem.proof.ir ++ "]]" };
+pub fn lemma(comptime label: Str, comptime fact: Claim) Proof {
+    return .{ .ir = "[\"lemma\",[" ++ name(label) ++ "," ++ fact.statement.ir ++ "," ++ fact.proof.ir ++ "]]" };
 }
 pub fn cases(comptime key: Str) Proof {
     return step("cases", .{key});
@@ -129,4 +129,42 @@ pub const assumption = step("assumption", .{});
 
 pub fn simplify(comptime rules: anytype, comptime at: ?Str) Proof {
     return step("simplify", .{ rules, at orelse "target" });
+}
+
+// Generic library declarations. Constructor clauses are checked for coverage
+// and termination by the backend. Only data is accepted, including binders.
+pub const Decl = struct { ir: Str };
+pub fn implicit(comptime key: Str, comptime ty: anytype) Term {
+    return node("implicit", .{ key, ty });
+}
+pub fn theorem(comptime key: Str, comptime c: Claim) Decl {
+    return .{ .ir = "[\"theorem\"," ++ name(key) ++ "," ++ c.statement.ir ++ "," ++ c.proof.ir ++ "]" };
+}
+pub fn definition(comptime key: Str, comptime params: anytype, comptime ty: anytype, comptime clauses: anytype) Decl {
+    return .{ .ir = "[\"definition\"," ++ name(key) ++ "," ++ expr(params) ++ "," ++ expr(ty) ++ "," ++ expr(clauses) ++ "]" };
+}
+fn declaration(comptime decl: Decl) Str {
+    return decl.ir;
+}
+pub fn theory(comptime declarations: anytype) Str {
+    return array(declarations, declaration);
+}
+pub fn encode(comptime c: Claim) Str {
+    return "[" ++ c.statement.ir ++ "," ++ c.proof.ir ++ "]";
+}
+pub fn byCases(comptime h: Str, comptime condition: anytype, comptime yes: Proof, comptime no: Proof) Proof {
+    return .{ .ir = "[\"byCases\",[" ++ name(h) ++ "," ++ expr(condition) ++ "," ++ yes.ir ++ "," ++ no.ir ++ "]]" };
+}
+pub fn inspect(comptime h: Str, comptime value: anytype) Proof {
+    return step("inspect", .{ h, value });
+}
+pub fn substitute(comptime key: Str) Proof {
+    return step("substitute", .{key});
+}
+pub fn using(comptime rules: anytype, comptime fact: anytype) Proof {
+    return step("using", .{ rules, fact });
+}
+pub const simpAll = step("simpAll", .{});
+pub fn define(comptime key: Str, comptime params: anytype, comptime ty: anytype, comptime value: anytype) Decl {
+    return .{ .ir = "[\"define\"," ++ name(key) ++ "," ++ expr(params) ++ "," ++ expr(ty) ++ "," ++ expr(value) ++ "]" };
 }

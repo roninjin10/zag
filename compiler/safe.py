@@ -121,17 +121,30 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def make_proof(core, entries, bodies):
+def make_proof(core, entries, derivations):
     from textwrap import indent
+    bodies = derivations.bodies
     require(len(bodies) == len(entries) > 0, "missing safety derivations")
     parts = [core.decode(), "open Zag.Safe", "set_option maxHeartbeats 5000000",
-             "set_option maxRecDepth 4096"]
+             "set_option maxRecDepth 4096", "namespace Zag.Safe",
+             derivations.shared, "end Zag.Safe"]
     goals = []
     for i, ((name, c), body) in enumerate(zip(entries.items(), bodies)):
         parts.append(f"def Zag.Subject.{name} : Cmd := {command(c)}")
         goal = f"Zag.Safe.Safe Zag.Subject.{name}"
         goals.append(goal)
         parts.append(f"theorem Zag.checked{i} : {goal} := by\n" + indent(body, "  "))
+    # Optional definitions are elaborated only after every safety theorem.
+    # They cannot alter name resolution in the mandatory proof.
+    if derivations.auxiliary:
+        parts += ["namespace Zag.Extra", derivations.auxiliary, "end Zag.Extra", "open Zag.Extra"]
+    for name, (prop, proof) in zip(entries, derivations.extra):
+        predicate = f"Zag.Policy.{name}"
+        parts.append(f"def {predicate} (program : Cmd) : Prop := {prop}")
+        goal = f"{predicate} Zag.Subject.{name}"
+        parts.append(f"theorem Zag.checked{len(goals)} : {goal} := by\n"
+                     f"  unfold {predicate}\n" + indent(proof, "  "))
+        goals.append(goal)
     return ("\n".join(parts) + "\n").encode(), goals
 
 
@@ -203,8 +216,8 @@ def run(opts, root, flags, zig_pin, lean_pin, tool, publish):
         execute([zig, "build-obj", "entry.zig", "-femit-bin=unit.o", *compiler_flags],
                 "Safe Zig compilation failed")
         obj = (work/"unit.o").read_bytes()
-        bodies, libraries = generate(zig,work,entries,timeout,opts.policy)
-        script, goals = make_proof(base[lib/"Safe.lean"],entries,bodies)
+        derivations, libraries = generate(zig,work,entries,timeout,opts.policy)
+        script, goals = make_proof(base[lib/"Safe.lean"],entries,derivations)
         inputs = {**native, "unit.o":obj, "Proof.lean":script,
                   "Replay.lean":base[lib/"Replay.lean"], "lean-toolchain":base[root/"lean-toolchain"]}
         for key in ("Proof.lean","Replay.lean","lean-toolchain"):
@@ -253,7 +266,7 @@ def run(opts, root, flags, zig_pin, lean_pin, tool, publish):
         execute([lean, "-j2", "-DwarningAsError=true", "-o", "Proof.olean", "Proof.lean"],
                 "safety proof not established for " + ", ".join(entries))
         replay = execute([lean,"-j2","--run","Replay.lean",*goals],"kernel replay failed")
-        require(replay == f"kernel replay accepted {len(entries)}", "missing safety proof replay")
+        require(replay == f"kernel replay accepted {len(goals)}", "missing safety proof replay")
         artifact = obj
         if emit:
             execute([tool("cc"),"unit.o","-o","program"],"link failed")

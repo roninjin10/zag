@@ -3,6 +3,14 @@
 const d = @import("zag/Derive");
 const safety = @import("zag/Safety");
 
+// Define which result and which state count as recovery.
+pub fn theory() []const u8 {
+    return d.theory(.{
+        d.define("preserved", .{ .{ "before", "State" }, .{ "out", "Out" } }, "Prop",
+            d.both(d.eq("out.code", "Code.oom"), d.eq("out.state", "before"))),
+    });
+}
+
 pub fn prove(comptime entry: safety.Entry) d.Claim {
     if (entry.body.* != .localBuf)
         @compileError(entry.name ++ " must allocate first");
@@ -12,9 +20,8 @@ pub fn prove(comptime entry: safety.Entry) d.Claim {
     return d.claim(d.all(.{
         .{ "a", "Oracle" }, .{ "n", "Nat" },
         .{ "inputs", d.implies("Nat", "Word") },
-        .{ "failed", d.eq(.{ "a", 0 }, "false") },
-    }, d.eq(result, d.pair("Code.oom", state))), d.seq(.{
+    }, d.implies(d.eq(.{ "a", 0 }, "false"), .{ "preserved", state, result })), d.seq(.{
         d.intro(.{ "a", "n", "inputs", "failed" }),
-        d.simplify(.{ d.subject, "run", "initial", "empty", "Expr.ok", "failed" }, null),
+        d.simplify(.{ "preserved", d.subject, "run", "initial", "empty", "Expr.ok", "failed" }, null),
     }));
 }

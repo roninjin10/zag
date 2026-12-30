@@ -3,6 +3,7 @@
 The compiler supplies subject identifiers, never the policy. Programs and
 proofs cross the Zig boundary as data. The final theorem is fixed by --safe.
 """
+from dataclasses import dataclass
 from pathlib import Path
 import re
 import subprocess
@@ -44,6 +45,40 @@ class Lower:
     def __init__(self, subject):
         self.subject = qualified(subject)
 
+    def binders(self, args):
+        bs = []
+        for arg in items(args):
+            if isinstance(arg, list) and arg and arg[0] == "implicit":
+                key, ty = arg[1]
+                bs.append(f"{{{ident(key)} : {self.term(ty)}}}")
+            else:
+                key, ty = items(arg)
+                bs.append(f"({ident(key)} : {self.term(ty)})")
+        return " ".join(bs)
+
+    def declaration(self, node):
+        match node:
+            case ["theorem", key, ["all", [args, result]], ["seq", [["intro", ns], *steps]]]:
+                # Use theorem binders directly when the author introduces the
+                # whole telescope. Premises may be needed only by the proof.
+                require(ns == [arg[1][0] for arg in items(args)], "theorem binder mismatch")
+                header = f"theorem {qualified(key)} {self.binders(args)} : {self.term(result)}"
+                return header + " := by\n" + indented(self.proof(["seq", steps]))
+            case ["theorem", key, statement, proof]:
+                return f"theorem {qualified(key)} : {self.term(statement)} := by\n" + indented(self.proof(proof))
+            case ["define", key, params, result, value]:
+                return (f"def {qualified(key)} {self.binders(params)} : {self.term(result)} := "
+                        + self.term(value))
+            case ["definition", key, params, result, clauses]:
+                body = [f"def {qualified(key)} {self.binders(params)} : {self.term(result)}"]
+                for clause in items(clauses):
+                    pattern, rhs = items(clause)
+                    tag, *args = items(pattern)
+                    pat = " ".join([qualified(tag), *map(ident, args)])
+                    body.append(f"  | {pat} => {self.term(rhs)}")
+                return "\n".join(body)
+        raise ValueError("invalid theory declaration")
+
     def term(self, node):
         t = self.term
         match node:
@@ -65,11 +100,7 @@ class Lower:
                 op = {"eq": "=", "both": "∧", "implies": "→"}[tag]
                 return f"({t(a)} {op} {t(b)})"
             case ["all", [args, body]]:
-                bs = []
-                for arg in items(args):
-                    key, ty = items(arg)
-                    bs.append(f"({ident(key)} : {t(ty)})")
-                return "(∀ " + " ".join(bs) + ", " + t(body) + ")"
+                return f"(∀ {self.binders(args)}, {t(body)})"
             case ["lambda", [args, body]]:
                 return f"(fun {names(items(args))} => {t(body)})"
             case ["by", proof]:
@@ -96,6 +127,17 @@ class Lower:
                 return "induction " + ident(key) + (" generalizing " + general if general else "")
             case ["case", [[tag, *args], body]]:
                 return f"case {names([tag, *args])} =>\n" + indented(p(body))
+            case ["byCases", [h, predicate, left, right]]:
+                return f"by_cases {ident(h)} : {t(predicate)}\n" + "\n".join(
+                    "· " + indented(p(x))[2:] for x in [left, right])
+            case ["inspect", [h, x]]:
+                return f"cases {ident(h)} : {t(x)}"
+            case ["substitute", [key]]:
+                return "subst " + ident(key)
+            case ["simpAll", []]:
+                return "simp_all"
+            case ["using", [rules, x]]:
+                return "simpa [" + ", ".join(map(t, items(rules))) + "] using " + t(x)
             case ["split", [left, right]]:
                 return "split\n" + "\n".join("· " + indented(p(x))[2:] for x in [left, right])
             case ["each", [body]]:
@@ -166,6 +208,14 @@ def render(node):
     raise ValueError("unknown safe command")
 
 
+@dataclass
+class Derivations:
+    shared: str
+    bodies: list[str]
+    auxiliary: str
+    extra: list[tuple[str, str]]
+
+
 def generate(zig, work, entries, timeout, policy=None):
     """Return the mandatory proof bodies and the exact library snapshot."""
     folder = work / "derivation"
@@ -202,16 +252,21 @@ def generate(zig, work, entries, timeout, policy=None):
         require(policy.suffix == ".zag" and policy.is_file(), "expected a .zag proof policy")
         program.append(f'const extra = @import("{stage(policy, policy.parent)}");')
     program += ["const plan = blk: {", "    @setEvalBranchQuota(10000000);"]
-    bodies = []
+    bodies, extra = [], []
+    auxiliary = 'if (@hasDecl(extra, "theory")) extra.theory() else "[]"' if policy else '"[]"'
     for i, (name, cmd) in enumerate(entries.items()):
-        require(re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]*", name), "bad safe entry name")
+        ident(name)
         program.append(f'    const x{i} = s.Entry{{ .name="{name}", .body={render(cmd)} }};')
-        proof = f"s.prove(x{i})"
+        bodies.append(f"s.prove(x{i}).ir")
         if policy is not None:
-            proof = f'd.seq(.{{d.lemma("extraClaim", extra.prove(x{i})), {proof}}})'
-        bodies.append(proof + ".ir")
+            extra.append(f"d.encode(extra.prove(x{i}))")
     require(bodies, "no safe entries")
-    program += ['    break :blk "[" ++ ' + ' ++ "," ++ '.join(bodies) + ' ++ "]";', '};',
+
+    def join(parts):
+        return ' ++ "," ++ '.join(parts) or '""'
+
+    program += ['    break :blk "[" ++ s.theory() ++ "," ++ (' + auxiliary + ') ++ ",[" ++ ' + join(bodies)
+                + ' ++ "],[" ++ ' + join(extra) + ' ++ "]]";', '};',
                 'export const zag_plan: [plan.len]u8 linksection("__DATA,__zag") = plan[0..plan.len].*;']
     (folder / "proof.zig").write_text("\n".join(program))
     result = subprocess.run([zig, "build-obj", "proof.zig", "-OReleaseFast", "-fllvm", "-fstrip"],
@@ -222,9 +277,15 @@ def generate(zig, work, entries, timeout, policy=None):
             reason = reason.replace(file + ":", path.name + ":")
         raise ValueError("Zag safety proof failed at comptime\n" + reason.rstrip())
     try:
-        plans = plan_section((folder / "proof.o").read_bytes())
+        theory, auxiliary, plans, claims = plan_section((folder / "proof.o").read_bytes())
         require(isinstance(plans, list) and len(plans) == len(entries), "incomplete safety derivations")
-        return [Lower("Zag.Subject." + name).proof(p)
-                for name, p in zip(entries, plans)], libraries
+        require(isinstance(claims, list) and len(claims) == (len(entries) if policy else 0),
+                "incomplete policy derivations")
+        shared = "\n\n".join(Lower("program").declaration(x) for x in theory)
+        bodies = [Lower("Zag.Subject." + name).proof(p) for name, p in zip(entries, plans)]
+        extra = [(Lower("program").term(prop), Lower("Zag.Subject." + name).proof(p))
+                 for name, (prop, p) in zip(entries, claims)]
+        extension = "\n\n".join(Lower("program").declaration(x) for x in auxiliary)
+        return Derivations(shared, bodies, extension, extra), libraries
     except (KeyError, TypeError, IndexError, RecursionError, ValueError) as e:
         raise ValueError(f"invalid Zag safety derivation: {e}") from e

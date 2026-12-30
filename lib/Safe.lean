@@ -15,12 +15,6 @@ def blank (n : Nat) : Buffer := ⟨n, fun _ => 0⟩
 def resize (b : Buffer) (n : Nat) : Buffer :=
   ⟨n, fun i => if h : i.val < b.size then b.byte ⟨i.val, h⟩ else 0⟩
 
-theorem prefixKept (b : Buffer) (n i : Nat) (small : i < n) (old : i < b.size) :
-    (resize b n).byte ⟨i, small⟩ = b.byte ⟨i, old⟩ := by simp [resize, old]
-
-theorem suffixZero (b : Buffer) (n i : Nat) (small : i < n) (fresh : ¬ i < b.size) :
-    (resize b n).byte ⟨i, small⟩ = 0 := by simp [resize, fresh]
-
 def slice (b : Buffer) (lo hi : Nat) (h : lo ≤ hi ∧ hi ≤ b.size) : Buffer :=
   ⟨hi-lo, fun i => b.byte ⟨lo+i.val, by have := i.isLt; omega⟩⟩
 
@@ -28,9 +22,6 @@ def slice (b : Buffer) (lo hi : Nat) (h : lo ≤ hi ∧ hi ≤ b.size) : Buffer 
 def putBack (b w : Buffer) (lo hi : Nat) : Buffer :=
   ⟨b.size, fun i => if h : lo ≤ i.val ∧ i.val < hi ∧ i.val-lo < w.size
      then w.byte ⟨i.val-lo, h.2.2⟩ else b.byte i⟩
-
-theorem outside (b w : Buffer) (lo hi : Nat) (i : Fin b.size) (away : i.val < lo ∨ hi ≤ i.val) :
-    (putBack b w lo hi).byte i = b.byte i := by unfold putBack; dsimp; split <;> first | rfl | omega
 
 structure Ref where
   slot : Nat
@@ -119,18 +110,6 @@ def Op.ok (e : Env) : Op → Bool
   | .store r i v => permits e r .mut && i.ok e && v.ok e
   | .grow r n => permits e r .owned && n.ok e
 
-def check (e : Env) : Cmd → Bool
-  | .skip => true
-  | .atom op => op.ok e
-  | .seq a b => check e a && check e b
-  | .branch g a b => g.lhs.ok e && g.rhs.ok e && check e a && check e b
-  | .loop g b => g.lhs.ok e && g.rhs.ok e && check e b
-  | .localBuf r n b => (e r.slot).isNone && n.ok e && check (bind e r .owned) b
-  | .loan r t rw lo hi b =>
-    permits e r (access rw) && lo.ok e && hi.ok e && t != r.token &&
-      check (rebind e r t (access rw)) b
-  | .move r t b => permits e r .owned && t != r.token && check (rebind e r t .owned) b
-
 -- Only the first two errors cross the ABI. Pause observes a finite prefix.
 -- Fault means attempting a primitive without its authority or lifetime.
 inductive Code | ok | oom | bounds | pause | fault deriving DecidableEq
@@ -142,9 +121,6 @@ abbrev Oracle := Nat → Bool
 def grow (a : Oracle) (s : State) (r : Ref) (n : Nat) : Out :=
   if a s.calls then ⟨.ok, s.tick.put r.slot (some (resize (s.get r.slot) n))⟩
   else ⟨.oom,s⟩
-
-theorem failurePreserves (s : State) (r : Ref) (n : Nat) :
-    grow (fun _ => false) s r n = ⟨.oom,s⟩ := rfl
 
 def primitive (a : Oracle) (e : Env) (s : State) (op : Op) : Out :=
   if op.ok e then
@@ -207,45 +183,6 @@ def run (a : Oracle) : Nat → Env → State → Cmd → Out
 -- the unique current token, so an old handle cannot access the same slot.
 def Live (e : Env) (s : State) : Prop := ∀ i, (s.heap i).isSome = (e i).isSome
 def Good (e : Env) (o : Out) : Prop := o.code ≠ .fault ∧ Live e o.state
-
-theorem present {e : Env} {r : Ref} {k : Kind} (h : permits e r k = true) :
-    (e r.slot).isSome = true := by
-  unfold permits at h
-  cases h' : e r.slot <;> simp_all
-
-theorem Live.set {e : Env} {s : State} (h : Live e s) (d : Nat) (x : Word) :
-    Live e (s.set d x) := h
-theorem Live.tick {e : Env} {s : State} (h : Live e s) : Live e s.tick := h
-theorem Live.replace {e : Env} {s : State} (h : Live e s) (i : Nat)
-    (hi : (e i).isSome = true) (b : Buffer) : Live e (s.put i (some b)) := by
-  intro j
-  by_cases hj : j = i
-  · subst j; simp [State.put, hi]
-  · simpa [State.put, hj] using h j
-
-theorem Live.fresh {e : Env} {s : State} (h : Live e s) (r : Ref) (b : Buffer) :
-    Live (bind e r .owned) (s.put r.slot (some b)) := by
-  intro j
-  by_cases hj : j = r.slot
-  · simp [State.put,bind,hj]
-  · simpa [State.put,bind,hj] using h j
-
-theorem Live.close {e : Env} {s : State} {r : Ref} (h : Live (bind e r .owned) s)
-    (free : (e r.slot).isNone = true) : Live e (s.put r.slot none) := by
-  intro j
-  by_cases hj : j = r.slot
-  · subst j; simp [State.put, Option.isNone_iff_eq_none.mp free]
-  · simpa [State.put,bind,hj] using h j
-
-theorem Live.change {e : Env} {s : State} {r : Ref} {k : Kind}
-    (hi : permits e r k = true) (t : Nat) :
-    Live (rebind e r t k) s ↔ Live e s := by
-  have same : ∀ j, (rebind e r t k j).isSome = (e j).isSome := by
-    intro j
-    by_cases hj : j = r.slot
-    · subst j; simp [rebind, bind, present hi]
-    · simp [rebind,bind,hj]
-  simp only [Live,same]
 
 def initial (inputs : Nat → Word) : State := ⟨inputs, fun _ => none, 0⟩
 
