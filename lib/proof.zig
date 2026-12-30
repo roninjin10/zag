@@ -198,10 +198,18 @@ fn sorts(comptime S: type) Str {
         out = out ++ (if (i == 0) "" else ",") ++ ident(if (@FieldType(S, f) == Nat) "nat" else "heap");
     return out ++ "]";
 }
+pub const returned: Nat = .{ .ir = "[\"returned\"]" };
+
 pub fn Result(comptime S: type) type {
     return struct {
         ir: Str,
         const Self = @This();
+        pub fn observeWord(self: Self, comptime view: anytype) Result(@TypeOf(view)) {
+            return .{ .ir = binary("observeWord", self.ir, fields(@TypeOf(view), view)) };
+        }
+        pub fn observeVoid(self: Self, comptime view: anytype) Result(@TypeOf(view)) {
+            return .{ .ir = binary("observeVoid", self.ir, fields(@TypeOf(view), view)) };
+        }
         pub fn finishes(self: Self, s: S) Prop {
             return .{ .ir = binary("finish", self.ir, fields(S, s)) };
         }
@@ -332,4 +340,20 @@ pub fn specialize(comptime name: Str, comptime args: anytype) Proof {
 pub const split: Proof = .{ .ir = "[\"split\"]" };
 pub fn each(p: Proof) Proof {
     return .{ .ir = unary("each", p.ir) };
+}
+
+pub fn natCases(comptime name: Str, zero: Proof, succ: Proof) Proof {
+    return .{ .ir = binary("natCases", ident(name), zero.ir ++ "," ++ succ.ir) };
+}
+
+pub fn done(comptime state: anytype) Result(@TypeOf(state)) {
+    return .{ .ir = unary("done", fields(@TypeOf(state), state)) };
+}
+pub fn change(goal: Prop) Proof {
+    return .{ .ir = unary("change", goal.ir) };
+}
+
+/// Identify the policy supplying a proof procedure for diagnostics.
+pub fn inModule(comptime M: type, p: Proof) Proof {
+    return .{ .ir = binary("context", ident(@typeName(M)), p.ir) };
 }

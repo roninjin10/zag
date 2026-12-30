@@ -1,0 +1,21 @@
+const z = @import("zag");
+const Fuel = @This();
+const zero = z.num(0);
+pub const State = struct { byte: z.Nat };
+pub fn read(_: Fuel, s: State, base: z.Nat, index: z.Nat) z.Read(State) {
+    return .{ .state = s, .value = s.byte, .allow = base.eq(zero).both(index.eq(zero)) };
+}
+pub fn write(_: Fuel, _: State, base: z.Nat, index: z.Nat, x: z.Nat) z.Write(State) {
+    return .{ .state = .{ .byte = x }, .allow = base.eq(zero).both(index.eq(zero)) };
+}
+pub fn eval(f: z.Code, gas: z.Nat, x: z.Nat) z.Result(State) {
+    return z.run(f, Fuel{}, z.num(5), .{z.word(gas), z.buf(zero, zero)}, .{ .byte = x });
+}
+const Commit = struct { gas: z.Nat, byte: z.Nat };
+pub const failed = z.num(0xffffffff);
+pub fn commit(result: z.Result(State)) z.Result(Commit) {
+    return result.observeWord(Commit{
+        .gas = z.returned,
+        .byte = z.returned.eq(failed).choose(zero, z.after(State).byte),
+    });
+}

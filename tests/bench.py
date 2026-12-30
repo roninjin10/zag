@@ -19,7 +19,7 @@ print(platform.platform(), platform.machine(), flush=True)
 with tempfile.TemporaryDirectory() as d:
     path = Path(d)
     shutil.copytree(root / "examples", path, dirs_exist_ok=True)
-    src = path / "hello.zag"
+    src = path / "start.zag"
     old = src.read_text()
     for label, args in [("build -c", ["build", "-c", "-o", path / "plain.o"]),
                         ("reflect edit", ["reflect"]), ("check", ["check"])]:

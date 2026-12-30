@@ -23,13 +23,17 @@ export fn main() c_int {
     return 0;
 }
 
-proof use "Arithmetic.lean";
-proof use "Air.lean";
-proof AirProof.Agrees(@air(plus), plus, @text(plus)) by exact AirProof.agrees;
-proof AirProof.SameResult(@air(pipeline), pipeline, @text(pipeline)) by exact AirProof.pipeline;
-proof use "Copy.lean";
-proof use "Meter.lean";
-proof use "AirCopy.lean";
-proof AirCopy.Agreement(@air(copy), copy) by exact AirCopy.agreement;
-proof Copy.Framed(@air(copy)) by exact Copy.framed_of _ AirCopy.summary;
-proof Meter.Exact(@air(copy)) by exact Meter.ofSummary _ AirCopy.summary;
+proof comptime (plus, @air(plus), @text(plus), pipeline, @air(pipeline), @text(pipeline), @air(copy), copy) {
+    const leaf = @import("Leaf.zag");
+    const loop = @import("guillotine/ByteLoop.zag");
+    const Frame = @import("guillotine/Frame.zag");
+    const Meter = @import("guillotine/Meter.zag");
+    return &.{
+        leaf.check(code.plus, code.text_plus, code.air_plus),
+        leaf.check(code.pipeline, code.text_pipeline, code.air_pipeline),
+        loop.prove(code.air_copy, Frame{ .name = "airFrame" }),
+        loop.prove(code.copy, Frame{ .name = "llvmFrame" }),
+        loop.prove(code.air_copy, Meter{ .name = "airTraffic" }),
+        loop.prove(code.copy, Meter{ .name = "llvmTraffic" }),
+    };
+}

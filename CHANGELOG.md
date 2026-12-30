@@ -7,3 +7,5 @@ Initial Zag bootstrap for arm64 macOS. Adds native run and build, erased proof d
 Added the optional instrumented Zig compiler, scalar and structured AIR admission, cross-representation proofs and superseding edit checks with `zag watch`. Regenerate any development receipts after updating.
 
 Added erased `proof comptime` programs, adjacent Zag libraries, typed program reflection, symbolic worlds, proof composition, induction and a checked loop rule. The [two pinned Guillotine examples](examples/guillotine/README.md) run on stock Zig. Existing proof directives still work. Regenerate development receipts after updating.
+
+Migrated the primary examples to Zag, added nested proof imports, programmable return observations, invariant-based state guards, loop diagnostics and the [author guide](docs/authoring.md). The old examples moved to `examples/legacy`. The optional AIR suite exercises both proof boundaries. Change paths in existing scripts and regenerate local receipts.

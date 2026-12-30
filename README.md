@@ -1,100 +1,87 @@
 # Zag
 
-Write the runtime in Zig. Choose a meaning of execution and prove a proposition about **the code Zig compiled**. A Zag file ends with optional proof declarations.
+Zag adds an optional proof phase to Zig. Write the program, its model, the claim and the proof in Zag. The proof runs at comptime over typed data captured from the **same compilation** that produces the native object.
 
 ```zig
 export fn plus(a: u32, b: u32) u32 {
     return a +% b;
 }
 
-proof use "Arithmetic.lean";
-proof Arithmetic.wrap(plus) by exact Arithmetic.wrap_ok;
-proof Arithmetic.leaf(plus, @text(plus)) by exact Arithmetic.leaf_ok;
+proof comptime (plus) {
+    const a = z.nat("a");
+    const b = z.nat("b");
+    const limit = z.num(1 << 32);
+    const result = z.pure(code.plus, .{z.word(a), z.word(b)});
+    return &.{
+        z.claim(@src(), "wrapping", z.all(.{a, b},
+            a.lt(limit).implies(b.lt(limit).implies(
+                result.returns(a.add(b).mod(limit), .{})))),
+            z.seq(.{z.intro(.{"a", "b", "ha", "hb"}), z.refl})),
+    };
+}
 ```
 
-The first theorem quantifies over every pair of 32-bit inputs. The second decodes two AArch64 words extracted from the object and compares their modeled return value to the first program. Both are model claims. See [the exact assumptions](docs/evidence.md).
+Here `code.plus` is a captured function. The proof introduces both inputs and their bounds, then asks the checker to reduce both sides to the same value. The result holds for every pair of 32-bit inputs in the block interpreter. It leaves the compiler, ABI and native execution as assumptions. [Read the exact scope](docs/evidence.md).
 
-## Run the starter
+## First run
 
-Use Apple Silicon macOS 15 or later with Command Line Tools (`cc`), Python 3.12+ and Zig **0.17.1** on PATH. For proofs, install Lean **4.35.0** with `elan toolchain install leanprover/lean4:v4.35.0` and put `~/.elan/bin` on PATH. A direct installation of that Lean release also works. The toolchain pins are in `.zigversion` and `lean-toolchain`. Development was on macOS 27.2.1 arm64 with Python 3.14.4.
+Use Apple Silicon macOS 15 or later, Command Line Tools (`cc`), Python 3.12+ and Zig **0.17.1** on PATH. Proof checking also needs the Lean **4.35.0** backend. Install with `elan toolchain install leanprover/lean4:v4.35.0` and put `~/.elan/bin` on PATH, or use that release directly. The pins live in `.zigversion` and `lean-toolchain`. The repository is private. Only build trusted projects.
 
 ```sh
 git clone git@github.com:roninjin10/zag.git
 cd zag
-./zag run examples/hello.zag
+./zag run examples/start.zag
+./zag check examples/start.zag
+./zag reflect examples/start.zag
+```
+
+Expect `Hello, Zag!`, `kernel replay accepted 1`, then a typed block containing `.op = .add`. A nonzero status means failure. If a version check fails, check `which zig`, `zig version` and `lean --version` in that shell. Runtime builds need no proof tools or network. `reflect` runs comptime and displays the captured input without checking the claim.
+
+## Write a policy
+
+Start with the [Zag author guide](docs/authoring.md). It walks through a new state machine, induction, a failing policy and a repair. The [proof library](lib/proof.zig) is ordinary Zig code.
+
+```sh
+./zag check examples/guillotine/ops.zag
+./zag check examples/guillotine/relay.zag
+./zag check examples/arena.zag
+./zag check examples/gas.zag
 ./zag check examples/hello.zag
 ```
 
-Expect `Hello, Zag!` and `kernel replay accepted 5`. A nonzero exit means failure. If Zig reports an unknown option or the version check fails, check `which zig` and `zig version` in that shell. No package install, network access or Lean invocation is needed for a runtime build. The repository is private. You need read access to clone it. Only check trusted projects. Zig comptime, Lean tactics and commands run with your user permissions.
+| Program | What to inspect | Expected replay count |
+| --- | --- | ---: |
+| [Guillotine excerpts](examples/guillotine/README.md) | Actual inlined copy and word count. Verify every byte, framing, traffic and rounding. | 3 |
+| [Relay](examples/guillotine/Handshake.zag) | A write must consume the pending byte at the next index. | 1 |
+| [Arena](examples/arena.zag) | Same returned graph, different root liveness between writes. | 3 |
+| [Gas](examples/gas.zag) | Batching preserves committed results. One unit of gas distinguishes discarded frames. | 2 |
+| [Hello](examples/hello.zag) | Copy contracts and a Zag interpreter for a small AArch64 leaf. | 3 |
 
-## Check post-Sema AIR
-
-The [optional compiler build](docs/compiler.md) applies pinned Zean instrumentation to the Zig 0.17.1 release. With that compiler on PATH, run the following.
-
-```sh
-./zag run examples/air.zag
-./zag check examples/air.zag
-```
-
-Expect five checked claims. Two arithmetic examples compare AIR, unoptimized LLVM IR and the emitted AArch64 words. The byte-copy example proves that its AIR and LLVM models return the same outcome under **every** memory handler at the stated fuel budget. It transfers the frame and access-count results to AIR. A stock compiler cannot satisfy an `@air` request.
+Use `./zag watch examples/guillotine/relay.zag` during edits. It watches nested library imports and cancels obsolete checks. Each edit still starts a full check. Stop with Ctrl-C. A failed proof means the claim was not established. It can also mean the procedure needs a lemma.
 
 ## Gate a build
 
 ```sh
 out=$(mktemp -d)
-./zag check examples/hello.zag --emit-object "$out/hello.o" --record "$out/build.json" &&
+./zag check examples/start.zag --emit-object "$out/hello.o" --record "$out/build.json" &&
   cc "$out/hello.o" -o "$out/hello" && "$out/hello"
-./zag check examples/hello.zag --against "$out/build.json"
-./zag build examples/hello.zag -c -o "$out/plain.o"
+./zag check examples/start.zag --against "$out/build.json"
+./zag build examples/start.zag -c -o "$out/plain.o"
 cmp "$out/hello.o" "$out/plain.o"
 ```
 
-Use a fresh path per build. The checker stages the captured bytes privately and atomically publishes the object only after replay and input revalidation. It never recompiles for publication. Pre-existing outputs stop the command before verification. Use the exit status as the gate. `--against` compares all recorded identities and rechecks from scratch. Receipts are local change detectors. Keep them with the source revision and test logs. An object hash alone proves no theorem.
+Expect another greeting, a successful replay and silent `cmp`. Use a fresh path for each output and check the exit status. The object comes directly from capture. A separate proof-only compilation generates proof data and adds no bytes to it. The gate rechecks inputs and publishes the captured object only after kernel replay. Existing files block publication. A receipt detects changes locally and `--against` always replays. Keep the source, receipt and test logs together. Remove only your scratch outputs when done.
 
-## Change the policy
+## Earlier compiler capture
 
-- [hello.zag](examples/hello.zag) proves wrapping arithmetic, scalar instruction correspondence, a general induction rule for the copy loop, byte equality and framing, and exact logical traffic.
-- [Meter.lean](examples/Meter.lean) adds a world, an interpreter for read and write effects, a proposition and a tactic. The copy proof works for every handler meeting the stated invariant. This library derives its own result without changing the compiler.
-- [arena.zag](examples/arena.zag) and [Arena.lean](examples/Arena.lean) distinguish a returned graph from liveness after each logical store. Reuse of a slot advances its generation. The two orders agree on return. Rewinding before restoring violates continuous liveness.
-- [gas.zag](examples/gas.zag) and [Gas.lean](examples/Gas.lean) prove that batching two operations preserves committed results. Observing a discarded frame distinguishes the programs with one unit of gas.
+Stock Zag uses Zig's unoptimized LLVM output. The [optional instrumented compiler](docs/compiler.md) also captures post-Sema AIR before legalization. With that compiler on PATH, `./zag check examples/air.zag` replays six claims. The same Zag induction procedure handles both AIR and LLVM loops. The [scalar library](examples/Leaf.zag) interprets actual AIR and object words at comptime. The kernel checks data equality and the resulting expressions. The correctness of that comptime interpretation is an assumption.
 
-```sh
-./zag run examples/arena.zag
-./zag check examples/arena.zag
-./zag run examples/gas.zag
-./zag check examples/gas.zag
-./zag reflect examples/hello.zag > "$out/Proof.lean"
-```
-
-Use `./zag watch examples/hello.zag` to follow source and proof library edits. Each edit invalidates the current result and cancels obsolete checks. Stop with Ctrl-C. Watch performs fresh checks and never publishes objects. Inspect the generated definitions and goals with `reflect`. Edit `i < n` to `i <= n` in a scratch copy of the examples and run **only** `check` on that mutation. It should fail. Do not execute the out-of-bounds loop. Proof diagnostics use line numbers in the generated file.
-
-To add a policy, put this in `examples/Cost.lean` in your working copy.
-
-```lean
-open Zag
-namespace Cost
-def TwoPerByte (p : Fn) : Prop :=
-  ∀ n, n < 2^64 → ∃ r w,
-    run p Meter.traffic (3*n+4) [.buf 0 0, .buf 1 0, .word n] (0,0)
-      = .done none (r,w) ∧ r+w = 2*n
-theorem cost : TwoPerByte Subject.copy := by
-  intro n hn
-  exact ⟨n, n, Meter.ofSummary _ Copy.summary n hn, by omega⟩
-end Cost
-```
-
-Append these lines to `examples/hello.zag` and run `./zag check examples/hello.zag`. Expect six replayed claims. The ordinary object stays identical.
-
-```zig
-proof use "Cost.lean";
-proof Cost.TwoPerByte(copy) by exact Cost.cost;
-```
-
-## Development
+## Development and compatibility
 
 ```sh
+python3 tests/comptime.py
 python3 tests/check.py
 python3 tests/bench.py -n 7
 ```
 
-The tests include native execution, mutation rejection, axiom auditing, proof erasure, the single-compile gate and differential execution of the captured models. See [evidence and limitations](docs/evidence.md) and the [changelog](CHANGELOG.md). This is a development checkout. No previous release, stable receipt compatibility or registry installation exists. Preserve your sources, upgrade by checking out the target revision and its pinned tools, then regenerate receipts at new paths. Revert to the prior revision and toolchains to recover. Delete only your own scratch outputs when finished. Build workspaces are temporary.
+The [compatibility suite](examples/legacy) preserves the earlier direct backend proofs, including stronger all-handler loop agreement and direct decoding inside replay. These are separate from the Zag-only examples. See [verification](docs/verification.md), [limitations](docs/evidence.md) and the [changelog](CHANGELOG.md). This development checkout has no published release or registry installation. On upgrade, preserve your sources, select the target revision and its pinned tools, and regenerate receipts at fresh paths. Restore the old revision and toolchains to recover. Existing directive syntax remains supported. Avoid mixing the two forms in one file.

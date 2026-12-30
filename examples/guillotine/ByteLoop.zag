@@ -43,9 +43,9 @@ pub fn prove(comptime code: z.Code, comptime policy: anytype) z.Claim {
     const post = policy.observe(z.after(S), n);
     return z.claim(@src(), policy.name, z.all(policy.variables(n),
         n.lt(z.num(1 << 64)).implies(result.ensures(post))),
-        z.seq(.{policy.introduce(), z.loop(result, post, .{
+        z.inModule(@TypeOf(policy), z.seq(.{policy.introduce(), z.loop(result, post, .{
             .head = head.label, .count = n, .stride = stride, .tail = tail, .entry = 1,
             .bindings = &live, .invariant = policy.observe(z.current(S), index),
             .base = policy.base(), .advance = policy.advance(index), .finish = z.exact("inv"),
-        })}));
+        })})));
 }

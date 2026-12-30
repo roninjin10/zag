@@ -20,11 +20,11 @@ export fn main() c_int {
     return if (plus(0xffffffff, 2) == 1) 0 else 1;
 }
 
-proof use "Arithmetic.lean";
-proof Arithmetic.wrap(plus) by exact Arithmetic.wrap_ok;
-proof Arithmetic.leaf(plus, @text(plus)) by exact Arithmetic.leaf_ok;
-proof use "Copy.lean";
-proof Copy.Summary(copy) by exact Copy.summary;
-proof Copy.Framed(copy) by exact Copy.framed;
-proof use "Meter.lean";
-proof Meter.Exact(copy) by count_traffic;
+proof comptime (plus, @text(plus), copy) {
+    const loop = @import("guillotine/ByteLoop.zag");
+    return &.{
+        @import("Leaf.zag").add(code.plus, code.text_plus),
+        loop.prove(code.copy, @import("guillotine/Frame.zag"){}),
+        loop.prove(code.copy, @import("guillotine/Meter.zag"){}),
+    };
+}

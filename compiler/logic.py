@@ -88,14 +88,25 @@ class Lower:
                 h, _ = self.handler(handler, ctx)
                 params = ", ".join(map(t, args))
                 return f"(Zag.run {f} {h} {t(fuel)} [{params}] {product(list(map(t,initial)))})"
+            case ["returned"]:
+                require(ctx.get("return"), "returned requires observeWord")
+                return "_returned"
+            case ["observeWord" | "observeVoid" as op, run, fields]:
+                word = op == "observeWord"
+                binder = "_returned _after" if word else "_after"
+                local = {**ctx, "after": self.width(run), "return": word}
+                view = product([self.term(field, local) for field in fields])
+                return f"(Zag.{op} {t(run)} (fun {binder} => {view}))"
             case ["returns", e, x, s]:
                 return f"({t(e)} = .done (some (.word {t(x)})) {product(list(map(t,s)))})"
+            case ["done", s]:
+                return "(Zag.Outcome.done none " + product(list(map(t,s))) + ")"
             case ["finish", e, s]:
                 return f"({t(e)} = .done none {product(list(map(t,s)))})"
             case ["fault", e]:
                 return f"({t(e)} = .fault)"
             case ["ensures", e, condition]:
-                p = self.term(condition, dict(ctx, after=len(e[2][0])))
+                p = self.term(condition, dict(ctx, after=self.width(e)))
                 return f"(∃ _after, {t(e)} = .done none _after ∧ {p})"
             case ["air", key, n, body, result]:
                 steps = []
@@ -108,6 +119,12 @@ class Lower:
                 return f"({self.ref(key,'Text')}.words = [{', '.join(map(number,words))}])"
             case _:
                 raise ValueError("unknown or ill-formed expression")
+
+    def width(self, result):
+        if result[0] == "run":
+            return len(result[2][0])
+        require(result[0] in ("observeVoid", "observeWord"), "expected execution")
+        return len(result[2])
 
     def handler(self, data, ctx):
         kinds, ok, value, read, allowed, write = data
@@ -129,7 +146,7 @@ class Lower:
     def simplify(self):
         subjects = ["Zag.Subject." + key for key in self.subjects]
         return "simp [*, " + ", ".join(subjects + [
-            "Zag.run", "Zag.execute", "Zag.initial", "List.find?", "Zag.evalBlock",
+            "Zag.observeWord", "Zag.observeVoid", "Zag.run", "Zag.execute", "Zag.initial", "List.find?", "Zag.evalBlock",
             "List.foldlM", "Zag.step", "Zag.operand", "Zag.put", "Zag.evaluateOp"]) + "]"
 
     def loop(self, run, post, count, pc, stride, tail, entry, rows, inv, base, advance, finish):
@@ -151,6 +168,14 @@ class Lower:
                   "Zag.operand, Zag.put, Zag.evaluateOp")
         cost = f"{stride} * _k + {tail}"
         budget = f"{stride} * {n} + {tail}"
+        def guards(p, fact="v_inv"):
+            # Rewrite from the current invariant, including nested conjunctions.
+            # Leave quantified heap equalities to the user's preservation proof.
+            if p[0] == "and":
+                return guards(p[1], fact + ".1") + guards(p[2], fact + ".2")
+            return [] if p[0] in ("all", "exists", "implies") else [fact]
+
+        hints = "".join(", " + fact for fact in guards(inv))
         step_facts = ("    · first | rfl | assumption | simp [Zag.put, " + names + "]\n") * len(rows)
         first_facts = "· rfl\n" * len(rows)
         return f"""have _walk (_k v_index : Nat) (_rem : v_index + _k = {n})
@@ -160,6 +185,7 @@ class Lower:
       .done none _after ∧ {conclusion} := by
   induction _k generalizing v_index _current _regs _cells with
   | zero =>
+    -- zag.finish
     have _end : ¬ v_index < {n} := by omega
     refine ⟨_current, ?_, ?_⟩
     · simp [{common}, {names}, _end]
@@ -167,20 +193,24 @@ class Lower:
       rw [_last] at v_inv
 {indent(indent(indent(self.proof(finish))))}
   | succ _k _ih =>
+    -- zag.trip
     have v_lt : v_index < {n} := by omega
     have _next : v_index + 1 < 2^64 := by omega
     rw [show {stride} * (_k+1) + {tail} = ({cost}) + {stride} by omega]
     generalize _fuel : {cost} = _budget
-    conv => enter [1, _after, 1, 1]; simp [{common}, {names}, v_lt, _next]
+    conv => enter [1, _after, 1, 1]; simp [{common}, {names}, v_lt, _next{hints}]
     rw [← _fuel]
     apply _ih (v_index + 1) (by omega)
-{step_facts}{indent(indent(self.proof(advance)))}
+{step_facts}    -- zag.advance
+{indent(indent(self.proof(advance)))}
+-- zag.entry
 rw [show {self.term(fuel)} = ({budget}) + {entry} by omega]
 generalize _fuel : {budget} = _budget
 conv => enter [1, _after, 1, 1]; simp [Zag.run, Zag.initial, {common}]
 rw [← _fuel]
 apply _walk {n} 0 (Nat.zero_add _)
-{first_facts}{self.proof(base)}"""
+{first_facts}-- zag.base
+{self.proof(base)}"""
 
     def proof(self, p):
         sub = self.proof
@@ -198,6 +228,7 @@ apply _walk {n} 0 (Nat.zero_add _)
                 return "intro " + " ".join(map(var, vs))
             case ["linear"]: return "omega"
             case ["reduce"]: return self.simplify()
+            case ["change", goal]: return "change " + self.term(goal)
             case ["refl"]: return "rfl"
             case ["assumption"]: return "assumption"
             case ["decide"]: return "decide"
@@ -206,6 +237,9 @@ apply _walk {n} 0 (Nat.zero_add _)
             case ["cases", condition, yes, no]:
                 return ("by_cases " + self.fresh() + " : " + self.term(condition) +
                         "\n·\n" + indent(sub(yes)) + "\n·\n" + indent(sub(no)))
+            case ["natCases", x, base, step]:
+                return (f"cases {var(x)} with\n| zero =>\n" + indent(sub(base)) +
+                        f"\n| succ {var(x)} =>\n" + indent(sub(step)))
             case ["induction", x, base, step]:
                 return (f"induction {var(x)} with\n| zero =>\n" + indent(sub(base)) +
                         f"\n| succ {var(x)} v_ih =>\n" + indent(sub(step)))
@@ -228,6 +262,9 @@ apply _walk {n} 0 (Nat.zero_add _)
             require(kind in ("lemma","claim") and name(label) not in names, "bad or duplicate claim")
             names.add(label)
             where = locations[file] + ":" + number(line) + ": " + label
+            if proof[0] == "context":
+                _, module, proof = proof
+                where = locations[module + ".zig"] + " via " + where
             self.used = {}
             self.statement = True
             statement = self.term(term)
@@ -238,7 +275,10 @@ apply _walk {n} 0 (Nat.zero_add _)
             predicate = "Zag.Spec." + label
             goal = " ".join([predicate] + ["Zag.Subject." + k for k in self.used])
             self.statement = False
-            pf = self.proof(proof)
+            try:
+                pf = self.proof(proof)
+            except ValueError as exc:
+                raise ValueError(where + ": " + str(exc)) from exc
             theorem = "Zag.checked" + str(len(goals))
             spans.append((sum(part.count("\n")+1 for part in out)+1, where))
             out += [f"def {predicate} {args} : Prop := {statement}",

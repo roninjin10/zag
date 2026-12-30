@@ -1,0 +1,41 @@
+// Two one-byte nodes. Slot zero lives throughout, slot one is reused.
+// a[0] is the high water mark, a[1] the root, a[2] the second node's parent.
+export fn restoreFirst(a: [*]u8) void {
+    const old = a[1];
+    const mark = a[0];
+    a[0] = 2;
+    a[2] = old;
+    a[1] = 1;
+    a[1] = old;
+    a[0] = mark;
+    a[0] = 2;
+    a[2] = 0;
+}
+
+export fn rewindFirst(a: [*]u8) void {
+    const old = a[1];
+    const mark = a[0];
+    a[0] = 2;
+    a[2] = old;
+    a[1] = 1;
+    a[0] = mark;
+    a[1] = old;
+    a[0] = 2;
+    a[2] = 0;
+}
+
+extern "c" fn puts(s: [*:0]const u8) c_int;
+export fn main() c_int {
+    var left = [3]u8{ 1, 0, 0 };
+    var right = left;
+    restoreFirst(&left);
+    rewindFirst(&right);
+    for (left, right) |a, b| if (a != b) return 1;
+    _ = puts("Same final arena. Check the lifetime of the root between writes.");
+    return 0;
+}
+
+proof use "Arena.lean";
+proof Arena.SameReturn(restoreFirst, rewindFirst) by exact Arena.same;
+proof Arena.AlwaysLive(restoreFirst) by exact Arena.live;
+proof Arena.Dangling(rewindFirst) by exact Arena.dangling;

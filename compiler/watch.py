@@ -27,8 +27,8 @@ def snapshot(source, use):
         seen.add(path)
         text = consume(path).decode(errors="replace")
         for lib in IMPORT.findall(text):
-            child = (source.parent / lib).resolve()
-            if child.parent == source.parent and child not in seen:
+            child = (path.parent / lib).resolve()
+            if source.parent in child.parents and child not in seen:
                 visit(child)
         return text
 

@@ -10,7 +10,7 @@ from .logic import Lower, name
 from .view import describe
 
 HEADER = re.compile(r"proof comptime\s*\((.*)\)\s*\{")
-IMPORT = re.compile(r'@import\("([A-Za-z][A-Za-z0-9_]*\.zag)"\)')
+IMPORT = re.compile(r'@import\("((?:[A-Za-z][A-Za-z0-9_]*/)*[A-Za-z][A-Za-z0-9_]*\.zag)"\)')
 
 
 def plan_section(obj):
@@ -54,16 +54,19 @@ def translate(zig, work, source, lines, ir, obj, core, api, timeout):
         subjects[key] = definition
 
     locations = {"check.zig": source.name, "proof.zig": "Zag proof library"}
-    def imports(text):
+    modules = {}
+
+    def imports(text, parent):
         def copy(m):
-            lib = m[1]
-            path = (source.parent / lib).resolve()
-            require(path.parent == source.parent, "proof libraries must be local")
-            file = "module_" + lib[:-4] + ".zig"
+            path = parent / m[1]
+            require(path == path.resolve() and source.parent in path.parents,
+                    "proof libraries must be local files without symlinks")
+            lib = str(path.relative_to(source.parent))
+            file = modules.setdefault(lib, f"module_{len(modules)}.zig")
             if lib not in libraries:
                 libraries[lib] = path.read_bytes()
                 locations[file] = lib
-                (work / file).write_text(imports(libraries[lib].decode()))
+                (work / file).write_text(imports(libraries[lib].decode(), path.parent))
             return f'@import("{file}")'
         return IMPORT.sub(copy, text).replace('@import("zag")', '@import("proof.zig")')
 
@@ -75,7 +78,7 @@ const plan = blk: { @setEvalBranchQuota(5000000); break :blk z.encode(goals()); 
 export const zag_plan: [plan.len]u8 linksection("__DATA,__zag") = plan[0..plan.len].*;
 """
     (work / "check.zig").write_text("\n"*runtime.count(b"\n") + prologue +
-                                     imports(b"".join(lines[1:]).decode()) + suffix)
+                                     imports(b"".join(lines[1:]).decode(), source.parent) + suffix)
     proc = subprocess.run([zig,"build-obj","check.zig","-OReleaseFast","-fllvm","-fstrip"],
                           cwd=work, capture_output=True, text=True, timeout=timeout)
     if proc.returncode:
@@ -91,10 +94,40 @@ export const zag_plan: [plan.len]u8 linksection("__DATA,__zag") = plan[0..plan.l
     return libraries, goals, air, script, spans
 
 
-def diagnose(output, spans):
-    errors = []
-    for n, reason in re.findall(r"Proof.lean:(\d+):\d+: error[^:]*: ([^\n]*)", output):
-        where = next((place for start, place in reversed(spans) if start <= int(n)), None)
-        if where:
-            errors.append(f"{where}: proof not established ({reason[:145]})")
-    return "\n".join(dict.fromkeys(errors)) or output[:800]
+STAGES = {
+    "trip": "loop step could not reach the next header. Check read.allow, write.allow, the invariant, stride and register bindings.",
+    "advance": "advance did not restore the invariant for index + 1. Check the state after both transitions.",
+    "entry": "entry did not establish the loop register bindings. Check entry fuel, arguments and initial cells.",
+    "base": "base did not establish the invariant at index 0. Compare initial() with observe(state, 0).",
+    "finish": "finish did not establish the final observation. Check the exit path and final invariant.",
+}
+
+
+def diagnose(output, spans, script):
+    """Map proof failures to the author-facing claim and induction phase."""
+    errors = {}
+    lines = script.decode().splitlines()
+    for match in re.finditer(r"Proof.lean:(\d+):\d+: error[^:\n]*: ([^\n]*)", output):
+        n, reason = int(match[1]), match[2]
+        loc = next(((i, s) for i, s in reversed(spans) if i <= n), None)
+        if not loc or loc[1] in errors:
+            continue
+        start, where = loc
+        region = lines[start-1:n]
+        stage = next((s.strip()[7:] for s in reversed(region) if s.strip().startswith("-- zag.")), None)
+        if stage in STAGES:
+            hint = STAGES[stage]
+        elif "rfl" in reason:
+            hint = "z.refl could not equate both sides. Check the captured operation and expected result, or rewrite with a lemma."
+        elif "omega" in reason:
+            hint = "z.linear needs more arithmetic facts. Check the bounds and hypotheses introduced by z.intro."
+        elif "unsolved goals" in reason:
+            hint = "the proof left an obligation open. Supply another step after simplification or handle both branches."
+        elif "change" in reason:
+            hint = "z.change supplied a different proposition. Both forms must reduce to the same goal."
+        elif "unknown identifier" in reason.lower():
+            hint = "unbound name. Check z.all, z.intro and local lemma names."
+        else:
+            hint = "check the statement, proof steps and order of introduced names."
+        errors[where] = f"{where}: proof not established\n  {hint}"
+    return "\n".join(errors.values()) or ("backend failed before a Zag goal was identified\n" + output[:600])

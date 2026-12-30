@@ -72,6 +72,52 @@ class Comptime(unittest.TestCase):
         self.src.write_text(self.src.read_text().replace("42", "41"))
         self.reject("price: proof not established")
 
+    def test_author_guide(self):
+        tutorial = (ROOT / "docs/authoring.md").read_text().split("```zig\n")[1].split("```")[0]
+        model = self.dir / "Cost.zag"
+        model.write_text(tutorial)
+        examples = ROOT / "examples/guillotine"
+        self.src.write_text((examples / "relay.zag").read_text().replace("Handshake.zag", "Cost.zag"))
+        shutil.copy(examples / "ByteLoop.zag", self.dir)
+        self.gate(1)
+        model.write_text(tutorial.replace("add(z.num(3))", "add(z.num(4))"))
+        self.reject("advance did not restore the invariant")
+        model.write_text(model.read_text().replace("mul(z.num(5))", "mul(z.num(6))"))
+        self.assertIn("kernel replay accepted 1", command(ZAG, "check", self.src))
+        self.reject("stale receipt", "--against", self.receipt)
+
+    def test_state_dependent_guards(self):
+        shutil.copytree(ROOT / "examples/guillotine", self.dir, dirs_exist_ok=True)
+        self.src = self.dir / "relay.zag"
+        self.gate(1)
+        model = self.dir / "Handshake.zag"
+        original = model.read_text()
+        model.write_text(original.replace("s.pending.eq(full)", "s.pending.eq(idle)"))
+        self.reject("Check read.allow, write.allow")
+        model.write_text(original.replace("next = s.next.add(z.num(1))", "next = s.next.add(z.num(2))"))
+        self.reject("advance did not restore")
+        model.write_text(original.replace("next = z.num(0)", "next = z.num(1)"))
+        self.reject("base did not establish")
+        model.write_text(original)
+        self.src.write_text(self.src.read_text().replace("= src[i];", "= src[i] +% 1;"))
+        self.reject("Handshake.zag via ByteLoop.zag")
+
+    def test_observations(self):
+        shutil.copytree(ROOT / "examples", self.dir, dirs_exist_ok=True)
+        for filename, count in [("hello", 3), ("arena", 3), ("gas", 2)]:
+            self.src = self.dir / (filename + ".zag")
+            command(ZAG, "run", self.src)
+            report = command(ZAG, "check", self.src)
+            self.assertIn(f"kernel replay accepted {count}", report)
+            if filename == "hello":
+                self.assertIn("outside kernel replay", report)
+        self.src.write_text(self.src.read_text().replace(".byte = one", ".byte = zero"))
+        self.reject("failedFrames: proof not established")
+        self.src = self.dir / "arena.zag"
+        self.src.write_text(self.src.read_text().replace("right.finishes(A.finish(seed, z.num(1)))",
+                                                        "right.finishes(A.finish(seed, z.num(0)))"))
+        self.reject("temporaryGap: proof not established")
+
     def test_contracts(self):
         shutil.copytree(ROOT / "examples/guillotine", self.dir, dirs_exist_ok=True)
         self.src = self.dir / "ops.zag"

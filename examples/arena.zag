@@ -35,7 +35,22 @@ export fn main() c_int {
     return 0;
 }
 
-proof use "Arena.lean";
-proof Arena.SameReturn(restoreFirst, rewindFirst) by exact Arena.same;
-proof Arena.AlwaysLive(restoreFirst) by exact Arena.live;
-proof Arena.Dangling(rewindFirst) by exact Arena.dangling;
+proof comptime (restoreFirst, rewindFirst) {
+    const A = @import("Lifetime.zag");
+    const seed = z.nat("seed");
+    const left = A.trial(code.restoreFirst, seed);
+    const right = A.trial(code.rewindFirst, seed);
+    const steps = z.seq(.{z.intro(.{"seed"}), z.refl});
+    const gen = seed.add(z.num(1));
+    const live = A.finish(seed, z.num(0));
+    // Only the publication of slot one leaves a symbolic identity comparison.
+    const publication = z.num(1).eq(z.num(0)).either(z.num(2).eq(z.num(2))
+        .both(z.num(1).eq(z.num(1))).both(gen.eq(gen)));
+    const recorded = A.finish(seed, publication.choose(z.num(0), z.num(1)));
+    return &.{
+        z.claim(@src(), "returnedGraph", z.all(.{seed}, A.graph(left).eq(A.graph(right))), steps),
+        z.claim(@src(), "liveThroughout", z.all(.{seed}, left.finishes(live)),
+            z.seq(.{z.intro(.{"seed"}), z.change(z.done(recorded).finishes(live)), z.reduce})),
+        z.claim(@src(), "temporaryGap", z.all(.{seed}, right.finishes(A.finish(seed, z.num(1)))), steps),
+    };
+}

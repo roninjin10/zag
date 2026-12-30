@@ -176,7 +176,7 @@ def verify(opts, work, source, original, proof, zig, started):
     if proc.returncode:
         reason = proc.stdout + proc.stderr
         if spans:
-            raise ValueError(diagnose(reason, spans))
+            raise ValueError(diagnose(reason, spans, script))
         raise ValueError("lean failed\n" + reason)
     elaborated = time.monotonic()
     result = invoke(common + ["--run", "Replay.lean"] + record["goals"], work,
@@ -207,6 +207,8 @@ def verify(opts, work, source, original, proof, zig, started):
         publish(opts.emit_object, obj)
         print(f"Emitted {opts.emit_object} · sha256 {record['object']}")
     print(result.stdout.strip())
+    if spans and any("Zag.Subject.text_" in g for g in record["goals"]):
+        print("Text matches bind words only. Comptime instruction interpretation is outside kernel replay.")
     print("Checked model claims only. Source validity, callers and backend preservation are open.")
     print(f"capture {captured-started:.3f}s · elaborate {elaborated-captured:.3f}s · "
           f"replay {time.monotonic()-elaborated:.3f}s")

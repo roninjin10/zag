@@ -114,3 +114,22 @@ def run (p : Fn) (h : Handler S) (fuel : Nat) (args : List Val) (s : S) : Outcom
 def noMemory : Handler Unit := ⟨fun _ _ _ => none, fun _ _ _ _ => none⟩
 
 end Zag
+
+namespace Zag
+
+/-- A library can select any observation of the final world and word.
+    Faults and timeouts remain visible. The two projections expect distinct
+    return kinds, checked at the point of observation. -/
+def observeWord {S T : Type} (result : Outcome S) (project : Nat → S → T) : Outcome T :=
+  match result with
+  | .done (some (.word n)) s => .done none (project n s)
+  | .timeout => .timeout
+  | _ => .fault
+
+def observeVoid {S T : Type} (result : Outcome S) (project : S → T) : Outcome T :=
+  match result with
+  | .done none s => .done none (project s)
+  | .timeout => .timeout
+  | _ => .fault
+
+end Zag

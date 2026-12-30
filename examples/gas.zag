@@ -24,6 +24,28 @@ export fn main() c_int {
     return 0;
 }
 
-proof use "Gas.lean";
-proof Gas.Committed(perOp, batched) by exact Gas.equivalent;
-proof Gas.Separated(perOp, batched) by exact Gas.witness;
+proof comptime (perOp, batched) {
+    const F = @import("Fuel.zag");
+    const g = z.nat("g");
+    const x = z.nat("x");
+    const a = F.eval(code.perOp, g, x);
+    const b = F.eval(code.batched, g, x);
+    const one = z.num(1);
+    const zero = z.num(0);
+    return &.{
+        z.claim(@src(), "committed", z.all(.{g, x},
+            g.lt(z.num(1 << 32)).implies(x.lt(z.num(256)).implies(
+                F.commit(a).eq(F.commit(b))))),
+            z.seq(.{
+                z.intro(.{"g", "x", "gasBound", "byteBound"}),
+                z.natCases("g", z.refl, z.natCases("g", z.refl, z.seq(.{
+                    z.have("enough", g.add(one).add(one).lt(z.num(2)).neg(), z.linear),
+                    z.reduce,
+                }))),
+            })),
+        z.claim(@src(), "failedFrames",
+            F.eval(code.perOp, one, zero).returns(F.failed, .{ .byte = one }).both(
+            F.eval(code.batched, one, zero).returns(F.failed, .{ .byte = zero })),
+            z.pair(z.refl, z.refl)),
+    };
+}

@@ -1,0 +1,54 @@
+// One permanent node and a second slot that can be reclaimed and reused.
+const z = @import("zag");
+const Arena = @This();
+const zero = z.num(0);
+const one = z.num(1);
+const two = z.num(2);
+pub const State = struct {
+    generation: z.Nat,
+    limit: z.Nat,
+    root: z.Nat,
+    identity: z.Nat,
+    linked: z.Nat,
+    ever_stale: z.Nat,
+};
+
+pub fn read(_: Arena, s: State, b: z.Nat, i: z.Nat) z.Read(State) {
+    return .{
+        .state = s, .value = i.eq(zero).choose(s.limit, s.root),
+        .allow = b.eq(zero).both(i.lt(two)),
+    };
+}
+
+pub fn write(_: Arena, s: State, b: z.Nat, i: z.Nat, x: z.Nat) z.Write(State) {
+    const alloc = i.eq(zero).both(x.eq(two)).both(s.limit.eq(one));
+    const rewind = i.eq(zero).both(x.eq(one)).both(s.limit.eq(two));
+    const publish = i.eq(one).both(x.le(one));
+    const link = i.eq(two).both(x.eq(zero)).both(s.limit.eq(two));
+    var t = s;
+    t.generation = alloc.choose(s.generation.add(one), s.generation);
+    t.limit = i.eq(zero).choose(x, s.limit);
+    t.linked = i.eq(zero).choose(zero, link.choose(one, s.linked));
+    t.root = publish.choose(x, s.root);
+    t.identity = publish.choose(x.eq(one).choose(s.generation, zero), s.identity);
+    const live = t.root.eq(zero).either(t.limit.eq(two)
+        .both(t.linked.eq(one)).both(t.identity.eq(t.generation)));
+    t.ever_stale = live.choose(s.ever_stale, one);
+    return .{ .state = t, .allow = b.eq(zero).both(alloc.either(rewind).either(publish).either(link)) };
+}
+
+pub fn trial(f: z.Code, seed: z.Nat) z.Result(State) {
+    return z.run(f, Arena{}, one, .{z.buf(zero, zero)}, .{
+        .generation = seed, .limit = one, .root = zero, .identity = zero,
+        .linked = zero, .ever_stale = zero,
+    });
+}
+pub fn finish(seed: z.Nat, stale: z.Nat) State {
+    return .{ .generation = seed.add(two), .limit = two, .root = zero, .identity = zero,
+        .linked = one, .ever_stale = stale };
+}
+pub fn graph(r: z.Result(State)) z.Result(State) {
+    var s = z.after(State);
+    s.ever_stale = zero;
+    return r.observeVoid(s);
+}

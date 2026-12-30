@@ -1,0 +1,33 @@
+const z = @import("zag");
+const Self = @This();
+name: []const u8 = "orderedHandoff",
+const source = z.heap("source");
+const idle = z.num(0);
+const full = z.num(1);
+
+pub const State = struct { next: z.Nat, pending: z.Nat, byte: z.Nat };
+pub fn initial(_: Self) State {
+    return .{ .next = z.num(0), .pending = idle, .byte = z.num(0) };
+}
+pub fn read(_: Self, s: State, b: z.Nat, i: z.Nat) z.Read(State) {
+    const byte = source.get(i).mod(z.num(256));
+    return .{
+        .allow = b.eq(z.num(1)).both(s.pending.eq(idle)).both(i.eq(s.next)),
+        .value = byte,
+        .state = .{ .next = s.next, .pending = full, .byte = byte },
+    };
+}
+pub fn write(_: Self, s: State, b: z.Nat, i: z.Nat, x: z.Nat) z.Write(State) {
+    return .{
+        .allow = b.eq(z.num(0)).both(s.pending.eq(full)).both(i.eq(s.next)).both(x.eq(s.byte)),
+        .state = .{ .next = s.next.add(z.num(1)), .pending = idle, .byte = z.num(0) },
+    };
+}
+pub fn observe(_: Self, s: State, i: z.Nat) z.Prop {
+    return s.next.eq(i).both(s.pending.eq(idle));
+}
+pub fn variables(_: Self, n: z.Nat) @TypeOf(.{source, n}) { return .{source, n}; }
+pub fn introduce(_: Self) z.Proof { return z.intro(.{"source", "n", "bound"}); }
+fn ready(p: z.Proof) z.Proof { return z.pair(p, z.refl); }
+pub fn base(_: Self) z.Proof { return ready(z.refl); }
+pub fn advance(_: Self, _: z.Nat) z.Proof { return ready(z.linear); }

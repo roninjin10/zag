@@ -39,7 +39,7 @@ class ZagTest(unittest.TestCase):
         self.src = self.tmp / "hello.zag"
         self.obj = self.tmp / "checked.o"
         self.receipt = self.tmp / "check.json"
-        shutil.copytree(ROOT / "examples", self.tmp, dirs_exist_ok=True)
+        shutil.copytree(ROOT / "examples/legacy", self.tmp, dirs_exist_ok=True)
 
     def test_gate_and_erasure(self):
         self.assertEqual(command(ZAG, "run", self.src), "Hello, Zag!\n")

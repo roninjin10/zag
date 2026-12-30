@@ -12,7 +12,7 @@ from compiler.capture import Unsupported
 
 def main(tmp, stock):
     src = tmp / "air.zag"
-    shutil.copytree(ROOT / "examples", tmp, dirs_exist_ok=True)
+    shutil.copytree(ROOT / "examples/legacy", tmp, dirs_exist_ok=True)
     obj, receipt = tmp / "air.o", tmp / "air.json"
     print(command(ZAG, "check", src, "--emit-object", obj, "--record", receipt))
     assert set(json.loads(receipt.read_text())["air"]) == {"plus", "pipeline", "copy"}
@@ -61,6 +61,14 @@ def main(tmp, stock):
     command(ZAG, "check", src, fails="lean failed")
     src.write_text(old.replace("*% (a -% b)", "^ (a -% b)"))
     command(ZAG, "check", src, fails="unsupported scalar AIR")
+    # The primary version generates symbolic expressions at Zag comptime.
+    # Keep the direct scalar and full-handler theorems above as separate checks.
+    src = ROOT / "examples/air.zag"
+    report = command(ZAG, "check", src, "--emit-object", tmp / "new.o")
+    print(report)
+    assert "kernel replay accepted 6" in report
+    assert (tmp / "new.o").read_bytes() == plain.read_bytes()
+    command(ZAG, "check", src, env=stock, fails="semantic-export")
     print("AIR checks passed")
 
 
