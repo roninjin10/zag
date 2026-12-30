@@ -10,6 +10,7 @@ import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
+from session import Watch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -195,6 +196,18 @@ class Onboarding(unittest.TestCase):
         self.command(*check, env=env, fail="WrapsForward: proof not established")
         entry.write_text(old)
         self.assertIn("kernel replay accepted 1", self.command(*check, env=env))
+        # A watch launched through the installed symlink must find its nested
+        # Lean worker and keep resolving the local library after every edit.
+        library = entry.with_name("Counter.zag")
+        spec = library.read_text()
+        watch = Watch(entry, driver=launcher, env=env)
+        try:
+            watch.result("checked", "kernel replay accepted 1")
+            watch.edit(library, spec.replace("x.add(step)", "x.mul(step)"),
+                       "failed", "WrapsForward: proof not established")
+            watch.edit(library, spec, "checked", "kernel replay accepted 1")
+        finally:
+            watch.close()
         executable = self.work / "checked program"
         self.command(launcher, "build", entry, "--checked", "-o", executable, env=env)
         self.assertIn(MESSAGE, self.command(executable, env=env))
