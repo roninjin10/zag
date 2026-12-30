@@ -7,6 +7,8 @@ import subprocess
 import tempfile
 import time
 
+from .comptime import IMPORT
+
 
 def snapshot(source, use):
     h = hashlib.sha256()
@@ -19,7 +21,18 @@ def snapshot(source, use):
         h.update(hashlib.sha256(data).digest())
         return data
 
-    for line in consume(source).decode(errors="replace").splitlines():
+    seen = set()
+
+    def visit(path):
+        seen.add(path)
+        text = consume(path).decode(errors="replace")
+        for lib in IMPORT.findall(text):
+            child = (source.parent / lib).resolve()
+            if child.parent == source.parent and child not in seen:
+                visit(child)
+        return text
+
+    for line in visit(source).splitlines():
         match = use.fullmatch(line.strip())
         if match:
             path = (source.parent / match[1]).resolve()

@@ -1,0 +1,51 @@
+const z = @import("zag");
+const zero = z.num(0);
+const index = z.nat("index");
+const n = z.nat("n");
+const dst = z.buf(zero, zero);
+const src = z.buf(z.num(1), zero);
+
+fn hops(comptime code: z.Code, comptime start: usize, comptime stop: ?usize) usize {
+    var pc = start;
+    for (0..code.blocks.len) |k| {
+        if (pc == stop) return k;
+        switch (code.block(pc).exit) {
+            .jump => |next| pc = next,
+            .ret => if (stop == null) return k + 1 else break,
+            .branch => break,
+        }
+    }
+    @compileError("expected a straight-line path");
+}
+
+// Derive the loop schedule and live stack map from the reflected entry block.
+pub fn prove(comptime code: z.Code, comptime policy: anytype) z.Claim {
+    const entry = code.blocks[0];
+    const head = code.block(entry.exit.jump);
+    const paths = head.exit.branch;
+    const stride = 1 + hops(code, paths.yes, head.label);
+    const tail = 1 + hops(code, paths.no, null);
+    var live: [entry.instructions.len + 1]z.Binding = undefined;
+    live[0] = .{ .bank = .reg, .id = 2, .value = z.word(n) };
+    for (entry.instructions, 1..) |ins, j| {
+        live[j] = switch (ins.tag) {
+            .alloc => .{ .bank = .reg, .id = ins.result.?, .value = z.slot(ins.result.?) },
+            .store => .{ .bank = .cell, .id = ins.rhs.?.reg, .value = switch (ins.lhs.?) {
+                .lit => z.word(index),
+                .reg => |r| if (r == 0) dst else src,
+            } },
+            else => @compileError("expected only stack setup before the loop"),
+        };
+    }
+    const S = @TypeOf(policy).State;
+    const result = z.run(code, policy, z.num(stride).mul(n).add(z.num(tail + 1)),
+        .{dst, src, z.word(n)}, policy.initial());
+    const post = policy.observe(z.after(S), n);
+    return z.claim(@src(), policy.name, z.all(policy.variables(n),
+        n.lt(z.num(1 << 64)).implies(result.ensures(post))),
+        z.seq(.{policy.introduce(), z.loop(result, post, .{
+            .head = head.label, .count = n, .stride = stride, .tail = tail, .entry = 1,
+            .bindings = &live, .invariant = policy.observe(z.current(S), index),
+            .base = policy.base(), .advance = policy.advance(index), .finish = z.exact("inv"),
+        })}));
+}

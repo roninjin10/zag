@@ -91,11 +91,15 @@ def reflect(ir, name):
             d, p, i = m.groups()
             args = value(p, "ptr") + " " + value(i, "i64")
             return f".offset {define(d, 'ptr')} {args}"
+        if m := re.fullmatch(rf"{REG} = zext i(6|8|32) ({ARG}) to i64", line):
+            d, bits, arg = m.groups()
+            operand = value(arg, "i" + bits)
+            return f".extend {define(d, 'i64')} {bits} {operand}"
         if m := re.fullmatch(
-                rf"{REG} = (add|sub|mul|icmp (?:ult|ule|eq|ne))( nuw)? ({INT}) ({ARG}), ({ARG})", line):
+                rf"{REG} = (add|sub|mul|lshr|icmp (?:ult|ule|eq|ne))( nuw)? ({INT}) ({ARG}), ({ARG})", line):
             d, op, nuw, k, x, y = m.groups()
             cmp = op.startswith("icmp ")
-            require(not (cmp and nuw), "bad comparison")
+            require(not ((cmp or op == "lshr") and nuw), "bad operation flags")
             args = value(x, k) + " " + value(y, k)
             define(d, "i1" if cmp else k)
             return f".binary {d} .{op.split()[-1]} {k[1:]} {str(bool(nuw)).lower()} {args}"

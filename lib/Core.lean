@@ -15,7 +15,7 @@ inductive Operand where
   deriving Repr, DecidableEq
 
 inductive Op where
-  | add | sub | mul | ult | ule | eq | ne
+  | add | sub | mul | ult | ule | eq | ne | lshr
   deriving Repr, DecidableEq
 
 inductive Inst where
@@ -23,6 +23,7 @@ inductive Inst where
   | load (dst : Nat) (ty : Ty) (addr : Operand)
   | store (ty : Ty) (value addr : Operand)
   | offset (dst : Nat) (base index : Operand)
+  | extend (dst bits : Nat) (a : Operand)
   | binary (dst : Nat) (op : Op) (bits : Nat) (nuw : Bool) (a b : Operand)
   deriving Repr, DecidableEq
 

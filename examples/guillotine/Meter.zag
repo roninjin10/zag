@@ -1,0 +1,20 @@
+const z = @import("zag");
+const Meter = @This();
+name: []const u8 = "traffic",
+pub const State = struct { reads: z.Nat, writes: z.Nat };
+pub fn initial(_: Meter) State {
+    return .{ .reads = z.num(0), .writes = z.num(0) };
+}
+pub fn read(_: Meter, s: State, _: z.Nat, _: z.Nat) z.Read(State) {
+    return .{ .value = z.num(0), .state = .{ .reads = s.reads.add(z.num(1)), .writes = s.writes } };
+}
+pub fn write(_: Meter, s: State, _: z.Nat, _: z.Nat, _: z.Nat) z.Write(State) {
+    return .{ .state = .{ .reads = s.reads, .writes = s.writes.add(z.num(1)) } };
+}
+pub fn observe(_: Meter, s: State, i: z.Nat) z.Prop {
+    return s.reads.eq(i).both(s.writes.eq(i));
+}
+pub fn variables(_: Meter, n: z.Nat) @TypeOf(.{n}) { return .{n}; }
+pub fn introduce(_: Meter) z.Proof { return z.intro(.{"n", "bound"}); }
+pub fn base(_: Meter) z.Proof { return z.pair(z.refl, z.refl); }
+pub fn advance(_: Meter, _: z.Nat) z.Proof { return z.pair(z.linear, z.linear); }

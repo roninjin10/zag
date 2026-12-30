@@ -42,6 +42,7 @@ def evaluateOp (op : Op) (bits : Nat) (nuw : Bool) (x y : Nat) : Option Nat :=
   | .add => wrap (x + y)
   | .sub => if nuw && x < y then none else some ((x + m - y) % m)
   | .mul => wrap (x * y)
+  | .lshr => if y < bits then some (x / (2 ^ y)) else none
   | .ult => some (if x < y then 1 else 0)
   | .ule => some (if x ≤ y then 1 else 0)
   | .eq => some (if x = y then 1 else 0)
@@ -72,6 +73,9 @@ def step (h : Handler S) (f : Frame S) (op : Inst) : Option (Frame S) := do
     let .buf b j := arg p | none
     let .word k := arg i | none
     return set d (.buf b (j+k))
+  | .extend d _ a =>
+    let .word x := arg a | none
+    return set d (.word x)
   | .binary d op bits nuw a b =>
     let .word x := arg a | none
     let .word y := arg b | none

@@ -1,0 +1,249 @@
+"""Lower the data produced by Zag comptime. Never interpolate user prover text."""
+import re
+from .capture import require
+
+SORT = {"nat": "Nat", "heap": "(Nat → Nat)"}
+OPS = {"add": "+", "sub": "-", "mul": "*", "mod": "%", "div": "/",
+       "lt": "<", "le": "≤", "eq": "=", "and": "∧", "or": "∨", "implies": "→"}
+
+
+def name(s):
+    require(isinstance(s, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", s), "bad name")
+    return s
+
+
+def number(x):
+    require(type(x) is int and x >= 0, "expected natural number")
+    return str(x)
+
+
+def var(s):
+    return "v_" + name(s)
+
+
+def product(items, empty="()"):
+    return "(" + ", ".join(items) + ")" if items else empty
+
+
+def component(root, i, size):
+    require(type(i) is int and 0 <= i < size, "invalid state projection")
+    return root + ".2" * i + (".1" if i < size-1 else "")
+
+
+def indent(s):
+    return "\n".join("  " + part for part in s.splitlines())
+
+
+class Lower:
+    def __init__(self, subjects):
+        self.subjects = subjects
+        self.used = {}
+        self.lemmas = {}
+        self.refs = {}
+        self.count = 0
+
+    def ref(self, key, kind):
+        require(key in self.subjects and self.subjects[key].startswith(f"Zag.{kind} :="),
+                f"expected reflected {kind} for {key!r}")
+        self.used[key] = kind
+        return "arg_" + name(key) if self.statement else "Zag.Subject." + name(key)
+
+    def term(self, node, ctx=None):
+        ctx = ctx or {}
+        def t(arg):
+            return self.term(arg, ctx)
+        match node:
+            case ["num", n]:
+                return f"({number(n)} : Nat)"
+            case ["nat" | "heap", x]:
+                return var(x)
+            case ["base" | "index" | "value" as k]:
+                return "_" + k
+            case ["state" | "after" | "current" as k, i]:
+                return component("_" + k, i, ctx[k])
+            case [op, a, b] if op in OPS:
+                return f"({t(a)} {OPS[op]} {t(b)})"
+            case ["not", p]:
+                return f"(¬ {t(p)})"
+            case ["ite", p, a, b]:
+                return f"(if {t(p)} then {t(a)} else {t(b)})"
+            case ["get", m, i]:
+                return f"({t(m)} {t(i)})"
+            case ["constant", x]:
+                return f"(fun _ : Nat => {t(x)})"
+            case ["set", m, i, x]:
+                return f"(fun _j : Nat => if _j = {t(i)} then {t(x)} else {t(m)} _j)"
+            case ["all" | "exists" as q, vs, p]:
+                require(vs and len({v for _, v in vs}) == len(vs), "empty or repeated binder")
+                bind = " ".join(f"({var(v)} : {SORT[k]})" for k, v in vs)
+                return f"({'∀' if q == 'all' else '∃'} {bind}, {t(p)})"
+            case ["slot", i]:
+                return f"(Zag.Val.slot {number(i)})"
+            case ["word", n]:
+                return f"(Zag.Val.word {t(n)})"
+            case ["buf", base, offset]:
+                return f"(Zag.Val.buf {t(base)} {t(offset)})"
+            case ["run", key, handler, fuel, args, initial]:
+                f = self.ref(key, "Fn")
+                h, _ = self.handler(handler, ctx)
+                params = ", ".join(map(t, args))
+                return f"(Zag.run {f} {h} {t(fuel)} [{params}] {product(list(map(t,initial)))})"
+            case ["returns", e, x, s]:
+                return f"({t(e)} = .done (some (.word {t(x)})) {product(list(map(t,s)))})"
+            case ["finish", e, s]:
+                return f"({t(e)} = .done none {product(list(map(t,s)))})"
+            case ["fault", e]:
+                return f"({t(e)} = .fault)"
+            case ["ensures", e, condition]:
+                p = self.term(condition, dict(ctx, after=len(e[2][0])))
+                return f"(∃ _after, {t(e)} = .done none _after ∧ {p})"
+            case ["air", key, n, body, result]:
+                steps = []
+                for op, a, b in body:
+                    require(op in ("add", "sub", "mul"), "bad AIR arithmetic")
+                    steps.append(f"⟨.{op}, {number(a)}, {number(b)}⟩")
+                return (f"({self.ref(key, 'Air')} = "
+                        f"⟨{number(n)}, [{', '.join(steps)}], {number(result)}⟩)")
+            case ["text", key, words]:
+                return f"({self.ref(key,'Text')}.words = [{', '.join(map(number,words))}])"
+            case _:
+                raise ValueError("unknown or ill-formed expression")
+
+    def handler(self, data, ctx):
+        kinds, ok, value, read, allowed, write = data
+        state = " × ".join(SORT[k] for k in kinds) or "Unit"
+        def expr(v):
+            return self.term(v, dict(ctx, state=len(kinds)))
+        def update(xs):
+            require(len(xs) == len(kinds), "invalid state width")
+            return product(list(map(expr, xs)))
+        h = (f"(Zag.Handler.mk (S := {state}) "
+             f"(fun _state _base _index => if {expr(ok)} then some ({expr(value)}, {update(read)}) else none) "
+             f"(fun _state _base _index _value => if {expr(allowed)} then some {update(write)} else none))")
+        return h, state
+
+    def fresh(self):
+        self.count += 1
+        return f"hZag{self.count}"
+
+    def simplify(self):
+        subjects = ["Zag.Subject." + key for key in self.subjects]
+        return "simp [*, " + ", ".join(subjects + [
+            "Zag.run", "Zag.execute", "Zag.initial", "List.find?", "Zag.evalBlock",
+            "List.foldlM", "Zag.step", "Zag.operand", "Zag.put", "Zag.evaluateOp"]) + "]"
+
+    def loop(self, run, post, count, pc, stride, tail, entry, rows, inv, base, advance, finish):
+        """Induct on remaining trips. Register facts and all three invariant
+        obligations are goals. None are axioms, even for a malformed schedule."""
+        require(run[0] == "run" and rows, "expected run and nonempty loop bindings")
+        _, key, model, fuel, _, _ = run
+        h, state = self.handler(model, {})
+        f = self.ref(key, "Fn")
+        n, pc, stride, tail, entry = (self.term(count), *map(number, (pc, stride, tail, entry)))
+        invariant = self.term(inv, {"current": len(model[0])})
+        conclusion = self.term(post, {"after": len(model[0])})
+        facts = []
+        for i, (bank, reg, value) in enumerate(rows):
+            r = {"reg": "_regs", "cell": "_cells"}[bank]
+            facts.append(f"(_b{i} : {r} {number(reg)} = {self.term(value)})")
+        names = ", ".join("_b" + str(i) for i in range(len(facts)))
+        common = (f"{f}, Zag.execute, List.find?, Zag.evalBlock, List.foldlM, Zag.step, "
+                  "Zag.operand, Zag.put, Zag.evaluateOp")
+        cost = f"{stride} * _k + {tail}"
+        budget = f"{stride} * {n} + {tail}"
+        step_facts = ("    · first | rfl | assumption | simp [Zag.put, " + names + "]\n") * len(rows)
+        first_facts = "· rfl\n" * len(rows)
+        return f"""have _walk (_k v_index : Nat) (_rem : v_index + _k = {n})
+    (_current : {state}) (_regs _cells : Zag.Bank)
+    {' '.join(facts)} (v_inv : {invariant}) :
+    ∃ _after, Zag.execute {f} {h} ({cost}) {pc} ⟨_regs, _cells, _current⟩ =
+      .done none _after ∧ {conclusion} := by
+  induction _k generalizing v_index _current _regs _cells with
+  | zero =>
+    have _end : ¬ v_index < {n} := by omega
+    refine ⟨_current, ?_, ?_⟩
+    · simp [{common}, {names}, _end]
+    · have _last : v_index = {n} := by omega
+      rw [_last] at v_inv
+{indent(indent(indent(self.proof(finish))))}
+  | succ _k _ih =>
+    have v_lt : v_index < {n} := by omega
+    have _next : v_index + 1 < 2^64 := by omega
+    rw [show {stride} * (_k+1) + {tail} = ({cost}) + {stride} by omega]
+    generalize _fuel : {cost} = _budget
+    conv => enter [1, _after, 1, 1]; simp [{common}, {names}, v_lt, _next]
+    rw [← _fuel]
+    apply _ih (v_index + 1) (by omega)
+{step_facts}{indent(indent(self.proof(advance)))}
+rw [show {self.term(fuel)} = ({budget}) + {entry} by omega]
+generalize _fuel : {budget} = _budget
+conv => enter [1, _after, 1, 1]; simp [Zag.run, Zag.initial, {common}]
+rw [← _fuel]
+apply _walk {n} 0 (Nat.zero_add _)
+{first_facts}{self.proof(base)}"""
+
+    def proof(self, p):
+        sub = self.proof
+        match p:
+            case ["loop", *args]: return self.loop(*args)
+            case ["specialize", h, args]:
+                return "specialize " + var(h) + " " + " ".join(map(self.term, args))
+            case ["split"]: return "split"
+            case ["each", pf]: return "all_goals\n" + indent(sub(pf))
+            case ["seq", steps]:
+                require(steps, "empty proof")
+                return "\n".join(map(sub, steps))
+            case ["intro", vs]:
+                require(vs, "empty introduction")
+                return "intro " + " ".join(map(var, vs))
+            case ["linear"]: return "omega"
+            case ["reduce"]: return self.simplify()
+            case ["refl"]: return "rfl"
+            case ["assumption"]: return "assumption"
+            case ["decide"]: return "decide"
+            case ["pair", a, b]:
+                return "constructor\n·\n" + indent(sub(a)) + "\n·\n" + indent(sub(b))
+            case ["cases", condition, yes, no]:
+                return ("by_cases " + self.fresh() + " : " + self.term(condition) +
+                        "\n·\n" + indent(sub(yes)) + "\n·\n" + indent(sub(no)))
+            case ["induction", x, base, step]:
+                return (f"induction {var(x)} with\n| zero =>\n" + indent(sub(base)) +
+                        f"\n| succ {var(x)} v_ih =>\n" + indent(sub(step)))
+            case ["have", h, prop, pf]:
+                return f"have {var(h)} : {self.term(prop)} := by\n" + indent(sub(pf))
+            case ["use", lemma, args]:
+                require(lemma in self.lemmas, "unknown lemma " + name(lemma))
+                return "exact " + self.lemmas[lemma] + " " + " ".join(map(self.term, args))
+            case ["rewrite", h]: return "rw [" + var(h) + "]"
+            case ["exact", h]: return "exact " + var(h)
+            case ["witness", x]: return "refine ⟨" + self.term(x) + ", ?_⟩"
+            case _:
+                raise ValueError("unknown or incomplete proof step")
+
+    def compile(self, entries, core, locations):
+        out = [core] + [f"def Zag.Subject.{k} : {v}" for k,v in self.subjects.items()]
+        out += ["open Zag", "set_option linter.unusedSimpArgs false", "set_option maxHeartbeats 3000000"]
+        goals, spans, names, claimed = [], [], set(), set()
+        for kind, label, line, file, term, proof in entries:
+            require(kind in ("lemma","claim") and name(label) not in names, "bad or duplicate claim")
+            names.add(label)
+            where = locations[file] + ":" + number(line) + ": " + label
+            self.used = {}
+            self.statement = True
+            statement = self.term(term)
+            args = " ".join(f"(arg_{k} : Zag.{ty})" for k,ty in self.used.items())
+            if kind == "claim":
+                require(self.used, where + ": claim must refer to a captured subject")
+                claimed.update(self.used)
+            predicate = "Zag.Spec." + label
+            goal = " ".join([predicate] + ["Zag.Subject." + k for k in self.used])
+            self.statement = False
+            pf = self.proof(proof)
+            theorem = "Zag.checked" + str(len(goals))
+            spans.append((sum(part.count("\n")+1 for part in out)+1, where))
+            out += [f"def {predicate} {args} : Prop := {statement}",
+                    f"theorem {theorem} : {goal} := by\n  unfold {predicate}\n" + indent(pf)]
+            self.lemmas[label] = theorem
+            goals.append((goal, "comptime"))
+        require(claimed and claimed == set(self.subjects), "missing claim for a captured subject")
+        return ("\n".join(out)+"\n").encode(), goals, spans

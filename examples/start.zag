@@ -1,0 +1,22 @@
+export fn plus(a: u32, b: u32) u32 {
+    return a +% b;
+}
+extern "c" fn puts(s: [*:0]const u8) c_int;
+export fn main() c_int {
+    if (plus(0xffffffff, 2) != 1) return 1;
+    _ = puts("Hello, Zag!");
+    return 0;
+}
+
+proof comptime (plus) {
+    const a = z.nat("a");
+    const b = z.nat("b");
+    const limit = z.num(1 << 32);
+    const result = z.pure(code.plus, .{z.word(a), z.word(b)});
+    return &.{
+        z.claim(@src(), "wrapping", z.all(.{a, b},
+            a.lt(limit).implies(b.lt(limit).implies(
+                result.returns(a.add(b).mod(limit), .{})))),
+            z.seq(.{z.intro(.{"a", "b", "ha", "hb"}), z.refl})),
+    };
+}

@@ -1,0 +1,35 @@
+const z = @import("zag");
+const Frame = @This();
+name: []const u8 = "copyAndFrame",
+const source = z.heap("source");
+const before = z.heap("before");
+const j = z.nat("j");
+const n = z.nat("n");
+
+// Two independent regions. Every source cell denotes its low byte.
+pub const State = struct { dst: z.Heap };
+pub fn initial(_: Frame) State { return .{ .dst = before }; }
+fn byte(i: z.Nat) z.Nat { return source.get(i).mod(z.num(256)); }
+pub fn read(_: Frame, s: State, b: z.Nat, i: z.Nat) z.Read(State) {
+    return .{ .value = byte(i), .state = s, .allow = b.eq(z.num(1)).both(i.lt(n)) };
+}
+pub fn write(_: Frame, s: State, b: z.Nat, i: z.Nat, x: z.Nat) z.Write(State) {
+    return .{ .state = .{ .dst = s.dst.set(i, x) }, .allow = b.eq(z.num(0)).both(i.lt(n)) };
+}
+pub fn observe(_: Frame, s: State, i: z.Nat) z.Prop {
+    return z.all(.{j}, s.dst.get(j).eq(j.lt(i).choose(byte(j), before.get(j))));
+}
+pub fn variables(_: Frame, length: z.Nat) @TypeOf(.{source, before, length}) {
+    return .{source, before, length};
+}
+pub fn introduce(_: Frame) z.Proof { return z.intro(.{"source", "before", "n", "bound"}); }
+pub fn base(_: Frame) z.Proof { return z.reduce; }
+pub fn advance(_: Frame, i: z.Nat) z.Proof {
+    return z.seq(.{
+        z.intro(.{"j"}), z.specialize("inv", .{j}),
+        z.cases(j.eq(i), z.reduce,
+            z.cases(j.lt(i),
+                z.seq(.{ z.have("inside", j.lt(i.add(z.num(1))), z.linear), z.reduce }),
+                z.seq(.{ z.have("outside", j.lt(i.add(z.num(1))).neg(), z.linear), z.reduce }))),
+    });
+}

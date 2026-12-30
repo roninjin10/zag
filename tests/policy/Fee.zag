@@ -1,0 +1,35 @@
+const z = @import("zag");
+const Fee = @This();
+const rate = z.nat("rate");
+const zero = z.num(0);
+pub const State = struct { paid: z.Nat };
+
+pub fn read(_: Fee, s: State, _: z.Nat, _: z.Nat) z.Read(State) {
+    return .{ .state = s, .value = zero, .allow = zero.lt(zero) };
+}
+pub fn write(_: Fee, s: State, _: z.Nat, _: z.Nat, v: z.Nat) z.Write(State) {
+    const surcharge = v.eq(z.num(42)).choose(rate, zero);
+    return .{ .state = .{ .paid = rate.add(s.paid).add(surcharge) } };
+}
+
+pub fn lemma() z.Claim {
+    return z.lemma(@src(), "double",
+        z.all(.{rate}, rate.add(rate).eq(rate.mul(z.num(2)))),
+        z.seq(.{ z.intro(.{"rate"}), z.induction("rate", z.refl, z.linear) }));
+}
+fn priceProof(comptime code: z.Code) z.Proof {
+    for (code.blocks[0].instructions) |ins| {
+        if (ins.tag == .store and ins.ty == .byte) {
+            return z.seq(.{
+                z.intro(.{"rate"}), z.witness(rate.add(rate)),
+                z.pair(z.refl, z.use("double", .{rate})),
+            });
+        }
+    }
+    @compileError("expected a byte store");
+}
+pub fn verify(comptime code: z.Code) z.Claim {
+    const r = z.run(code, Fee{}, z.num(1), .{z.buf(zero, zero)}, .{ .paid = zero });
+    return z.claim(@src(), "price", z.all(.{rate},
+        r.ensures(z.after(State).paid.eq(rate.mul(z.num(2))))), priceProof(code));
+}

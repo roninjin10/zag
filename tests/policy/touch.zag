@@ -1,0 +1,8 @@
+export fn touch(dst: [*]u8) void {
+    dst[0] = 42;
+}
+
+proof comptime (touch) {
+    const Fee = @import("Fee.zag");
+    return &.{Fee.lemma(), Fee.verify(code.touch)};
+}

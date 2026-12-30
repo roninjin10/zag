@@ -14,6 +14,7 @@ import tempfile
 import time
 
 from compiler.air import admit
+from compiler.comptime import translate, diagnose
 from compiler.capture import reflect, text_words, require
 
 ROOT = Path(__file__).resolve().parent
@@ -111,11 +112,20 @@ def publish(path, obj):
 def verify(opts, work, source, original, proof, zig, started):
     obj = (work / "unit.o").read_bytes()
     ir = (work / "unit.ll").read_bytes()
-    libraries, subjects, goals, air = claims(proof, source.parent, ir.decode(), obj, work)
     core = (LIB / "Core.lean").read_text() + (LIB / "Exec.lean").read_text()
-    script = assemble(core, libraries, subjects, goals)
+    spans = []
+    if proof and proof[0].startswith(b"proof comptime"):
+        api = (LIB / "proof.zig").read_bytes()
+        libraries, goals, air, script, spans = translate(
+            zig, work, source, proof, ir.decode(), obj, core, api, getattr(opts, "timeout", 90))
+    else:
+        libraries, subjects, goals, air = claims(proof, source.parent, ir.decode(), obj, work)
+        script = assemble(core, libraries, subjects, goals)
     if opts.command == "reflect":
-        sys.stdout.buffer.write(script)
+        if spans and not opts.backend:
+            print((work / "bindings.zig").read_text().split("\n", 1)[1], end="")
+        else:
+            sys.stdout.buffer.write(script)
         return
     captured = time.monotonic()
     lean = tool("lean")
@@ -141,23 +151,40 @@ def verify(opts, work, source, original, proof, zig, started):
                     for name in ("capture.py", "air.py", "structured.py")},
         "goals": [statement for statement, _ in goals],
     }
+    if spans:
+        record["comptime"] = {k: sha((ROOT / "compiler" / k).read_bytes())
+                              for k in ("comptime.py", "logic.py", "view.py")}
+        record["comptime"]["library"] = sha(api)
+        phase = {filename: (work / filename).read_bytes()
+                 for filename in ("bindings.zig", "check.zig", "check.o", "proof.zig")}
+        record["comptime"]["bindings"] = sha(phase["bindings.zig"])
+        record["comptime"]["plan"] = sha(phase["check.o"])
     if opts.against:
         old = json.loads(opts.against.read_text())
         require(isinstance(old, dict), "bad receipt")
         changed = sorted(k for k in old.keys() | record.keys() if record.get(k) != old.get(k))
         require(old == record, "stale receipt: " + ", ".join(changed))
     print(f"Zig {ZIG} · {TARGET} baseline · ReleaseFast · object {record['object'][:16]}")
-    for statement in record["goals"]:
-        print(f"  goal  {statement}")
+    for i, statement in enumerate(record["goals"]):
+        print("  goal  " + (spans[i][1] if spans else statement))
     sys.stdout.flush()
     (work / "Proof.lean").write_bytes(script)
     (work / "Replay.lean").write_bytes(checker)
     common = [lean, "-j2"]
-    invoke(common + ["-DwarningAsError=true", "-o", "Proof.olean", "Proof.lean"],
-           work, env=env, timeout=opts.timeout)
+    proc = subprocess.run(common + ["-DwarningAsError=true", "-o", "Proof.olean", "Proof.lean"],
+                          cwd=work, env=env, timeout=opts.timeout, capture_output=True, text=True)
+    if proc.returncode:
+        reason = proc.stdout + proc.stderr
+        if spans:
+            raise ValueError(diagnose(reason, spans))
+        raise ValueError("lean failed\n" + reason)
     elaborated = time.monotonic()
     result = invoke(common + ["--run", "Replay.lean"] + record["goals"], work,
                     env=env, timeout=opts.timeout, stdout=subprocess.PIPE, text=True)
+    if spans:
+        require(api == (LIB / "proof.zig").read_bytes()
+                and all((work / k).read_bytes() == v for k, v in phase.items()),
+                "stale: comptime inputs or outputs changed")
     require(source.read_bytes() == original and
             all((source.parent / k).read_bytes() == v for k, v in libraries.items()),
             "stale: input changed during verification")
@@ -190,11 +217,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     for name, help_text in [("run", "compile, link and execute"), ("build", "emit executable or object"),
-                            ("reflect", "print the generated Lean program and obligations"),
+                            ("reflect", "inspect the captured program"),
                             ("watch", "recheck on edits and cancel stale checks"),
                             ("check", "capture, elaborate and replay all requested claims")]:
         p = sub.add_parser(name, help=help_text)
         p.add_argument("file", type=Path)
+        if name == "reflect":
+            p.add_argument("--backend", action="store_true", help="dump generated checker input")
         if name == "build":
             p.add_argument("-o", type=Path, required=True)
             p.add_argument("-c", action="store_true", help="object only")
@@ -203,7 +232,7 @@ def main():
                            help="publish the captured object after successful replay only")
             p.add_argument("--record", type=Path, help="create a new JSON receipt after replay")
             p.add_argument("--against", type=Path, help="require a matching receipt and recheck")
-            p.add_argument("--timeout", type=float, default=90, help="seconds per Lean phase")
+            p.add_argument("--timeout", type=float, default=90, help="seconds per proof phase")
     opts = parser.parse_args()
     source = opts.file.resolve()
     require(source.suffix == ".zag", "expected a .zag file")
@@ -231,7 +260,10 @@ def main():
             if any(b"@air(" in line and line.lstrip().startswith(b"proof ") for line in proof):
                 (work / "air").mkdir()
                 argv.extend(["-fno-incremental", "--semantic-export=" + str(work / "air")])
-        invoke(argv, work)
+        build = subprocess.run(argv, cwd=work, capture_output=True)
+        if build.returncode:
+            message = (build.stdout + build.stderr).decode(errors="replace")
+            raise ValueError(message.replace("unit.zig:", source.name + ":").rstrip() or "zig failed")
         if checking:
             verify(opts, work, source, original, proof, zig, started)
             return
