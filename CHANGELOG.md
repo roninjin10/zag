@@ -37,3 +37,8 @@ Run `zag check app.zig --policy ownership` or supply a separate Zag policy
 to check every compiled function export. The same policy gates
 `zag build --checked`. Try `zag init loans --example ownership` and
 `zag guide ownership`. Existing Zig projects need no changes.
+
+Ownership contracts now support integer regions and stack locals with
+8-, 16-, 32- and 64-bit elements. [Move a local](examples/ownership/words.zag)
+without extending its storage lifetime. Custom flow policies should inspect
+`e.width` when counting bytes. Regenerate earlier receipts.

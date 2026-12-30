@@ -49,7 +49,7 @@ EXAMPLES = {
     "rollback": ("examples/policies", ("rollback.zag", "Arena.zag")),
     "batch": ("examples/policies", ("batch.zag", "Gas.zag")),
     "ownership": ("examples/ownership", ("app.zig", "library.zig", "Rules.zag", "main.zag",
-                                          "publish.zag", "Freeze.zag", "src/operations.zig")),
+                                          "publish.zag", "Freeze.zag", "words.zag", "src/operations.zig")),
 }
 GUIDES = ("learn", "authoring", "projects", "pixel", "ownership", "install")
 

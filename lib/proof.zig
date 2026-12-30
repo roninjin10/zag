@@ -443,6 +443,7 @@ pub const Flow = struct {
         src: usize,
         index: usize,
         readonly: usize,
+        width: usize,
         serial: usize,
     };
     pub fn functionId(comptime f: Flow, comptime name: Str) Nat {
@@ -462,6 +463,7 @@ pub const Event = struct {
     src: Nat,
     index: Nat,
     readonly: Nat,
+    width: Nat,
     serial: Nat,
 };
 
@@ -489,7 +491,7 @@ pub fn walk(comptime f: Flow, comptime policy: anytype) Nat {
 pub fn walkProof(comptime Fault: type) Proof {
     var names: Str = "[";
     for (std.meta.fieldNames(Fault), 0..) |field, i| {
-        if (i != @intFromEnum(@field(Fault, field)) or i >= 1000) @compileError("expected consecutive fault codes from zero");
+        if (i != @backingInt(@field(Fault, field)) or i >= 1000) @compileError("expected consecutive fault codes from zero");
         names = names ++ (if (i == 0) "" else ",") ++ ident(field);
     }
     return .{ .ir = unary("walkRefl", names ++ "]") };

@@ -109,28 +109,28 @@ class Flow(unittest.TestCase):
             Event("enter", root, 1),
             Event("param", root, 1, dst=1, index=0),
             Event("param", root, 1, dst=2, index=1, readonly=True),
-            Event("local", root, 1, dst=3, index=1),
+            Event("local", root, 1, dst=3, index=1, width=1),
             Event("enter", "unit.pass", 2),
             Event("param", "unit.pass", 2, dst=4, src=1),
             Event("leave", "unit.pass", 2, dst=5, src=4, index=1),
             Event("enter", inspect, 3),
             Event("param", inspect, 3, dst=6, src=2, readonly=True),
-            Event("read", inspect, 3, src=6),
+            Event("read", inspect, 3, src=6, width=1),
             Event("leave", inspect, 3, index=1),
-            Event("write", root, 1, src=3)]
+            Event("write", root, 1, src=3, width=1)]
         after = [
             Event("enter", copy, 4),
             Event("param", copy, 4, dst=7, src=5, index=0),
             Event("param", copy, 4, dst=8, src=3, index=1, readonly=True),
-            Event("read", copy, 4, src=8),
-            Event("write", copy, 4, src=7),
+            Event("read", copy, 4, src=8, width=1),
+            Event("write", copy, 4, src=7, width=1),
             Event("leave", copy, 4, index=1),
             Event("enter", "unit.take", 5),
             Event("param", "unit.take", 5, dst=9, src=1),
-            Event("write", "unit.take", 5, src=9),
+            Event("write", "unit.take", 5, src=9, width=1),
             Event("leave", "unit.take", 5, index=1),
             Event("leave", root, 1)]
-        expected = [before + after, before + [Event("write", root, 1, src=3)] + after]
+        expected = [before + after, before + [Event("write", root, 1, src=3, width=1)] + after]
         self.assertEqual(paths(SAMPLE, "root"), expected)
         self.assertEqual(paths(SAMPLE, "unit.root"), expected)
 
@@ -191,8 +191,10 @@ class Flow(unittest.TestCase):
             "%5 = load ptr, ptr %3, align 8", "%6 = load i64, ptr %4, align 8",
             "store i8 7, ptr %5, align 1", "ret ptr %5"))
         self.assertEqual(rows(found), [
-            ("enter", 1, 0, 0, 0), ("param", 1, 1, 0, 0), ("write", 1, 0, 1, 0),
+            ("enter", 1, 0, 0, 0), ("param", 1, 1, 0, 0), ("local", 1, 2, 0, 8),
+            ("write", 1, 0, 2, 0), ("read", 1, 0, 2, 0), ("write", 1, 0, 1, 0),
             ("leave", 1, 0, 1, 0)])
+        self.assertEqual([e.width for e in found if e.tag in ("local", "write", "read")], [8, 8, 8, 1])
 
     def test_phi_selects_the_taken_edge(self):
         found = run(define(
@@ -279,9 +281,9 @@ class Flow(unittest.TestCase):
             "store atomic i8 0, ptr %0 seq_cst, align 1": "unsupported instruction",
             "store i8 0, ptr @unit.global, align 1": "unsupported instruction",
             "%4 = load volatile i8, ptr %0, align 1": "unsupported instruction",
-            "%4 = load i32, ptr %0, align 4": "only bytes",
-            "%4 = load ptr, ptr %0, align 8": "only bytes",
-            "store ptr %1, ptr %0, align 8": "only bytes",
+            "%4 = load i32, ptr %0, align 2": "unsupported alignment",
+            "%4 = load ptr, ptr %0, align 8": "pointer access requires",
+            "store ptr %1, ptr %0, align 8": "pointer access requires",
             "store i8 0, ptr %0, align 2": "unsupported alignment",
             "store i8 256, ptr %0, align 1": "constant out of range",
             "store i8 %2, ptr %0, align 1": "expected i8 at %2, found i64",
@@ -294,9 +296,9 @@ class Flow(unittest.TestCase):
             "%4 = ptrtoint ptr %0 to i64": "unsupported instruction",
             "%4 = icmp eq ptr %0, %1": "unsupported instruction",
             "%4 = udiv i64 %2, %2": "unsupported instruction",
-            "%4 = add i16 1, 2": "unsupported instruction",
+            "%4 = add i24 1, 2": "unsupported instruction",
             "%4 = zext i64 %2 to i8": "bad cast width",
-            "%4 = alloca i16, align 2": "unsupported instruction",
+            "%4 = alloca i128, align 16": "unsupported instruction",
             "%4 = alloca [0 x i8], align 1": "empty local",
             "%0 = add i64 %2, 1": "duplicate register %0",
             "call void %0()": "indirect or unsupported call",
@@ -323,10 +325,10 @@ class Flow(unittest.TestCase):
         for line in ("call fastcc void @unit.g(ptr nonnull %1)", "store i8 0, ptr %1, align 1",
                      "%2 = getelementptr inbounds i8, ptr %1, i64 1"):
             with self.subTest(line=line):
-                self.rejects("expected ptr at %1, found private i64 slot", define(
-                    "fastcc void @unit.f()", "0:", "%1 = alloca i64, align 8", line, "ret void"),
+                self.rejects("expected ptr at %1, found private ptr slot", define(
+                    "fastcc void @unit.f()", "0:", "%1 = alloca ptr, align 8", line, "ret void"),
                     callee)
-        self.rejects("only bytes", define(
+        self.rejects("pointer access requires", define(
             "fastcc void @unit.f()", "0:", "%1 = alloca i64, align 8",
             "%2 = load ptr, ptr %1, align 8", "ret void"))
 
@@ -378,7 +380,7 @@ class Flow(unittest.TestCase):
         self.rejects("duplicate definition", body, body)
         self.rejects("unsupported definition", body.replace("private ", ""))
         self.rejects("unsupported definition", body.replace("#0", "#0 align 16"))
-        for param in ("ptr %0", "ptr nonnull noalias %0", "i16 %0", "ptr nonnull %1"):
+        for param in ("ptr %0", "ptr nonnull noalias %0", "i128 %0", "ptr nonnull %1"):
             with self.subTest(param=param):
                 self.rejects("unsupported parameter", body.replace("ptr nonnull %0", param))
         with self.assertRaisesRegex(Unsupported, "unexpected target"):

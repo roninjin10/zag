@@ -136,6 +136,35 @@ export fn entry(x: *u8) void { other(x); }
 """)
         self.reject("callee other")
 
+    def test_integer_regions(self):
+        program = "export fn entry(a: [*]const u32) u32 { return a[1]; }\n"
+        self.program(program, ".{.index=0,.bytes=8,.element=u32}")
+        self.accept()
+        self.program(program, ".{.index=0,.bytes=4,.element=u32}")
+        self.reject("offset outside region")
+        self.program(program, ".{.index=0,.bytes=6,.element=u32}")
+        self.reject("region must contain whole elements")
+        self.program(program, ".{.index=0,.bytes=8}")
+        self.reject("access width does not match region element")
+        self.program(program, ".{.index=0,.bytes=8,.element=u64}")
+        self.reject("insufficient alignment")
+        self.program("export fn entry(a: *u64) void { a.* = 0; }\n",
+                     ".{.index=0,.bytes=8,.element=u16}")
+        self.reject("access width does not match region element")
+
+    def test_move_local(self):
+        example = (ROOT / "examples/ownership/words.zag").read_text()
+        self.src.write_text(example)
+        self.assertIn("kernel replay accepted 2", command(ZAG, "check", self.src))
+        self.src.write_text(example.replace("return total;", "return total +% x;"))
+        self.reject("read or borrow after move")
+        move = '.moves=&.{.{.function="unit.change",.index=0}},'
+        self.program("""
+fn change(x: *u32) *u32 { return x; }
+export fn entry(a: u32) *u32 { var x = a; return change(&x); }
+""", "", move)
+        self.reject("outlives its owner")
+
     def test_bounds_and_session(self):
         program = "export fn entry(x: [*]u8) void { x[1] = x[0]; }\n"
         self.program(program, ".{.index=0,.bytes=2}")

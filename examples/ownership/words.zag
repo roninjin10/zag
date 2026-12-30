@@ -1,0 +1,33 @@
+fn change(x: *u32, by: *const u16) *u32 {
+    x.* +%= by.*;
+    return x;
+}
+
+fn widen(total: *u64, value: *const u32) void {
+    total.* = value.*;
+}
+
+export fn entry(a: u32, b: u16) u64 {
+    var x = a;
+    var total: u64 = 0;
+    const result = change(&x, &b);
+    widen(&total, result);
+    return total;
+}
+
+export fn second(input: [*]const u32) u32 {
+    return input[1];
+}
+
+proof comptime (@flow(entry), @flow(second)) {
+    const own = @import("zag/Ownership");
+    return &.{
+        own.named("MoveBack", code.flow_entry, .{
+            .regions = &.{},
+            .moves = &.{.{ .function = "unit.change", .index = 0 }},
+        }),
+        own.named("TwoWords", code.flow_second, .{
+            .regions = &.{.{ .index = 0, .bytes = 8, .element = u32 }},
+        }),
+    };
+}

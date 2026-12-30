@@ -11,7 +11,12 @@ const empty = z.constant(zero);
 
 /// Root buffers are disjoint, initialized regions. Index counts scalar
 /// arguments too. A mutable pointer is borrowed unless explicitly owned.
-pub const Region = struct { index: usize, bytes: usize, owned: bool = false };
+pub const Region = struct {
+    index: usize,
+    bytes: usize,
+    element: type = u8,
+    owned: bool = false,
+};
 pub const Move = struct { function: []const u8, index: usize };
 pub const Contract = struct {
     regions: []const Region,
@@ -25,11 +30,13 @@ const World = struct {
     mode: z.Heap = empty, // handle -> shared, unique or owned
     token: z.Heap = empty, // offsets carry the same authority
     remaining: z.Heap = empty,
+    width: z.Heap = empty, // allocation -> integer element size in bytes
     previous: z.Heap = empty, // writer suspended by this loan
     writer: z.Heap = empty, // allocation -> current exclusive token
     readers: z.Heap = empty,
-    home: z.Heap = empty, // frame holding the allocation, zero for a caller loan
-    ready: z.Heap = empty, // byte locals start uninitialized
+    home: z.Heap = empty, // logical owner, zero for a caller loan
+    storage: z.Heap = empty, // physical stack frame, never transferred
+    ready: z.Heap = empty, // scalar locals start uninitialized
     returned: z.Nat = zero,
 };
 
@@ -59,25 +66,31 @@ pub const Policy = struct {
         const readable = active.either(mode.eq(shared).both(zero.lt(readers)));
         const exclusive = active.both(readers.eq(zero));
         const initialized = s.ready.get(region).eq(one);
+        const width = s.width.get(region);
+        const fits = e.width.eq(width).both(e.width.le(s.remaining.get(p)));
         var fault = zero;
         switch (tag) {
             .enter => {},
             .local => {
                 t.base = s.base.set(d, d);
                 t.token = s.token.set(d, d);
-                t.mode = s.mode.set(d, unique);
-                t.remaining = s.remaining.set(d, one);
+                t.mode = s.mode.set(d, owned);
+                t.remaining = s.remaining.set(d, e.index);
+                t.width = s.width.set(d, e.width);
                 t.home = s.home.set(d, e.frame);
+                t.storage = s.storage.set(d, e.frame);
                 t.writer = s.writer.set(d, d);
-                // The single initialization bit is precise for one-byte locals.
-                fault = e.index.eq(one).choose(zero, n(10));
+                // One initialization bit per local requires a single element.
+                fault = e.index.eq(e.width).choose(zero, n(10));
             },
             .param => {
                 const root = p.eq(zero);
                 var bytes = zero;
+                var input_width = zero;
                 var transfer = zero;
                 for (self.contract.regions) |r| {
                     bytes = e.index.eq(n(r.index)).choose(n(r.bytes), bytes);
+                    input_width = e.index.eq(n(r.index)).choose(n(@sizeOf(r.element)), input_width);
                     if (r.owned) transfer = root.both(e.index.eq(n(r.index))).choose(one, transfer);
                 }
                 for (self.contract.moves) |m| {
@@ -87,6 +100,7 @@ pub const Policy = struct {
                 const take = transfer.eq(one);
                 const read = e.readonly.eq(one);
                 const b = root.choose(d, region);
+                const size = root.choose(input_width, width);
                 const m = take.choose(owned, read.choose(shared, unique));
                 const can_move = mode.eq(owned).both(p.eq(s.token.get(p)));
                 const conflict = read.choose(
@@ -94,10 +108,12 @@ pub const Policy = struct {
                     exclusive.choose(take.both(can_move.neg()).choose(n(4), zero), n(3)),
                 );
                 fault = take.both(read).choose(n(4), root.choose(bytes.eq(zero).choose(n(1), zero), conflict));
+                fault = fault.eq(zero).both(size.lt(e.width)).choose(n(11), fault);
                 t.base = s.base.set(d, b);
                 t.mode = s.mode.set(d, m);
                 t.token = s.token.set(d, d);
                 t.remaining = s.remaining.set(d, root.choose(bytes, s.remaining.get(p)));
+                t.width = s.width.set(b, size);
                 t.previous = s.previous.set(d, s.writer.get(b));
                 t.writer = s.writer.set(b, read.choose(s.writer.get(b), d));
                 t.readers = s.readers.set(b, s.readers.get(b).add(read.choose(one, zero)));
@@ -108,25 +124,27 @@ pub const Policy = struct {
                 }
             },
             .offset => {
-                fault = readable.choose(e.index.lt(s.remaining.get(p)).choose(zero, n(5)), n(2));
+                const aligned = e.index.mod(width).eq(zero);
+                fault = readable.choose(e.index.lt(s.remaining.get(p)).choose(aligned.choose(zero, n(11)), n(5)), n(2));
                 t.base = s.base.set(d, region);
                 t.mode = s.mode.set(d, mode);
                 t.token = s.token.set(d, s.token.get(p));
                 t.remaining = s.remaining.set(d, s.remaining.get(p).sub(e.index));
             },
             .read => {
-                fault = readable.choose(initialized.choose(zero, n(6)), n(2));
+                fault = readable.choose(fits.choose(initialized.choose(zero, n(6)), n(12)), n(2));
             },
             .write => {
-                fault = exclusive.choose(zero, n(3));
+                fault = exclusive.choose(fits.choose(zero, n(12)), n(3));
                 t.ready = s.ready.set(region, one);
             },
             .leave => {
                 // Only a borrower of a longer-lived allocation can escape
-                // this frame. Returning an owner transfers its whole region.
+                // this frame. Returning an owner transfers its whole region
+                // but can never extend the lifetime of its stack storage.
                 const live = s.home.get(region).lt(e.frame);
                 const movable = mode.eq(owned).both(exclusive).both(p.eq(s.token.get(p)));
-                const outlives = live.either(movable);
+                const outlives = s.storage.get(region).lt(e.frame).both(live.either(movable));
                 const tie = e.index.eq(zero).neg().either(s.returned.eq(region));
                 fault = p.eq(zero).choose(zero, readable.both(initialized).choose(outlives.choose(tie.choose(zero, n(8)), n(7)), n(2)));
             },
@@ -168,7 +186,9 @@ const Fault = enum {
     returned_borrow_outlives_its_owner,
     returned_pointer_needs_matching_returns_parameter,
     loan_did_not_end_in_order,
-    expected_one_byte_stack_slot,
+    expected_single_integer_stack_slot,
+    insufficient_alignment_for_element,
+    access_width_does_not_match_region_element,
 };
 
 pub fn prove(comptime flow: z.Flow, comptime contract: Contract) z.Claim {
@@ -187,6 +207,11 @@ pub fn named(comptime label: []const u8, comptime flow: z.Flow, comptime contrac
     const root = flow.functions[flow.paths[0][0].function];
     for (contract.regions, 0..) |r, i| {
         if (!hasPointer(flow, root, r.index)) @compileError("region must name an entry pointer parameter");
+        switch (r.element) {
+            u8, u16, u32, u64, i8, i16, i32, i64 => {},
+            else => @compileError("region element must be an 8, 16, 32 or 64 bit integer"),
+        }
+        if (r.bytes % @sizeOf(r.element) != 0) @compileError("region must contain whole elements");
         for (contract.regions[0..i]) |earlier| {
             if (earlier.index == r.index) @compileError("duplicate entry region");
         }

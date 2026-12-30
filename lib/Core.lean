@@ -86,6 +86,7 @@ structure FlowEvent where
   src : Nat
   index : Nat
   readonly : Nat
+  width : Nat
   serial : Nat
 
 structure Flow where

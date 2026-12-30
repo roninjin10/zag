@@ -200,6 +200,7 @@ class Onboarding(unittest.TestCase):
                       self.command(launcher, "check", "loans/app.zig", "--policy", "ownership"))
         self.assertIn("kernel replay accepted 2",
                       self.command(launcher, "check", "loans/library.zig", "--policy", "loans/Rules.zag"))
+        self.assertIn("kernel replay accepted 2", self.command(launcher, "check", "loans/words.zag"))
         results = [self.command("/bin/sh", "-ec", block, env=env) for block in blocks]
         self.assertIn(MESSAGE, results[0])
         self.assertIn("Packet copied.", results[1])

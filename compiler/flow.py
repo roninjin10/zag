@@ -8,12 +8,12 @@ unsupported instruction is rejected even in a block that no path enters.
 Scalars are typed but never evaluated. A conditional branch contributes both
 successors, so the result includes paths whose conditions contradict each other.
 
-Every byte access through a pointer is an event. Two things are not. Slots of
-type ptr, i32 or i64 are private to a frame: they admit only loads and stores
-of their own type, and their address cannot escape. A pointer read back from a
-slot, or merged by a phi, is the same value and keeps its handle.
+Every integer access through a pointer is an event with a width in bytes.
+Pointer slots are private to a frame. They admit only pointer loads and
+stores, and their address cannot escape. A pointer read back from a slot,
+or merged by a phi, is the same value and keeps its handle.
 
-Reading a local byte that was never written is rejected here. The bounds and
+Reading a local without a matching write is rejected here. The bounds and
 lifetime of a local are left to the consumer, which can derive both from the
 "local", "offset" and "leave" events.
 """
@@ -29,16 +29,16 @@ from .capture import Unsupported, require
 MAX_PATHS = 1024
 MAX_STEPS = 1 << 18  # Instructions executed over all paths.
 
-INT = r"i(?:1|8|32|64)"
+INT = r"i(?:1|8|16|32|64)"
 KIND = rf"(?:ptr|{INT})"
-STORED = r"(?:ptr|i8|i32|i64)"
+STORED = r"(?:ptr|i8|i16|i32|i64)"
 REG = r"%([0-9]+)"
 VALUE = r"(%[0-9]+|-?[0-9]+|true|false)"
 EDGE = rf"\[ {VALUE}, {REG} \]"
 NAME = r'@([A-Za-z0-9_.$-]+|"[^"\\\n]+")'
-FORMAL = r"(?:(?:i1|i8)(?: (?:zero|sign)ext)?|i32|i64|ptr(?: readonly)? nonnull)"
+FORMAL = r"(?:(?:i1|i8|i16)(?: (?:zero|sign)ext)?|i32|i64|ptr(?: align [1248])?(?: readonly)? nonnull)"
 SIGNATURE = rf"((?:fastcc )?(?:(?:zero|sign)ext )?(void|{KIND}))"
-ALIGN = {"ptr": "8", "i64": "8", "i32": "4", "i8": "1"}
+ALIGN = {"ptr": "8", "i64": "8", "i32": "4", "i16": "2", "i8": "1"}
 
 
 @dataclass(frozen=True)
@@ -51,6 +51,7 @@ class Event:
     src: int = 0
     index: int = 0
     readonly: bool = False
+    width: int = 0  # Natural integer width, or an explicit alignment on a parameter.
 
 
 class Call(NamedTuple):
@@ -141,10 +142,10 @@ class Decoder:
             self.check(found == kind, f"expected {kind} at %{reg}, found {found}", line)
 
     def stays_private(self, address, kind, line):
-        """Return true for a matching slot. Any other access must be one byte."""
+        """A pointer spill can only be read or written as a pointer."""
         if self.kinds.get(address) == private(kind):
             return True
-        self.check(kind == "i8", "only bytes may be accessed outside a matching private slot", line)
+        self.check(kind != "ptr", "pointer access requires a matching private slot", line)
         self.use("%" + address, "ptr", line)
         return False
 
@@ -163,8 +164,8 @@ class Decoder:
             self.check(size > 0, "empty local", line)
             self.check(align == ALIGN[kind], "unsupported alignment", line)
             self.check(in_entry, "alloca outside the entry block", line)
-            if kind == "i8":
-                return Op("local", self.define(reg, "ptr"), detail=size)
+            if kind != "ptr":
+                return Op("local", self.define(reg, "ptr"), detail=(size * int(align), int(align)))
             return Op("slot", self.define(reg, private(kind)))
 
         if m := re.fullmatch(rf"{REG} = load ({STORED}), ptr {REG}, align ([0-9]+)", line):
@@ -173,7 +174,7 @@ class Decoder:
             self.define(reg, kind)
             if self.stays_private(address, kind, line):
                 return Op("load", reg, detail=address)
-            return Op("read", reg, (address,))
+            return Op("read", reg, (address,), int(align))
 
         if m := re.fullmatch(rf"store ({STORED}) {VALUE}, ptr {REG}, align ([0-9]+)", line):
             kind, text, address, align = m.groups()
@@ -181,7 +182,7 @@ class Decoder:
             value = self.use(text, kind, line)
             if self.stays_private(address, kind, line):
                 return Op("store", None, (value,), address)
-            return Op("write", None, (address, value))
+            return Op("write", None, (address, value), int(align))
 
         if m := re.fullmatch(
                 rf"{REG} = getelementptr inbounds (?:i8|\[([0-9]+) x i8\]), ptr (%[0-9]+), i64 {VALUE}",
@@ -390,8 +391,9 @@ class Path:
             value = None
             if formal.startswith("ptr"):
                 value = self.fresh(actual)
+                alignment = re.search(r" align ([1248]) ", formal)
                 self.emit("param", dst=value.handle, src=actual.handle, index=index,
-                          readonly="readonly" in formal)
+                          readonly="readonly" in formal, width=int(alignment[1]) if alignment else 0)
             frame.registers[str(index)] = value
 
     def leave(self, value):
@@ -431,18 +433,19 @@ class Path:
         if op.tag == "local":
             result = self.fresh()
             result = result._replace(local=result.handle)
-            self.emit("local", dst=result.handle, index=op.detail)
+            size, width = op.detail
+            self.emit("local", dst=result.handle, index=size, width=width)
         elif op.tag == "offset":
             result = self.fresh(values[0], op.detail)
             self.emit("offset", dst=result.handle, src=values[0].handle, index=op.detail)
         elif op.tag == "read":
-            require(not values[0].local or values[0][1:] in self.written,
+            require(not values[0].local or (*values[0][1:], op.detail) in self.written,
                     f"{frame.function.name}: %{op.result} reads an uninitialized local byte")
-            self.emit("read", src=values[0].handle)
+            self.emit("read", src=values[0].handle, width=op.detail)
         elif op.tag == "write":
             if values[0].local:
-                self.written.add(values[0][1:])
-            self.emit("write", src=values[0].handle)
+                self.written.add((*values[0][1:], op.detail))
+            self.emit("write", src=values[0].handle, width=op.detail)
         elif op.tag == "load":
             require(op.detail in frame.slots,
                     f"{frame.function.name}: %{op.result} reads uninitialized slot %{op.detail}")

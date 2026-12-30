@@ -7,7 +7,7 @@ from .capture import require
 from .view import array, record
 
 TAGS = ("enter", "param", "local", "offset", "read", "write", "leave", "end", "resume")
-FIELDS = ("frame", "dst", "src", "index", "readonly")
+FIELDS = ("frame", "dst", "src", "index", "readonly", "width")
 
 
 def scopes(path):
@@ -81,7 +81,7 @@ def describe_flow(key, raw):
     binding = record(name=f'"{key}"', functions=array(f'"{n}"' for n in names), paths=array(data))
     # Location metadata only. The theorem refers to the typed paths above.
     for i, e in enumerate(events, 1):
-        definition += f"\n-- event {key} {i} {e.fn} frame {e.frame} {e.tag} handle {e.src or e.dst} index {e.index}"
+        definition += f"\n-- event {key} {i} {e.fn} frame {e.frame} {e.tag} handle {e.src or e.dst} index {e.index} width {e.width}"
     return definition, f"pub const {key}: z.Flow = {binding};"
 
 

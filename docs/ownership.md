@@ -82,8 +82,9 @@ both paths pass again.
 
 - Declare every entry pointer in `regions` with a nonzero extent in bytes.
   Indices count all parameters from zero. The caller guarantees initialized,
-  disjoint, live regions with valid pointer arithmetic and the stated access
-  rights. The proof does not establish these premises for outside callers.
+  disjoint, naturally aligned, live regions with valid pointer arithmetic and
+  the stated access rights. The proof does not establish these premises for
+  outside callers.
 - A captured `readonly` pointer gives a shared loan. Other pointers default
   to exclusive loans. Multiple readers can coexist. An exclusive loan
   suspends the previous writer. Loans cover a whole region, so disjoint
@@ -97,6 +98,28 @@ both paths pass again.
   zero on every path. A callee cannot return a borrow of its own stack
   local. Returned loans stay live through their last modeled use, including
   derived offsets. A nested result conservatively extends all argument loans.
+
+## Check integer storage and move a local
+
+Run `./zag check examples/ownership/words.zag` for two more claims.
+
+- In [entry](../examples/ownership/words.zag), `change` takes ownership
+  of a local `u32`, borrows a `u16` and returns ownership of the updated
+  word. `widen` borrows that result to fill a `u64`. Try changing
+  `return total;` to `return total +% x;`. The check rejects reading
+  through the old name after a move. Use `result.*` to access the word
+  through its new owner. Moving a local never extends its stack lifetime.
+- In `second`, the contract `.{ .index = 0, .bytes = 8, .element = u32 }`
+  describes two words. The check requires the offset and load to fit
+  whole elements. Change the element to `u8` with the same byte count
+  and the four-byte load fails. Change the size to four bytes with
+  `u32` elements and the second word falls outside the region.
+
+The default element is `u8`. The policy accepts 8-, 16-, 32- and 64-bit
+integers. It checks the memory access width, offsets and explicit alignment
+requirements. Signed and unsigned integers of the same width are
+indistinguishable here. Zig types erased during lowering, pointer casts
+that produce no observable access and integer overflow are outside this proof.
 
 ## Change the rules
 
@@ -116,6 +139,9 @@ The diagnostic evaluation is separate from the proof.
 The events are frame entry, parameter binding, local allocation, pointer
 offset, read, write, return, loan end and result resumption. Frame and
 handle identifiers are fresh within a path. Zero means absent. Inspect
+`e.width` for the byte width of a local, read or write. On a pointer
+parameter this field gives the explicit IR alignment, or zero if omitted.
+Offsets and local sizes in `e.index` count bytes. Inspect
 `receipt.flows` in `--json` for functions and path counts. A function in
 this list was traversed under this entry's inputs. It has no independent
 contract unless you check it as an entry too.
@@ -126,7 +152,8 @@ The trusted [decoder](../compiler/flow.py) follows direct calls and both
 sides of each branch in unoptimized Zig 0.17.1 LLVM output. Scalar conditions
 are abstracted away. This includes infeasible paths and can reject correct
 programs. It handles pointer spills, pointer phi nodes, constant offsets
-and byte traffic. The ownership library accepts single-byte stack locals.
+and naturally aligned integer traffic. The ownership library accepts
+single-integer stack locals. Pointer spills cannot escape.
 Loops, recursion, indirect calls, allocator APIs, dynamic offsets and
 concurrency are outside this profile. The [byte loop proof](../examples/policies/README.md)
 handles a different fragment. Capture stops at 1024 paths or 262144 steps.
