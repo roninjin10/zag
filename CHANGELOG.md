@@ -15,3 +15,5 @@ Added an abstract handler binder, relational induction with programmable effect 
 Generic proof policies now keep their module names in diagnostics. The tariffs example instantiates one Zag library twice on the same program.
 
 Added local Zig import and embed tracking, a checked executable build, JSON results, the bundled `zag/ByteLoop` library and a multi-file [packet example](examples/project/main.zag). Proof drivers can select a separate source tree with `--zig-root`. Regenerate receipts after updating.
+
+Added [direct attachment to the pinned Guillotine module](examples/guillotine/README.md), source locations for capture failures and joint staging of receipts and build outputs. Regression checks cover linker input identity, output collisions, policy repair and edits during replay.

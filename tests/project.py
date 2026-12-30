@@ -88,5 +88,143 @@ const data = @embedFile("data file.bin");
         self.assertEqual(command(ZAG, "run", self.src), command(exe))
 
 
+    def test_executable_uses_captured_object_once(self):
+        # Log the real compiler and linker invocations and the actual linker input.
+        log, digest = self.tmp / "zig.log", self.tmp / "link-input"
+        for tool, body in [
+            ("zig", 'echo "$1 $2" >> "$LOG"\nexec "$ZIG" "$@"'),
+            ("cc", 'shasum -a 256 "$1" >> "$INPUT"\nexec "$CC" "$@"'),
+        ]:
+            wrapper = self.tmp / tool
+            wrapper.write_text("#!/bin/sh\nset -e\n" + body + "\n")
+            wrapper.chmod(0o755)
+        env = dict(os.environ, LOG=str(log), INPUT=str(digest),
+                   ZIG=shutil.which("zig"), CC=shutil.which("cc"),
+                   PATH=str(self.tmp) + os.pathsep + os.environ["PATH"])
+        exe, receipt = self.tmp / "demo", self.tmp / "receipt.json"
+        command(ZAG, "build", "--checked", self.src, "-o", exe, "--record", receipt, env=env)
+        invocations = log.read_text().splitlines()
+        self.assertEqual(invocations.count("build-obj runtime/unit.zig"), 1)
+        self.assertEqual(invocations.count("build-obj check.zig"), 1)
+        self.assertEqual(len(digest.read_text().splitlines()), 1)
+        self.assertEqual(digest.read_text().split()[0], json.loads(receipt.read_text())["object"])
+        self.assertEqual(command(exe), "Packet copied.\n")
+        old = exe.read_bytes()
+        command(ZAG, "build", "--checked", self.src, "-o", exe, fails="already exists")
+        self.assertEqual(exe.read_bytes(), old)
+        # The bad policy must never reach the linker.
+        self.policy.write_text(self.policy.read_text().replace("add(z.num(3))", "add(z.num(4))"))
+        bad = self.tmp / "blocked"
+        record = self.tmp / "blocked.json"
+        result = command(ZAG, "build", "--checked", self.src, "--json", "-o", bad,
+                         "--record", record, env=env, fails="advance did not restore")
+        self.assertEqual(json.loads(result)["status"], "failed")
+        self.assertIn("Budget.zag", json.loads(result)["error"])
+        self.assertFalse(bad.exists())
+        self.assertFalse(record.exists())
+        self.assertEqual(len(digest.read_text().splitlines()), 1)
+        self.assertEqual(command(ZAG, "run", self.src), "Packet copied.\n")
+        self.policy.write_text(self.policy.read_text().replace("mul(z.num(5))", "mul(z.num(6))"))
+        command(ZAG, "build", "--checked", self.src, "-o", bad)
+        self.assertEqual(command(bad), "Packet copied.\n")
+
+    def test_nested_import_changes(self):
+        receipt, obj = self.tmp / "verified.json", self.tmp / "out.o"
+        command(ZAG, "build", "--checked", self.src, "-c", "-o", obj, "--record", receipt)
+        plain = self.tmp / "plain.o"
+        command(ZAG, "build", self.src, "-c", "-o", plain)
+        self.assertEqual(plain.read_bytes(), obj.read_bytes())
+        original = self.leaf.read_bytes()
+        self.leaf.write_bytes(original + b"\n// revision with identical code\n")
+        candidate = self.tmp / "next"
+        command(ZAG, "build", "--checked", self.src, "--against", receipt, "-o", candidate,
+                fails="zig_inputs")
+        self.assertFalse(candidate.exists())
+        self.leaf.write_bytes(original)
+        label = self.root / "src/label.txt"
+        label.write_text("Next frame")
+        command(ZAG, "check", self.src, "--against", receipt, fails="zig_inputs")
+        self.assertEqual(command(ZAG, "run", self.src), "Next frame\n")
+        command(ZAG, "build", self.src, "-c", "-o", self.leaf, fails="overwrite an input")
+        self.assertEqual(self.leaf.read_bytes(), original)
+        with subprocess.Popen([ZAG, "build", "--checked", self.src, "-o", candidate],
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as child:
+            self.assertIn("Zig 0.17.1", child.stdout.readline())
+            label.write_text("changed during replay")
+            output, _ = child.communicate(timeout=90)
+            self.assertIn("input changed during verification: src/label.txt", output)
+            self.assertFalse(candidate.exists())
+            self.assertNotEqual(child.returncode, 0)
+
+    def test_external_root(self):
+        # Neither the driver nor the proof library needs to be inside the project.
+        outside = self.tmp / "proof project"
+        outside.mkdir()
+        external = outside / "driver.zag"
+        self.src.rename(external)
+        self.policy.rename(outside / "Budget.zag")
+        exe = outside / "packet"
+        command(ZAG, "build", external, "--zig-root", self.root, "--checked", "-o", exe)
+        self.assertEqual(command(exe), "Packet copied.\n")
+        self.assertIn(self.leaf, set(watch_inputs(external, self.root)))
+        self.assertIn(outside / "Budget.zag", set(watch_inputs(external, self.root)))
+        message = command(ZAG, "check", external, fails="cannot find src/packet.zig")
+        self.assertIn("driver.zag:1", message)
+
+    def test_reject_unknown_inputs_and_calls(self):
+        text = self.src.read_text()
+        bad = self.tmp / "bad"
+        for before, after, reason in [
+            ('"src/packet.zig"', '"../out.zig"', "must stay under"),
+            ('"src/packet.zig"', 'selected', "literal/path"),
+            ('"src/packet.zig"', '"external_package"', "unsupported package"),
+            ('packet.transfer(dst, src, n)', 'packet.transfer(dst, src, n +% 1)', "unsupported instruction"),
+        ]:
+            with self.subTest(after=after):
+                self.src.write_text(text.replace(before, after))
+                command(ZAG, "build", "--checked", self.src, "-o", bad, fails=reason)
+                self.assertFalse(bad.exists())
+        self.src.write_text(text)
+        self.leaf.rename(self.root / "real.zig")
+        self.leaf.symlink_to(self.root / "real.zig")
+        command(ZAG, "check", self.src, fails="without symlinks")
+
+    def test_output_collision(self):
+        # A different build wins the destination while proof replay runs.
+        exe, receipt = self.tmp / "race", self.tmp / "receipt.json"
+        with subprocess.Popen([ZAG, "build", "--checked", self.src, "-o", exe, "--record", receipt],
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as child:
+            self.assertIn("Zig 0.17.1", child.stdout.readline())
+            exe.write_bytes(b"other build")
+            child.communicate(timeout=90)
+            self.assertNotEqual(child.returncode, 0)
+        self.assertEqual(exe.read_bytes(), b"other build")
+        self.assertFalse(receipt.exists())
+        self.assertFalse(list(self.tmp.glob(".zag-*")))
+
+    def test_source_locations(self):
+        self.policy.unlink()
+        line = next(i for i, s in enumerate(self.src.read_text().splitlines(), 1) if "Budget.zag" in s)
+        command(ZAG, "check", self.src, fails=f"main.zag:{line}: cannot find Budget.zag")
+        # A wrapper that permutes operands cannot be treated as an identity.
+        self.src.write_text('''const math = @import("math.zig");
+export fn diff(a:u32,b:u32) u32 { return math.sub(b,a); }
+
+proof comptime (diff) {
+    return &.{};
+}
+''')
+        (self.root / "math.zig").write_text("pub fn sub(a:u32,b:u32) u32 { return a -% b; }\n")
+        command(ZAG, "check", self.src, fails="main.zag:4: diff: only direct forwarding")
+
+    def test_link_failure(self):
+        exe, receipt = self.tmp / "missing", self.tmp / "missing.json"
+        # A successfully proved object can lack an executable entry point.
+        src = ROOT / "examples/guillotine/relay.zag"
+        command(ZAG, "build", "--checked", src, "-o", exe, "--record", receipt, fails="cc failed")
+        self.assertFalse(exe.exists())
+        self.assertFalse(receipt.exists())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

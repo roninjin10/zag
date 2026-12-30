@@ -9,12 +9,12 @@ scope in the proof phase. Use `@src()` at each claim so errors point to your fil
 
 ## A new cost semantics in five minutes
 
-From the checkout root, copy the working relay and its library to a fresh directory.
+From the checkout root, copy the relay to a fresh directory. The loop library comes with Zag.
 
 ```sh
 demo=$(mktemp -d)
-cp examples/guillotine/relay.zag examples/guillotine/ByteLoop.zag "$demo/"
-sed -i '' 's/Handshake.zag/Cost.zag/' "$demo/relay.zag"
+cp examples/guillotine/relay.zag "$demo/"
+sed -i '' -e 's/Handshake.zag/Cost.zag/' -e 's|ByteLoop.zag|zag/ByteLoop|' "$demo/relay.zag"
 ```
 
 Save this as `Cost.zag` in that directory. It assigns two units to each
@@ -66,7 +66,7 @@ Capturing arbitrary generic runtime instances is a separate, open problem.
 ## How the pieces fit
 
 * [relay.zag](../examples/guillotine/relay.zag) passes a reflected function and
-  a policy to [ByteLoop.zag](../examples/guillotine/ByteLoop.zag).
+  a policy to [ByteLoop.zag](../lib/ByteLoop.zag).
   The library walks successors, computes fuel and derives the stack map from
   entry instructions. It expects two byte regions, an unsigned length in
   argument 2 and a zero-based, unit-stride loop. It is a specialized library.
@@ -100,9 +100,9 @@ Capturing arbitrary generic runtime instances is a separate, open problem.
 See [the complete library](../lib/proof.zig). Import it as `const z = @import("zag");`
 in a proof library. Import libraries with literal paths like
 `@import("models/Prices.zag")`. Paths are relative to the importer, below
-the source directory, without symlinks. Use ASCII letters, digits and
-underscores, beginning each component with a letter. The bootstrap
-recognizes literal imports in this exact spelling, including in comments.
+the driver directory, without symlinks. Use unescaped literal paths.
+The compiler ignores commented imports and recognizes multiline forms.
+Use `@import("zag/ByteLoop")` to access the installed byte-loop procedure.
 Keep filenames distinct on case-insensitive filesystems. Use Zig comptime
 `if`, `switch` and `for` to inspect known data and build symbolic terms.
 For symbolic branches use `Prop.choose` or a proof by cases.
@@ -172,7 +172,7 @@ Never run a failed mutation as part of the proof.
 
 With the optional compiler, run `./zag check examples/air.zag`. Look for
 `allHandlers` and `kernel replay accepted 7`. The procedure in
-[ByteLoop.zag](../examples/guillotine/ByteLoop.zag) builds a relation between
+[ByteLoop.zag](../lib/ByteLoop.zag) builds a relation between
 two loop headers. The left and right headers, stack slots and registers can
 differ. Each binding gives an equality to a symbolic value. Both machines
 start with the same arbitrary world and handler. A read may return any

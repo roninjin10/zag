@@ -1,5 +1,29 @@
 # Two Guillotine contracts
 
+## Use an existing checkout
+
+The [attached driver](attached.zag) imports the complete, unmodified source
+file. With a checkout of [the pinned revision](https://github.com/evmts/guillotine/tree/2cf86f4ffcdb82a450870753c1ccde5cf079e673)
+available, run from Zag's root. Set `GUILLOTINE` to the checkout path.
+
+```sh
+out=$(mktemp -d)
+./zag build --checked -c examples/guillotine/attached.zag --zig-root "$GUILLOTINE" \
+  --record "$out/guillotine.json" -o "$out/ops.o"
+./zag build -c examples/guillotine/attached.zag --zig-root "$GUILLOTINE" -o "$out/plain.o"
+cmp "$out/ops.o" "$out/plain.o"
+```
+
+Expect three accepted claims and silent `cmp`. Compare the digest under
+`zig_inputs` against the full file digest below. The driver checks the actual
+file in the selected tree. It does not require the git revision to match.
+During the integration rehearsal, the full pinned file produced object
+SHA-256 `b9efd3dd1f5111b3fe81fcf8abe17f58f2ce59024e6a181e069c5e8b602f562c`.
+These checks cover two inlined functions via the exports, leaving the
+surrounding application unchanged.
+
+## Standalone example
+
 The first eleven lines of [ops.zag](ops.zag) are verbatim excerpts of
 [verified_ops.zig, lines 185–188](https://github.com/evmts/guillotine/blob/2cf86f4ffcdb82a450870753c1ccde5cf079e673/src/core/verified_ops.zig#L185-L188)
 and [lines 372–378](https://github.com/evmts/guillotine/blob/2cf86f4ffcdb82a450870753c1ccde5cf079e673/src/core/verified_ops.zig#L372-L378).
@@ -23,7 +47,7 @@ Zag captures the inlined bodies of the two exports in this compilation.
   including zero of both at length zero. Its read values are zero. It observes
   logical accesses in unoptimized code, not accesses on hardware.
 
-[ByteLoop.zag](ByteLoop.zag) uses ordinary comptime branches to recover
+[ByteLoop.zag](../../lib/ByteLoop.zag) uses ordinary comptime branches to recover
 the live slots and count blocks along each path. It asks for induction
 on the remaining trips, with each policy contributing its own invariant
 and proof of preservation. The checker unfolds the captured blocks to

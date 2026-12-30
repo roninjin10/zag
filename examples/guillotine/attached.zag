@@ -1,0 +1,28 @@
+// Run with --zig-root pointing to the pinned Guillotine source tree.
+const ops = @import("src/core/verified_ops.zig");
+
+export fn moveBytes(dst: [*]u8, src: [*]const u8, len: usize) void {
+    ops.copyEvmBytes(dst, src, len);
+}
+export fn words(n: u32) u64 {
+    return ops.memoryWordCountFast(n);
+}
+
+proof comptime (words, moveBytes) {
+    const n = z.nat("n");
+    const biased = n.add(z.num(31));
+    const count = biased.div(z.num(32));
+    const result = z.pure(code.words, .{z.word(n)});
+    return &.{
+        @import("zag/ByteLoop").prove(code.moveBytes, @import("Meter.zag"){}),
+        @import("zag/ByteLoop").prove(code.moveBytes, @import("Frame.zag"){}),
+        z.claim(@src(), "ceiling", z.all(.{n}, n.lt(z.num(1 << 32)).implies(
+            result.returns(count, .{}).both(
+                n.le(count.mul(z.num(32))).both(count.mul(z.num(32)).le(biased))))),
+            z.seq(.{
+                z.intro(.{"n", "small"}),
+                z.have("wide", biased.lt(z.num(1 << 64)), z.linear),
+                z.pair(z.reduce, z.pair(z.linear, z.linear)),
+            })),
+    };
+}

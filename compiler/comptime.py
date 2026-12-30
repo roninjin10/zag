@@ -57,9 +57,9 @@ def translate(zig, work, source, lines, ir, obj, core, api, timeout, trace=None)
     locations = {"check.zig": source.name, "proof.zig": "Zag proof library"}
     modules = {}
 
-    def imports(text, parent, label):
+    def imports(text, parent, label, offset=0):
         output, previous = [], 0
-        for ref in references(text, label):
+        for ref in references(text, label, offset=offset):
             require(ref.kind == "import", f"{ref.where}: proof code expects Zag library imports")
             output.append(text[previous:ref.start])
             previous = ref.end
@@ -89,14 +89,18 @@ def translate(zig, work, source, lines, ir, obj, core, api, timeout, trace=None)
 const plan = blk: { @setEvalBranchQuota(5000000); break :blk z.encode(goals()); };
 export const zag_plan: [plan.len]u8 linksection("__DATA,__zag") = plan[0..plan.len].*;
 """
-    (work / "check.zig").write_text("\n"*runtime.count(b"\n") + prologue +
-                                     imports(b"".join(lines[1:]).decode(), source.parent, source.name) + suffix)
+    start = runtime.count(b"\n")
+    body = imports(b"".join(lines[1:]).decode(), source.parent, source.name, start + 1)
+    (work / "check.zig").write_text("\n"*start + prologue + body + suffix)
     proc = subprocess.run([zig,"build-obj","check.zig","-OReleaseFast","-fllvm","-fstrip"],
                           cwd=work, capture_output=True, text=True, timeout=timeout)
     if proc.returncode:
         msg = proc.stderr
         for file, original in locations.items():
             msg = msg.replace(file + ":", original + ":")
+            if file.startswith("module_"):
+                path = original.removesuffix(".zag") if original.startswith("zag/") else original
+                msg = msg.replace(f'@import("{file}")', f'@import("{path}")')
         raise ValueError("comptime evaluation failed\n" + msg.rstrip())
     try:
         entries = plan_section((work / "check.o").read_bytes())

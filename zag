@@ -2,6 +2,7 @@
 """Build native Zig programs and check optional Zag comptime proofs."""
 
 import argparse
+from contextlib import ExitStack
 import hashlib
 import json
 import os
@@ -16,7 +17,7 @@ import time
 from compiler import project
 from compiler.air import admit
 from compiler.comptime import translate, diagnose
-from compiler.capture import reflect, text_words, require
+from compiler.capture import reflect, text_words, require, Unsupported
 
 ROOT = Path(__file__).resolve().parent
 LIB = ROOT / "lib"
@@ -98,18 +99,28 @@ def assemble(core, libraries, subjects, goals):
     return "".join(parts).encode()
 
 
-def publish(path, obj, executable=False):
-    """The only checked artifact publication point. Never replace another build."""
-    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".zag-", delete=False) as tmp:
-        staging = Path(tmp.name)
-        try:
-            tmp.write(obj)
+def publish(outputs):
+    """Stage all bytes before linking any output. Never replace a prior file."""
+    with ExitStack() as stack:
+        ready = []
+        for path, data, executable in outputs:
+            tmp = stack.enter_context(tempfile.NamedTemporaryFile(dir=path.parent, prefix=".zag-"))
+            tmp.write(data)
             tmp.flush()
             if executable:
                 os.fchmod(tmp.fileno(), 0o755)
-            os.link(staging, path)
-        finally:
-            staging.unlink()
+            ready.append((Path(tmp.name), path))
+        linked = []
+        try:
+            for staging, path in ready:
+                os.link(staging, path)
+                linked.append((staging, path))
+        except OSError:
+            # A concurrent output collision must leave its winner intact.
+            for staging, path in linked:
+                if path.exists() and path.samefile(staging):
+                    path.unlink()
+            raise
 
 
 def verify(opts, work, source, original, proof, zig, started, root, files):
@@ -237,10 +248,12 @@ def verify(opts, work, source, original, proof, zig, started, root, files):
                     for n, v in air.items()),
             "build outputs changed during verification")
     target = opts.emit_exe or opts.emit_object
+    outputs = []
     if opts.record:
-        publish(opts.record, (json.dumps(record, indent=2) + "\n").encode())
+        outputs.append((opts.record, (json.dumps(record, indent=2) + "\n").encode(), False))
     if target:
-        publish(target, artifact, executable=bool(opts.emit_exe))
+        outputs.append((target, artifact, bool(opts.emit_exe)))
+    publish(outputs)
     elapsed = {"capture": captured-started, "elaborate": elaborated-captured,
                "replay": replayed-elaborated, "total": time.monotonic()-started}
     if opts.json:
@@ -336,7 +349,11 @@ def main():
             message = (build.stdout + build.stderr).decode(errors="replace")
             raise ValueError(message.replace("runtime/unit.zig:", source.name + ":").replace("runtime/", "").rstrip() or "zig failed")
         if checking:
-            verify(opts, work, source, original, proof, zig, started, root, files)
+            try:
+                verify(opts, work, source, original, proof, zig, started, root, files)
+            except Unsupported as exc:
+                line = runtime.count(b"\n") + 1
+                raise ValueError(f"{source.name}:{line}: {exc}") from exc
             return
         output = work / "unit.o"
         if opts.command == "run" or not opts.c:

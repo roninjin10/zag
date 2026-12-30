@@ -30,12 +30,12 @@ class Reference:
     where: str
 
 
-def references(text, file, *, tolerant=False):
+def references(text, file, *, tolerant=False, offset=0):
     """Recognize literal paths, never infer compiler-selected dynamic inputs."""
     for m in TOKEN.finditer(text):
         if not m[1]:
             continue
-        line = text.count("\n", 0, m.start()) + 1
+        line = offset + text.count("\n", 0, m.start()) + 1
         where = f"{file}:{line}"
         arg = ARG.match(text, m.end())
         if tolerant and (not arg or m[1] == "cImport"):

@@ -48,3 +48,29 @@ status with an error message. A timeout reports unknown. Use a fresh
 output directory and retain the local receipt with the source revision.
 `--against` compares the model and object inputs before running a new
 proof. It does not certify linker output or transitive system libraries.
+
+## Fail a check and repair the policy
+
+In the scratch folder from the command above, change the cost of writing
+a byte from three to four while keeping the original five-unit invariant.
+
+```sh
+sed -i '' 's/add(z.num(3))/add(z.num(4))/' "$out/Budget.zag"
+./zag build "$out/main.zag" --zig-root examples/project --checked -o "$out/revised"
+test ! -e "$out/revised"
+```
+
+The check must fail. `Budget.zag` should be named in the diagnostic for
+the induction step. Restore agreement between the observation and the two
+effects, then check again.
+
+```sh
+sed -i '' 's/mul(z.num(5))/mul(z.num(6))/' "$out/Budget.zag"
+./zag build "$out/main.zag" --zig-root examples/project --checked -o "$out/revised"
+"$out/revised"
+```
+
+Expect one accepted claim and the same message. The earlier executable
+remains at `$out/packet`. The gate never replaces a prior build. If two
+builds request the same path, a collision fails and leaves the winning
+artifact intact.

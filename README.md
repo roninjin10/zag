@@ -55,7 +55,8 @@ Expect `Packet copied.` and an accepted JSON result. Use `--zig-root DIR`
 to resolve runtime imports from an existing project outside the proof folder.
 The optional checked build compiles the runtime once, replays the proof,
 links that object privately and publishes only to a new path. Ordinary
-`build` and `run` erase proofs. See [the project guide](docs/projects.md).
+`build` and `run` erase proofs. See [the project guide](docs/projects.md)
+and [an attached driver for unmodified Guillotine source](examples/guillotine/README.md).
 
 ## Write a policy
 
@@ -101,6 +102,7 @@ Stock Zag uses Zig's unoptimized LLVM output. The [optional instrumented compile
 ## Development and compatibility
 
 ```sh
+python3 tests/project.py
 python3 tests/comptime.py
 python3 tests/policies.py
 python3 tests/check.py
