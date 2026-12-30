@@ -1,29 +1,45 @@
 # Zag
 
-Zag adds an optional proof phase to Zig. Write the program, its model, the claim and the proof in Zag. The proof runs at comptime over typed data captured from the **same compilation** that produces the native object.
+**Zag lets you prove memory safety properties of Zig code at compile time.**
+You define which reads and writes are legal, then prove your code obeys
+those rules, all in Zag. The proof phase is optional and adds no runtime
+overhead.
+
+Take this simplified version of [Guillotine's byte copy](examples/guillotine/ops.zag).
+For **every 64-bit length `n`**, the proof establishes three things about
+the loop in its [memory model](examples/guillotine/Frame.zag).
+
+- It reads only from `src[0..n]` and writes only to `dst[0..n]`.
+- It copies every byte correctly and leaves all other destination bytes unchanged.
+- When `n = 0`, it touches neither buffer.
 
 ```zig
-export fn plus(a: u32, b: u32) u32 {
-    return a +% b;
+export fn moveBytes(dst: [*]u8, src: [*]const u8, n: usize) void {
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        dst[i] = src[i];
+    }
 }
 
-proof comptime (plus) {
-    const a = z.nat("a");
-    const b = z.nat("b");
-    const limit = z.num(1 << 32);
-    const result = z.pure(code.plus, .{z.word(a), z.word(b)});
+proof comptime (moveBytes) {
     return &.{
-        z.claim(@src(), "wrapping", z.all(.{a, b},
-            a.lt(limit).implies(b.lt(limit).implies(
-                result.returns(a.add(b).mod(limit), .{})))),
-            z.seq(.{z.intro(.{"a", "b", "ha", "hb"}), z.refl})),
+        @import("zag/ByteLoop").prove(code.moveBytes, @import("Frame.zag"){}),
     };
 }
 ```
 
-Here `code.plus` is a captured function. The proof introduces both inputs and their bounds, then asks the checker to reduce both sides to the same value. The result holds for every pair of 32-bit inputs in the block interpreter. It leaves the compiler, ABI and native execution as assumptions. [Read the exact scope](docs/evidence.md).
+[Frame.zag](examples/guillotine/Frame.zag) rejects any access outside the
+permitted ranges. [ByteLoop](lib/ByteLoop.zag) proves by induction that
+the loop completes under those rules. Zag checks the function's unoptimized
+LLVM representation captured from the **same compilation** that produces
+the native object.
 
-## First run
+The caller must supply valid, initialized, non-overlapping buffers of at
+least `n` bytes and ensure valid pointer arithmetic. The proof covers the
+modeled function. Callers, compiler optimizations and native execution
+remain [outside its scope](docs/evidence.md).
+
+## Run the memory safety proof
 
 Use Apple Silicon macOS 15 or newer, Command Line Tools (`cc`), Python 3.12+
 and Zig **0.17.1**. Proof checking also needs Lean **4.35.0** as a backend.
@@ -31,8 +47,7 @@ The [installation guide](docs/install.md) covers tool selection, offline
 installation, upgrades and rollback. Only build trusted projects.
 
 Clone the public repository over HTTPS without signing in to GitHub.
-These commands install Zag in a temporary folder and create an independent
-project there. Keep the folder to continue editing.
+These commands install Zag in a temporary folder and check the full example.
 
 ```sh
 git clone https://github.com/roninjin10/zag.git
@@ -41,6 +56,19 @@ out=$(mktemp -d)
 python3 tools/install.py --prefix "$out/tools"
 export PATH="$out/tools/bin:$PATH"
 zag doctor
+zag check examples/guillotine/ops.zag
+```
+
+Look for `copyAndFrame` and `kernel replay accepted 3`. The other two
+claims count reads and writes and verify a separate word-count function.
+To check the shorter example above, save it as `copy.zag` beside
+`examples/guillotine/Frame.zag` and run `zag check examples/guillotine/copy.zag`.
+
+## See what a test can miss
+
+In the same shell, create a standalone project and run a checked build.
+
+```sh
 zag init "$out/counter"
 (
   cd "$out/counter" &&
