@@ -58,8 +58,9 @@ workspaces. These are smoke measurements on a shared machine.
 | Reflect a changed greeting | 303 ms | 394 ms |
 | Full check with replay | 2692 ms | 2982 ms |
 
-The current watch path repeats the full check. These results miss the
-150 ms edit and subsecond full-check targets.
+That revision repeated the full check. These results miss the 150 ms
+edit and subsecond full-check targets. See the [session measurements](performance.md)
+for the newer watch implementation.
 
 ## Historical bootstrap
 

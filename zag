@@ -99,6 +99,13 @@ def assemble(core, libraries, subjects, goals):
     return "".join(parts).encode()
 
 
+def link_program(work):
+    # Apple ld can vary the Mach-O UUID and ad hoc signature when given
+    # an absolute output path. Keep both names relative in every build.
+    invoke([tool("cc"), "unit.o", "-o", "program"], work, capture_output=True, text=True)
+    return work / "program"
+
+
 def publish(outputs):
     """Stage all bytes before linking any output. Never replace a prior file."""
     with ExitStack() as stack:
@@ -159,7 +166,7 @@ def verify(opts, work, source, original, proof, zig, started, root, files):
             for name, path in trace.items():
                 print(f"// {name} forwards to {' -> '.join(path)}", file=sys.stderr)
         if spans and not opts.backend:
-            print((work / "bindings.zig").read_text().split("\n", 1)[1], end="")
+            print((work / "bindings.zig").read_text().split("\n", 1)[1].rstrip("\n"))
         else:
             sys.stdout.buffer.write(script)
         return
@@ -229,8 +236,7 @@ def verify(opts, work, source, original, proof, zig, started, root, files):
     artifact = None
     if opts.emit_exe:
         # The linker consumes the same object, once, only after fresh replay.
-        invoke([tool("cc"), "unit.o", "-o", "program"], work, capture_output=True, text=True)
-        artifact = (work / "program").read_bytes()
+        artifact = link_program(work).read_bytes()
     elif opts.emit_object:
         artifact = obj
     if spans:
@@ -412,8 +418,7 @@ def main():
             return
         output = work / "unit.o"
         if opts.command == "run" or not opts.c:
-            output = work / "program"
-            invoke([tool("cc"), "unit.o", "-o", output], work)
+            output = link_program(work)
         if opts.command == "run":
             return subprocess.run([output]).returncode
         require(opts.o.resolve() not in {source, *(root / key for key in files)},

@@ -23,3 +23,5 @@ Added [direct attachment to the pinned Guillotine module](examples/guillotine/RE
 Added `zag init PATH`, `zag doctor [--air]`, `zag version` and a private [offline installer](docs/install.md). [Watch](docs/performance.md) keeps the checker warm and replays each comptime edit in a clean environment. Fresh isolated checks remain the build gate.
 
 Added [offline guides](docs/learn.md), `zag guide`, five more `zag init --example` projects and reproducible preview ZIPs. Moved the worked fee proof to [examples/fee](examples/fee). The optional `doctor --air` probe now submits and checks an explicit claim about the captured addition.
+
+Human-readable `zag reflect` output now ends with a newline. Ordinary and checked builds use identical linker arguments to keep the executable UUID and ad hoc signature consistent on the tested Apple toolchain. The preview setup sheet includes prerequisite version checks. Regenerate old development receipts after upgrading.

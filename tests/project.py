@@ -106,6 +106,32 @@ const data = @embedFile("data file.bin");
             self.assertIn("input changed during group check", output)
             self.assertNotEqual(child.returncode, 0)
 
+    def test_reflect_ends_at_a_new_line(self):
+        for src in (self.src, ROOT / "templates/starter/main.zag"):
+            with self.subTest(source=src):
+                result = subprocess.run([ZAG, "reflect", src], check=True, capture_output=True)
+                self.assertTrue(result.stdout.endswith(b"};\n"), result.stdout[-20:])
+
+    def test_linked_executable_erasure(self):
+        # Compare intact Mach-O files, including UUID and ad hoc signature.
+        # Both builds must invoke the same linker command in private directories.
+        wrapper = self.tmp / "cc"
+        wrapper.write_text('#!/bin/sh\nset -e\nprintf "%s\\n" "$@" >> "$LOG"\nexec "$CC" "$@"\n')
+        wrapper.chmod(0o755)
+        log = self.tmp / "link.log"
+        env = dict(os.environ, LOG=str(log), CC=shutil.which("cc"),
+                   PATH=str(self.tmp) + os.pathsep + os.environ["PATH"])
+        outputs = []
+        for name, flags in (("ordinary", []), ("checked", ["--checked"])):
+            path = self.tmp / name / "same name"
+            path.parent.mkdir()
+            command(ZAG, "build", self.src, *flags, "-o", path, env=env)
+            command("codesign", "--verify", path)
+            self.assertEqual(command(path), "Packet copied.\n")
+            outputs.append(path.read_bytes())
+        self.assertEqual(log.read_text().splitlines(), ["unit.o", "-o", "program"] * 2)
+        self.assertEqual(outputs[0], outputs[1])
+
     def test_program(self):
         exe = self.tmp / "demo"
         log = json.loads(command(ZAG, "build", self.src, "--checked", "-o", exe, "--json"))

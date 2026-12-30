@@ -17,6 +17,23 @@ toolchains are separate installations subject to their own terms. No Git
 checkout, credentials, patched compiler or proof language setup is needed
 once these tools are installed.
 
+Check your versions before installing. For binaries directly on PATH,
+compare the output of these commands with the right column.
+
+| Command | Expected result |
+| --- | --- |
+| `uname -m` | `arm64` |
+| `sw_vers -productVersion` | 15 or newer |
+| `python3 --version` | Python 3.12 or newer |
+| `xcode-select -p` and `cc --version` | A developer directory and Apple clang |
+| `zig version` | `0.17.1` |
+| `lean --version` | Lean 4.35.0 |
+
+If Zig or Lean is managed by a shim, use `zag doctor` in the sequence
+below for those two version checks. It can find installed toolchains
+without triggering a download. If it reports a mismatch, use its suggested
+PATH and rerun `zag doctor` before creating the project.
+
 ## Your first checked program
 
 Compare the digest to one from a trusted sender. A checksum alone cannot

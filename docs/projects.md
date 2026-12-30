@@ -54,6 +54,28 @@ output directory and retain the local receipt with the source revision.
 `--against` compares the model and object inputs before running a new
 proof. It does not certify linker output or transitive system libraries.
 
+## Compare ordinary and checked builds
+
+With the packet project above, compare the linked executables directly.
+
+```sh
+zag build "$out/main.zag" --zig-root "$out/app" -o "$out/plain"
+cmp "$out/plain" "$out/packet"
+codesign --verify "$out/packet"
+```
+
+Expect silent success with the tested Apple linker. Both paths run
+`cc unit.o -o program` in their private workspaces. Output paths are
+assigned after linking. This keeps the linker arguments identical even
+when the chosen destination directories differ. The checked path still
+replays the proof before linking and never replaces an existing output.
+
+A Mach-O file contains a UUID and an ad hoc signature alongside the
+instructions. Differences in linker paths can affect these fields even
+for byte-identical input objects. The comparison checks the complete
+files on one toolchain. It cannot establish equivalence across toolchains
+or prove that the generated code preserves the execution model.
+
 ## Fail a check and repair the policy
 
 In the scratch folder from the command above, change the cost of writing

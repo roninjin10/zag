@@ -159,6 +159,11 @@ class Onboarding(unittest.TestCase):
         start = (home / "START-HERE.md").read_text()
         digest = hashlib.sha256((home / "zag.tar.gz").read_bytes()).hexdigest()
         self.assertIn(digest, start)
+        for probe in ("uname -m", "sw_vers -productVersion", "python3 --version",
+                      "xcode-select -p", "cc --version", "zig version", "lean --version"):
+            self.assertIn(f"`{probe}`", start)
+        self.assertIn((ROOT / ".zigversion").read_text().strip(), start)
+        self.assertIn((ROOT / "lean-toolchain").read_text().strip().split(":v")[1], start)
         env = dict(self.env, PATH=str(Path(PYTHON).parent) + os.pathsep + self.env["PATH"])
         script = start.split("```sh\n")[1].split("```")[0]
         message = self.command("/bin/sh", "-ec", 'cd "$1" && ' + script, "sh", home, env=env)
@@ -264,7 +269,9 @@ class Onboarding(unittest.TestCase):
         old = entry.read_text()
         entry.write_text(old.replace("position +% distance", "position -% distance"))
         self.assertIn(MESSAGE, self.command(*run, env=env))
-        self.assertIn(".op = .sub", self.command(launcher, "reflect", entry, env=env))
+        reflected = self.command(launcher, "reflect", entry, env=env)
+        self.assertIn(".op = .sub", reflected)
+        self.assertTrue(reflected.endswith("};\n"))
         self.command(*check, env=env, fail="WrapsForward: proof not established")
         entry.write_text(old)
         self.assertIn("kernel replay accepted 1", self.command(*check, env=env))
