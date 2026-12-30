@@ -37,6 +37,26 @@ cd zag
 
 Expect `Hello, Zag!`, `kernel replay accepted 1`, then a typed block containing `.op = .add`. A nonzero status means failure. If a version check fails, check `which zig`, `zig version` and `lean --version` in that shell. Runtime builds need no proof tools or network. `reflect` runs comptime and displays the captured input without checking the claim.
 
+## Check an existing Zig module
+
+[The packet example](examples/project/main.zag) imports an ordinary Zig
+module and proves a cost contract for its public transfer function. Neither
+Zig source file imports Zag. The proof uses the bundled `zag/ByteLoop`
+library and a [local policy](examples/project/Budget.zag).
+
+```sh
+out=$(mktemp -d)
+./zag build examples/project/main.zag --checked -o "$out/packet" --record "$out/check.json"
+"$out/packet"
+./zag check examples/project/main.zag --against "$out/check.json" --json
+```
+
+Expect `Packet copied.` and an accepted JSON result. Use `--zig-root DIR`
+to resolve runtime imports from an existing project outside the proof folder.
+The optional checked build compiles the runtime once, replays the proof,
+links that object privately and publishes only to a new path. Ordinary
+`build` and `run` erase proofs. See [the project guide](docs/projects.md).
+
 ## Write a policy
 
 Start with the [Zag author guide](docs/authoring.md). It walks through a new state machine, induction, a failing policy and a repair. The [proof library](lib/proof.zig) is ordinary Zig code. The [standalone policies](examples/policies/README.md) are two-file examples that you can copy into a clean directory.

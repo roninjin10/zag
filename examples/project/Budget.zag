@@ -1,0 +1,22 @@
+// Count the cost of external byte operations in the captured loop.
+const z = @import("zag");
+const Budget = @This();
+name: []const u8 = "fivePerByte",
+pub const State = struct { spent: z.Nat };
+
+pub fn initial(_: Budget) State {
+    return .{ .spent = z.num(0) };
+}
+pub fn read(_: Budget, s: State, _: z.Nat, _: z.Nat) z.Read(State) {
+    return .{ .state = .{ .spent = s.spent.add(z.num(2)) }, .value = z.num(0) };
+}
+pub fn write(_: Budget, s: State, _: z.Nat, _: z.Nat, _: z.Nat) z.Write(State) {
+    return .{ .state = .{ .spent = s.spent.add(z.num(3)) } };
+}
+pub fn observe(_: Budget, s: State, i: z.Nat) z.Prop {
+    return s.spent.eq(i.mul(z.num(5)));
+}
+pub fn variables(_: Budget, n: z.Nat) @TypeOf(.{n}) { return .{n}; }
+pub fn introduce(_: Budget) z.Proof { return z.intro(.{"n", "bound"}); }
+pub fn base(_: Budget) z.Proof { return z.refl; }
+pub fn advance(_: Budget, _: z.Nat) z.Proof { return z.linear; }

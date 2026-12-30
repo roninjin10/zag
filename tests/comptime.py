@@ -96,7 +96,7 @@ class Comptime(unittest.TestCase):
         policy = self.dir / "Tariff.zag"
         policy.write_text(policy.read_text().replace("add(z.num(read_rate))", "add(z.num(0))"))
         log = command(ZAG, "check", self.src, fails="fivePerByte: proof not established")
-        self.assertIn("Tariff.zag via ByteLoop.zag", log)
+        self.assertIn("Tariff.zag via zag/ByteLoop.zag", log)
         self.assertNotIn("writesOnly: proof not established", log)
 
     def test_nested_edit_during_replay(self):
@@ -136,7 +136,7 @@ class Comptime(unittest.TestCase):
         self.reject("base did not establish")
         model.write_text(original)
         self.src.write_text(self.src.read_text().replace("= src[i];", "= src[i] +% 1;"))
-        self.reject("Handshake.zag via ByteLoop.zag")
+        self.reject("Handshake.zag via zag/ByteLoop.zag")
 
     def test_observations(self):
         shutil.copytree(ROOT / "examples", self.dir, dirs_exist_ok=True)
@@ -157,7 +157,7 @@ class Comptime(unittest.TestCase):
     def test_relational_proof(self):
         # Two independent captures. Keep one fixed while changing the other.
         base = ROOT / "examples/guillotine"
-        shutil.copy(base / "ByteLoop.zag", self.dir)
+        shutil.copy(ROOT / "lib/ByteLoop.zag", self.dir)
         runtime = (base / "relay.zag").read_text().split("proof comptime")[0]
         other = runtime.replace("relay(", "second(")
         policy = """proof comptime (relay, second) {

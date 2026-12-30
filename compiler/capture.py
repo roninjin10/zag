@@ -24,7 +24,37 @@ ARG = r"(?:%[0-9]+|-?[0-9]+)"
 REG = r"%([0-9]+)"
 
 
-def reflect(ir, name):
+def forwarded(ir, name, result, params, body, trace):
+    """Erase only an identity forwarding call in the admitted model.
+
+    Both the call-site signature and the private definition must have the same
+    ordered formal operands as the export. No other instruction, indirect call,
+    cleanup, pointer cast or alternate exit can be hidden by this reduction.
+    """
+    seen = set()
+    while True:
+        lines = [line.strip() for line in body.splitlines() if line.strip()]
+        if len(lines) != 3 or "call " not in lines[1]:
+            return body
+        prefix = "" if result == "void" else r"%(\d+) = "
+        m = re.fullmatch(prefix + rf"call fastcc {result} @([A-Za-z0-9_.$-]+)\({re.escape(params)}\)", lines[1])
+        require(m and re.fullmatch(r"\d+:", lines[0]),
+                f"{name}: only direct forwarding calls with unchanged argument order and types are supported")
+        callee = m.groups()[-1]
+        expected = "ret void" if result == "void" else f"ret {result} %{m[1]}"
+        require(lines[2] == expected and callee not in seen,
+                f"{name}: expected a non-recursive call with unchanged return")
+        seen.add(callee)
+        matches = re.findall(
+            rf"^define private fastcc {result} @{re.escape(callee)}\({re.escape(params)}\) unnamed_addr #\d+ \{{\n"
+            r"([\s\S]*?)^\}$", ir, re.M)
+        require(len(matches) == 1, f"{name}: no unique matching body for {callee}")
+        body = matches[0]
+        if trace is not None:
+            trace.setdefault(name, []).append(callee)
+
+
+def reflect(ir, name, trace=None):
     """Resolve the *export*, keeping all blocks, including unreachable ones."""
     require('target triple = "aarch64-apple-macosx15.0.0-unknown"' in ir,
             "unexpected target")
@@ -36,6 +66,7 @@ def reflect(ir, name):
         r"([\s\S]*?)^\}$", ir, re.M)
     require(len(defs) == 1, f"{name}: unsupported definition or ABI")
     result, params, body = defs[0]
+    body = forwarded(ir, name, result, params, body, trace)
     types, slots, blocks, targets = {}, {}, {}, set()
     signature = []
 

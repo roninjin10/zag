@@ -1,0 +1,19 @@
+const packet = @import("src/packet.zig");
+
+export fn send(dst: [*]u8, src: [*]const u8, n: usize) void {
+    packet.transfer(dst, src, n);
+}
+
+extern "c" fn puts(message: [*:0]const u8) c_int;
+export fn main() c_int {
+    var data: [packet.label.len:0]u8 = undefined;
+    send(&data, packet.label, packet.label.len);
+    data[packet.label.len] = 0;
+    _ = puts(&data);
+    return 0;
+}
+
+proof comptime (send) {
+    const loop = @import("zag/ByteLoop");
+    return &.{loop.prove(code.send, @import("Budget.zag"){})};
+}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zag bootstrap driver. No package manager or proof dependencies on the runtime path."""
+"""Build native Zig programs and check optional Zag comptime proofs."""
 
 import argparse
 import hashlib
@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 
+from compiler import project
 from compiler.air import admit
 from compiler.comptime import translate, diagnose
 from compiler.capture import reflect, text_words, require
@@ -51,7 +52,7 @@ def split_source(raw):
     return b"".join(lines[:i]), lines[i:]
 
 
-def claims(lines, parent, ir, obj, work):
+def claims(lines, parent, ir, obj, work, trace):
     air = {}
     libraries, goals, subjects = {}, [], {}
     for raw in lines:
@@ -74,11 +75,11 @@ def claims(lines, parent, ir, obj, work):
             require(re.fullmatch(IDENT, name), f"invalid subject {arg}")
             key = native[1] + "_" + name if native else name
             if native and native[1] == "air":
-                data, air[name] = admit(work / "air", name, (work / "unit.zig").read_bytes())
+                data, air[name] = admit(work / "air", name, (work / "runtime/unit.zig").read_bytes())
             elif native:
                 data = "Zag.Text := ⟨[" + ", ".join(map(hex, text_words(obj, name))) + "]⟩"
             else:
-                data = "Zag.Fn := " + reflect(ir, name)
+                data = "Zag.Fn := " + reflect(ir, name, trace)
             require(subjects.setdefault(key, data) == data, f"ambiguous subject {key}")
             args.append("Zag.Subject." + key)
         goals.append((" ".join([prop] + args), tactic))
@@ -97,19 +98,22 @@ def assemble(core, libraries, subjects, goals):
     return "".join(parts).encode()
 
 
-def publish(path, obj):
+def publish(path, obj, executable=False):
     """The only checked artifact publication point. Never replace another build."""
     with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".zag-", delete=False) as tmp:
         staging = Path(tmp.name)
         try:
             tmp.write(obj)
             tmp.flush()
+            if executable:
+                os.fchmod(tmp.fileno(), 0o755)
             os.link(staging, path)
         finally:
             staging.unlink()
 
 
-def verify(opts, work, source, original, proof, zig, started):
+def verify(opts, work, source, original, proof, zig, started, root, files):
+    trace = {}
     obj = (work / "unit.o").read_bytes()
     ir = (work / "unit.ll").read_bytes()
     core = (LIB / "Core.lean").read_text() + (LIB / "Exec.lean").read_text()
@@ -117,11 +121,32 @@ def verify(opts, work, source, original, proof, zig, started):
     if proof and proof[0].startswith(b"proof comptime"):
         api = (LIB / "proof.zig").read_bytes()
         libraries, goals, air, script, spans = translate(
-            zig, work, source, proof, ir.decode(), obj, core, api, getattr(opts, "timeout", 90))
+            zig, work, source, proof, ir.decode(), obj, core, api, getattr(opts, "timeout", 90), trace)
     else:
-        libraries, subjects, goals, air = claims(proof, source.parent, ir.decode(), obj, work)
+        libraries, subjects, goals, air = claims(proof, source.parent, ir.decode(), obj, work, trace)
         script = assemble(core, libraries, subjects, goals)
     if opts.command == "reflect":
+        project.validate(work, source, original, root, files, libraries)
+        require((work / "runtime/unit.zig").read_bytes() == split_source(original)[0]
+                and (work / "unit.o").read_bytes() == obj and (work / "unit.ll").read_bytes() == ir,
+                "capture changed during reflection")
+        if opts.session:
+            require(spans, "session requires a proof comptime block")
+            require(api == (LIB / "proof.zig").read_bytes() and
+                    (LIB / "Core.lean").read_text() + (LIB / "Exec.lean").read_text() == core,
+                    "stale: proof runtime changed during capture")
+            print(json.dumps({
+                "source": sha(original), "script": script.decode(), "spans": spans,
+                "goals": [statement for statement, _ in goals],
+                "libraries": {k: sha(v) for k, v in libraries.items() if k not in project.BUNDLED},
+                "bundled": {str(project.BUNDLED[k].relative_to(ROOT)): sha(v)
+                            for k, v in libraries.items() if k in project.BUNDLED},
+                "zig_inputs": {k: sha(v) for k, v in sorted(files.items())},
+            }))
+            return
+        if trace and not opts.backend and spans:
+            for name, path in trace.items():
+                print(f"// {name} forwards to {' -> '.join(path)}", file=sys.stderr)
         if spans and not opts.backend:
             print((work / "bindings.zig").read_text().split("\n", 1)[1], end="")
         else:
@@ -142,13 +167,15 @@ def verify(opts, work, source, original, proof, zig, started):
     record = {
         "format": "zag/1", "zig": ZIG, "lean": version, "flags": FLAGS + capture_flags,
         "scope": "selected LLVM, @air and @text models only",
-        "source": sha(original), "runtime": sha((work / "unit.zig").read_bytes()),
+        "source": sha(original), "runtime": sha((work / "runtime/unit.zig").read_bytes()),
+        "zig_inputs": {k: sha(v) for k, v in sorted(files.items())},
+        "forwarding": trace,
         "air": air, "ir": sha(ir), "object": sha(obj), "proof": sha(script),
         "libraries": {k: sha(v) for k, v in libraries.items()},
         "replay": sha(checker), "compiler": compiler_id,
         "driver": sha(Path(__file__).read_bytes()),
         "decoder": {name: sha((ROOT / "compiler" / name).read_bytes())
-                    for name in ("capture.py", "air.py", "structured.py")},
+                    for name in ("capture.py", "air.py", "structured.py", "project.py")},
         "goals": [statement for statement, _ in goals],
     }
     if spans:
@@ -164,10 +191,14 @@ def verify(opts, work, source, original, proof, zig, started):
         require(isinstance(old, dict), "bad receipt")
         changed = sorted(k for k in old.keys() | record.keys() if record.get(k) != old.get(k))
         require(old == record, "stale receipt: " + ", ".join(changed))
-    print(f"Zig {ZIG} · {TARGET} baseline · ReleaseFast · object {record['object'][:16]}")
-    for i, statement in enumerate(record["goals"]):
-        print("  goal  " + (spans[i][1] if spans else statement))
-    sys.stdout.flush()
+    labels = [spans[i][1] if spans else goal for i, goal in enumerate(record["goals"])]
+    if not opts.json:
+        print(f"Zig {ZIG} · {TARGET} baseline · ReleaseFast · object {record['object'][:16]}")
+        for name, path in trace.items():
+            print(f"  model  {name} forwards to {' -> '.join(path)}")
+        for label in labels:
+            print("  goal  " + label)
+        sys.stdout.flush()
     (work / "Proof.lean").write_bytes(script)
     (work / "Replay.lean").write_bytes(checker)
     common = [lean, "-j2"]
@@ -181,37 +212,49 @@ def verify(opts, work, source, original, proof, zig, started):
     elaborated = time.monotonic()
     result = invoke(common + ["--run", "Replay.lean"] + record["goals"], work,
                     env=env, timeout=opts.timeout, stdout=subprocess.PIPE, text=True)
+    require(result.stdout.strip() == f"kernel replay accepted {len(goals)}",
+            "missing replay acknowledgement")
+    replayed = time.monotonic()
+    artifact = None
+    if opts.emit_exe:
+        # The linker consumes the same object, once, only after fresh replay.
+        invoke([tool("cc"), "unit.o", "-o", "program"], work, capture_output=True, text=True)
+        artifact = (work / "program").read_bytes()
+    elif opts.emit_object:
+        artifact = obj
     if spans:
         require(api == (LIB / "proof.zig").read_bytes()
                 and all((work / k).read_bytes() == v for k, v in phase.items()),
                 "stale: comptime inputs or outputs changed")
-    require(source.read_bytes() == original and
-            all((source.parent / k).read_bytes() == v for k, v in libraries.items()),
-            "stale: input changed during verification")
+    project.validate(work, source, original, root, files, libraries)
     require((LIB / "Core.lean").read_text() + (LIB / "Exec.lean").read_text() == core
             and (LIB / "Replay.lean").read_bytes() == checker, "stale: proof runtime changed")
     require((work / "unit.o").read_bytes() == obj and (work / "unit.ll").read_bytes() == ir
-            and (work / "unit.zig").read_bytes() == split_source(original)[0]
+            and (work / "runtime/unit.zig").read_bytes() == split_source(original)[0]
             and (work / "Proof.lean").read_bytes() == script
             and (work / "Replay.lean").read_bytes() == checker
             and all(sha((work / "air" / (sha(("unit." + n).encode()) + ".json")).read_bytes()) == v
                     for n, v in air.items()),
             "build outputs changed during verification")
-    require(result.stdout.strip() == f"kernel replay accepted {len(goals)}",
-            "missing replay acknowledgement")
+    target = opts.emit_exe or opts.emit_object
     if opts.record:
-        with opts.record.open("x") as out:
-            json.dump(record, out, indent=2)
-            out.write("\n")
-    if opts.emit_object:
-        publish(opts.emit_object, obj)
-        print(f"Emitted {opts.emit_object} · sha256 {record['object']}")
+        publish(opts.record, (json.dumps(record, indent=2) + "\n").encode())
+    if target:
+        publish(target, artifact, executable=bool(opts.emit_exe))
+    elapsed = {"capture": captured-started, "elaborate": elaborated-captured,
+               "replay": replayed-elaborated, "total": time.monotonic()-started}
+    if opts.json:
+        print(json.dumps({"status": "accepted", "claims": labels, "receipt": record,
+                          "seconds": elapsed, "artifact": str(target) if target else None,
+                          "artifact_sha256": sha(artifact) if target else None}))
+        return
+    if target:
+        print(f"Emitted {target} · sha256 {sha(artifact)}")
     print(result.stdout.strip())
     if spans and any("Zag.Subject.text_" in g for g in record["goals"]):
         print("Selected text is model input. No proof of hardware execution or ABI correctness.")
     print("Checked model claims only. Source validity, callers and backend preservation are open.")
-    print(f"capture {captured-started:.3f}s · elaborate {elaborated-captured:.3f}s · "
-          f"replay {time.monotonic()-elaborated:.3f}s")
+    print(" · ".join(f"{key} {value:.3f}s" for key, value in elapsed.items()))
 
 
 def main():
@@ -223,40 +266,66 @@ def main():
                             ("watch", "recheck on edits and cancel stale checks"),
                             ("check", "capture, elaborate and replay all requested claims")]:
         p = sub.add_parser(name, help=help_text)
-        p.add_argument("file", type=Path)
+        p.add_argument("file", type=Path, metavar="FILE.zag")
+        p.add_argument("--zig-root", type=Path, metavar="DIR",
+                       help="resolve runtime imports relative to DIR (default: driver's folder)")
         if name == "reflect":
-            p.add_argument("--backend", action="store_true", help="dump generated checker input")
+            output = p.add_mutually_exclusive_group()
+            output.add_argument("--backend", action="store_true", help="dump generated checker input")
+            output.add_argument("--session", action="store_true", help=argparse.SUPPRESS)
         if name == "build":
             p.add_argument("-o", type=Path, required=True)
             p.add_argument("-c", action="store_true", help="object only")
+            p.add_argument("--checked", action="store_true",
+                           help="publish to a fresh path only after proof replay")
         if name == "check":
             p.add_argument("--emit-object", type=Path, metavar="NEW.o",
                            help="publish the captured object after successful replay only")
+        if name in ("check", "build"):
+            p.add_argument("--json", action="store_true", help="emit machine-readable check results")
             p.add_argument("--record", type=Path, help="create a new JSON receipt after replay")
             p.add_argument("--against", type=Path, help="require a matching receipt and recheck")
             p.add_argument("--timeout", type=float, default=90, help="seconds per proof phase")
     opts = parser.parse_args()
     source = opts.file.resolve()
     require(source.suffix == ".zag", "expected a .zag file")
+    root = project.source_root(source, opts.zig_root or os.environ.get("ZAG_WATCH_ZIG_ROOT"))
     if opts.command == "watch":
+        if opts.zig_root:
+            os.environ["ZAG_WATCH_ZIG_ROOT"] = str(root)
         from compiler.watch import watch
         return watch(source, USE, Path(__file__).resolve())
-    if opts.command == "check":
-        for path in (opts.emit_object, opts.record):
+    opts.emit_exe = None
+    if opts.command == "build":
+        if opts.checked:
+            opts.emit_object = opts.o if opts.c else None
+            opts.emit_exe = None if opts.c else opts.o
+        else:
+            require(not (opts.record or opts.against or opts.json), "use build --checked with proof options")
+    gate = opts.command == "check" or (opts.command == "build" and opts.checked)
+    if gate:
+        target = opts.emit_object or opts.emit_exe
+        for path in (target, opts.record):
             if path and os.path.lexists(path):
                 raise ValueError(f"{path} already exists and has NOT been checked. Use a fresh output path.")
-        if opts.emit_object and opts.record:
-            require(opts.emit_object.resolve() != opts.record.resolve(), "outputs must be distinct")
+            if path:
+                require(path.parent.is_dir(), f"missing output directory: {path.parent}")
+        if target and opts.record:
+            require(target.resolve() != opts.record.resolve(), "outputs must be distinct")
+        require(opts.timeout > 0, "timeout must be positive")
     original = source.read_bytes()
     runtime, proof = split_source(original)
-    checking = opts.command in ("reflect", "check")
+    checking = gate or opts.command == "reflect"
+    if checking:
+        require(proof, f"{source.name}: no proof declarations. Add a proof comptime block.")
+    files = project.runtime_sources(source, runtime, root)
     zig = tool("zig")
     with tempfile.TemporaryDirectory(prefix="zag-") as tmp:
         work = Path(tmp)
         actual = invoke([zig, "version"], work, stdout=subprocess.PIPE).stdout.decode().strip()
         require(actual == ZIG, f"need Zig {ZIG}, got {actual}")
-        (work / "unit.zig").write_bytes(runtime)
-        argv = [zig, "build-obj", "unit.zig", "-femit-bin=unit.o"] + FLAGS
+        project.stage(work, runtime, files)
+        argv = [zig, "build-obj", "runtime/unit.zig", "-femit-bin=unit.o"] + FLAGS
         if checking:
             argv.append("--verbose-llvm-ir=unit.ll")
             if any(b"@air(" in line and line.lstrip().startswith(b"proof ") for line in proof):
@@ -265,9 +334,9 @@ def main():
         build = subprocess.run(argv, cwd=work, capture_output=True)
         if build.returncode:
             message = (build.stdout + build.stderr).decode(errors="replace")
-            raise ValueError(message.replace("unit.zig:", source.name + ":").rstrip() or "zig failed")
+            raise ValueError(message.replace("runtime/unit.zig:", source.name + ":").replace("runtime/", "").rstrip() or "zig failed")
         if checking:
-            verify(opts, work, source, original, proof, zig, started)
+            verify(opts, work, source, original, proof, zig, started, root, files)
             return
         output = work / "unit.o"
         if opts.command == "run" or not opts.c:
@@ -275,18 +344,26 @@ def main():
             invoke([tool("cc"), "unit.o", "-o", output], work)
         if opts.command == "run":
             return subprocess.run([output]).returncode
-        require(opts.o.resolve() != source, "output would overwrite source")
+        require(opts.o.resolve() not in {source, *(root / key for key in files)},
+                "output would overwrite an input")
         shutil.copy2(output, opts.o)
+
+
+def fail(message, status="failed"):
+    if "--json" in sys.argv and len(sys.argv) > 1 and sys.argv[1] in ("build", "check"):
+        print(json.dumps({"status": status, "error": str(message)}))
+    else:
+        print(f"zag: {message}", file=sys.stderr)
+    sys.exit(1)
 
 
 if __name__ == "__main__":
     try:
         sys.exit(main())
     except subprocess.TimeoutExpired:
-        sys.exit("zag: unknown (verification timed out)")
+        fail("unknown (verification timed out)", "unknown")
     except subprocess.CalledProcessError as exc:
-        if exc.stdout:
-            print(exc.stdout, file=sys.stderr)
-        sys.exit(f"zag: {Path(exc.cmd[0]).name} failed ({exc.returncode})")
+        output = str(exc.stderr or exc.stdout or "").strip()
+        fail(f"{Path(exc.cmd[0]).name} failed ({exc.returncode})" + ("\n" + output if output else ""))
     except (ValueError, OSError) as exc:
-        sys.exit(f"zag: {exc}")
+        fail(exc)

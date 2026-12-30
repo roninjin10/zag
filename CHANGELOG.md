@@ -13,3 +13,5 @@ Migrated the primary examples to Zag, added nested proof imports, programmable r
 Added an abstract handler binder, relational induction with programmable effect cases and symbolic projections of text and scalar AIR. The Zag AIR example now checks seven claims, including all-handler copy agreement and in-kernel reduction of scalar decoding.
 
 Generic proof policies now keep their module names in diagnostics. The tariffs example instantiates one Zag library twice on the same program.
+
+Added local Zig import and embed tracking, a checked executable build, JSON results, the bundled `zag/ByteLoop` library and a multi-file [packet example](examples/project/main.zag). Proof drivers can select a separate source tree with `--zig-root`. Regenerate receipts after updating.

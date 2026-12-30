@@ -1,0 +1,50 @@
+# Verify existing Zig source
+
+Start with [main.zag](../examples/project/main.zag) and
+[Budget.zag](../examples/project/Budget.zag). These can live outside the
+application. The example's [public module](../examples/project/src/packet.zig)
+re-exports [a regular Zig function](../examples/project/src/detail/bytes.zig)
+and embeds a message. The export in the driver supplies the C ABI entry
+point. The byte loop runs in the existing Zig source.
+
+```sh
+out=$(mktemp -d)
+cp examples/project/{main,Budget}.zag "$out/"
+./zag build "$out/main.zag" --zig-root examples/project --checked -o "$out/packet"
+"$out/packet"
+```
+
+Expect one proof and `Packet copied.`. The checker stores SHA-256 digests of
+all referenced local runtime files under `zig_inputs` in the receipt. Names
+are relative to the Zig root, which defaults to the directory of the driver.
+Local proof libraries always resolve relative to their importer under the
+driver's directory. The installed `@import("zag/ByteLoop")` is separate.
+A receipt records both local and installed library identities.
+
+The runtime loader follows literal `@import("file.zig")`, `.zon` imports and
+`@embedFile("asset")` relative to each importing module. It freezes a copy
+of the dependency graph before compiling and compares the inputs again
+before publishing. Even unused literal imports must resolve. The profile
+supports Zig's installed standard library, builtin and root. Keep local
+references inside the selected root without symlinks. The virtual root
+filename `unit.zig` is reserved. Package maps, build.zig configuration,
+C imports, computed paths and paths with escapes are outside this profile.
+The toolchain installation, including its standard library, is trusted.
+
+A normal public function often lowers to one direct forwarding call.
+Zag recognizes this only when the private callee, argument types and
+order, and return value exactly match, with no extra instructions.
+The receipt's `forwarding` field names the traversed bodies. The modeled
+blocks and fuel describe the final body. Call overhead and ABI behavior
+are outside the model. Inline functions may instead expose their bodies
+directly. Other calls remain unsupported. The checked object also contains
+ordinary application code outside the selected exports. Its presence
+does not extend the scope of a theorem.
+
+For CI, use `check --json` or `build --checked --json` and test the process
+exit status. A successful result contains `status`, `claims`, `receipt`,
+`seconds`, `artifact` and `artifact_sha256`. Check failures return a nonzero
+status with an error message. A timeout reports unknown. Use a fresh
+output directory and retain the local receipt with the source revision.
+`--against` compares the model and object inputs before running a new
+proof. It does not certify linker output or transitive system libraries.

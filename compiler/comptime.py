@@ -8,6 +8,7 @@ from .capture import require, reflect, text_words
 from .air import admit
 from .logic import Lower, name
 from .view import describe
+from .project import BUNDLED, STANDARD, references, local, read
 
 HEADER = re.compile(r"proof comptime\s*\((.*)\)\s*\{")
 IMPORT = re.compile(r'@import\("((?:[A-Za-z][A-Za-z0-9_]*/)*[A-Za-z][A-Za-z0-9_]*\.zag)"\)')
@@ -31,11 +32,11 @@ def plan_section(obj):
     return json.loads(found[0])
 
 
-def translate(zig, work, source, lines, ir, obj, core, api, timeout):
+def translate(zig, work, source, lines, ir, obj, core, api, timeout, trace=None):
     header = HEADER.fullmatch(lines[0].decode().strip())
     require(header, f"{source.name}: expected proof comptime (exportName) {{")
     subjects, libraries, air, desc = {}, {}, {}, []
-    runtime = (work / "unit.zig").read_bytes()
+    runtime = (work / "runtime/unit.zig").read_bytes()
     for raw in header[1].split(","):
         arg = raw.strip()
         target = re.fullmatch(r"@(text|air)\((\w+)\)", arg)
@@ -49,26 +50,37 @@ def translate(zig, work, source, lines, ir, obj, core, api, timeout):
             words = text_words(obj, symbol)
             definition = "Zag.Text := ⟨[" + ", ".join(map(hex, words)) + "]⟩"
         else:
-            definition = "Zag.Fn := " + reflect(ir, symbol)
+            definition = "Zag.Fn := " + reflect(ir, symbol, trace)
         desc.append(describe(key, definition, words))
         subjects[key] = definition
 
     locations = {"check.zig": source.name, "proof.zig": "Zag proof library"}
     modules = {}
 
-    def imports(text, parent):
-        def copy(m):
-            path = parent / m[1]
-            require(path == path.resolve() and source.parent in path.parents,
-                    "proof libraries must be local files without symlinks")
-            lib = str(path.relative_to(source.parent))
-            file = modules.setdefault(lib, f"module_{len(modules)}.zig")
-            if lib not in libraries:
-                libraries[lib] = path.read_bytes()
-                locations[file] = lib
-                (work / file).write_text(imports(libraries[lib].decode(), path.parent))
-            return f'@import("{file}")'
-        return IMPORT.sub(copy, text).replace('@import("zag")', '@import("proof.zig")')
+    def imports(text, parent, label):
+        output, previous = [], 0
+        for ref in references(text, label):
+            require(ref.kind == "import", f"{ref.where}: proof code expects Zag library imports")
+            output.append(text[previous:ref.start])
+            previous = ref.end
+            if ref.name == "zag" or ref.name in STANDARD:
+                file = "proof.zig" if ref.name == "zag" else ref.name
+            else:
+                if ref.name in BUNDLED:
+                    path, lib = BUNDLED[ref.name], ref.name
+                else:
+                    require(ref.name.endswith(".zag"),
+                            f"{ref.where}: expected a .zag library or @import(\"zag/ByteLoop\")")
+                    path = local(source.parent, parent, ref)
+                    lib = str(path.relative_to(source.parent))
+                file = modules.setdefault(lib, f"module_{len(modules)}.zig")
+                if lib not in libraries:
+                    libraries[lib] = read(path, ref)
+                    locations[file] = lib if lib not in BUNDLED else "zag/" + path.name
+                    (work / file).write_text(imports(libraries[lib].decode(), path.parent, lib))
+            # Preserve line numbers across multiline imports as well.
+            output.append(f'@import("{file}")' + "\n" * text[ref.start:ref.end].count("\n"))
+        return "".join(output) + text[previous:]
 
     (work / "proof.zig").write_bytes(api)
     (work / "bindings.zig").write_text('const z = @import("proof.zig");\n' + "\n".join(desc))
@@ -78,7 +90,7 @@ const plan = blk: { @setEvalBranchQuota(5000000); break :blk z.encode(goals()); 
 export const zag_plan: [plan.len]u8 linksection("__DATA,__zag") = plan[0..plan.len].*;
 """
     (work / "check.zig").write_text("\n"*runtime.count(b"\n") + prologue +
-                                     imports(b"".join(lines[1:]).decode(), source.parent) + suffix)
+                                     imports(b"".join(lines[1:]).decode(), source.parent, source.name) + suffix)
     proc = subprocess.run([zig,"build-obj","check.zig","-OReleaseFast","-fllvm","-fstrip"],
                           cwd=work, capture_output=True, text=True, timeout=timeout)
     if proc.returncode:
