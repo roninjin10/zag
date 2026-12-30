@@ -9,8 +9,12 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from compiler.onboard import dispatch
+
 ZAG = ROOT / "zag"
 PYTHON = sys.executable
 MESSAGE = "Two half turns landed on zero."
@@ -166,13 +170,23 @@ class Onboarding(unittest.TestCase):
         self.assertEqual(run[0], str(launcher))
         opt = Path(env["HOME"]) / ".local/opt"
         opt.mkdir(parents=True)
-        (opt / "zig-0.17.1").symlink_to(Path(shutil.which("zig")).resolve().parent)
+        # Locate real compilers even when the developer relies on Zag's
+        # automatic discovery. Keep that environment out of the fresh home.
+        with patch.dict(os.environ):
+            self.assertIsNone(dispatch(["check", "main.zag"], ROOT))
+            zig = Path(shutil.which("zig")).resolve()
+            lean = Path(shutil.which("lean")).resolve()
+        (opt / "zig-0.17.1").symlink_to(zig.parent)
         self.assertIn(MESSAGE, self.command(*run, env=env))
         self.command(launcher, "doctor", env=env, fail="elan toolchain install")
-        (opt / "lean-4.35.0").symlink_to(Path(shutil.which("lean")).resolve().parents[1])
+        (opt / "lean-4.35.0").symlink_to(lean.parents[1])
         doctor = self.command(launcher, "doctor", env=env)
         self.assertIn("kernel replay accepted 1", doctor)
         self.assertIn("Ready", doctor)
+        if "Stock Zig" in doctor:
+            self.command(launcher, "doctor", "--air", env=env, fail="cannot export AIR")
+        else:
+            self.assertIn("Patched Zig exported AIR", doctor)
         entry = self.work / "my counter/main.zag"
         old = entry.read_text()
         entry.write_text(old.replace("position +% distance", "position -% distance"))

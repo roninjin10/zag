@@ -1,4 +1,4 @@
-// The native function. +% wraps instead of trapping on overflow.
+// The native function. +% explicitly wraps on overflow.
 export fn advance(position: u32, distance: u32) u32 {
     return position +% distance;
 }
@@ -12,8 +12,8 @@ export fn main() c_int {
     return 0;
 }
 
-// This block runs only at check time. code.advance comes from the compilation
-// of the function above. The claim covers every pair of u32 inputs.
+// This proof runs at comptime and adds no instructions to the executable.
+// code.advance captures the function above. We cover every pair of u32 inputs.
 proof comptime (advance) {
     const Counter = @import("Counter.zag");
     return &.{
