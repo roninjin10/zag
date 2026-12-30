@@ -26,6 +26,30 @@ project needs no Zag files, dependencies or build changes.
    Never substitute a copied function, weaken the contract or count a
    sample run as proof.
 
+## Check one function directly
+
+Use `./zag check "$project/file.zig" --function next --json` for a
+top-level function with no pointer inputs. This applies the default
+ownership policy to that function and the direct calls it reaches.
+It works without Zig's `export` keyword. It checks borrowing but
+does not guess which calls consume ownership.
+
+For pointer inputs, write a temporary policy outside the project. The
+[pixel policy](../examples/pixel/Bounds.zag) requires four initialized,
+writable bytes for the first argument. Try this from the Zag checkout.
+
+```sh
+./zag check examples/pixel/pixel.zig --function rgbaToBgra \
+  --policy examples/pixel/Bounds.zag --json
+```
+
+Look for `receipt.selected_function.symbol` equal to `src.channels.rgbaToBgra`.
+Zag adds a reference in a temporary copy so Zig emits the function body.
+The receipt records the original file digest in `source` and the augmented
+digest in `runtime`. This analysis cannot emit an object. It covers one
+function with its calls, even when the file exports other functions.
+Use the full export check below to gate a build instead.
+
 ## Check ownership on a Zig file
 
 Run from the Zag checkout. To rehearse on the sample, set
@@ -45,7 +69,7 @@ with the documented lengths, moves and result lifetimes. For example, the
 ./zag check "$project/library.zig" --policy examples/ownership/Rules.zag --json
 ```
 
-For a `pub fn` without an export, use an external driver like
+For a custom theorem, use an external driver like
 [main.zag](../examples/ownership/main.zag) with `--zig-root "$project"`.
 See [ownership contracts and limitations](ownership.md). The flow policy
 does not handle loops or dynamic offsets. A separate loop proof can cover

@@ -1,10 +1,10 @@
 # Verify existing Zig source
 
+To check one top-level function, use `zag check app.zig --function next`.
 For an ordinary Zig file with function exports, run
 `zag check app.zig --policy ownership` or supply an external policy for
 pointer inputs. The [ownership guide](ownership.md) explains the checks
-across direct calls. Use the driver below to prove loop properties or
-reach a `pub fn` that has no export.
+across direct calls. Use the driver below to prove a loop property.
 
 Start with [main.zag](../examples/project/main.zag) and
 [Budget.zag](../examples/project/Budget.zag). These can live outside the

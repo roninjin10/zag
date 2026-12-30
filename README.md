@@ -1,18 +1,15 @@
 # Zag
 
-**Zag lets you prove memory safety properties of existing Zig code at compile time.**
-Check who can mutate a buffer, whether a returned borrow stays valid,
-or which bytes a function can touch. You write the rules and proofs in
-Zag. They add no runtime instructions.
+**Prove memory safety properties of Zig code at compile time.** Zag checks
+buffer bounds, moves, conflicting borrows and return lifetimes across
+direct calls and branches. Write your own rules and proofs in Zag.
+They add no runtime instructions.
 
-The [ownership checker](docs/ownership.md) follows moves and borrows across
-direct calls and branches. It covers a subset of Zig. It cannot give an
-arbitrary program the guarantees of safe Rust.
+The [ownership checker](docs/ownership.md) covers a subset of Zig.
+It cannot give arbitrary programs the guarantees of safe Rust.
 
 <details>
 <summary><strong>Copy an agent prompt for a one-off check without migrating to Zag</strong></summary>
-
-Paste this into your coding agent from your Zig project.
 
 ```text
 Run a one-off Zag memory safety check on my existing Zig code.
@@ -21,9 +18,9 @@ Cover ownership transfers, conflicting borrows, return lifetimes
 and buffer bounds where supported. Use the documented contracts.
 
 Clone https://github.com/roninjin10/zag.git into a temporary directory
-outside my project and follow docs/one-off.md there. Use --policy
-on the original .zig files or temporary proof drivers with --zig-root.
-Keep my files and build unchanged.
+outside my project and follow docs/one-off.md there. Use --function
+for individual Zig functions, --policy for contracts, or temporary
+proof drivers with --zig-root. Keep my files and build unchanged.
 
 Run the checks once. Report each claim, caller assumptions, evidence
 and anything left unchecked. Don't claim whole-program safety.
@@ -45,9 +42,12 @@ cd zag
 ./zag check examples/pixel/swap.zag
 ```
 
-The first command after setup checks both exports of an [ordinary Zig
-program](examples/ownership/app.zig). The second checks the pixel example
-below. Each should print `kernel replay accepted 2`.
+Both checks should print `kernel replay accepted 2`. The first checks
+both exports of an [ordinary Zig program](examples/ownership/app.zig).
+The second proves the pixel example below.
+
+For one function, try `./zag check examples/ownership/app.zig --function compute`.
+[Pointer inputs need a contract.](docs/one-off.md#check-one-function-directly)
 
 ## Which bytes can this function touch?
 
@@ -62,15 +62,11 @@ pub fn rgbaToBgra(p: [*]u8) void {
 }
 ```
 
-The caller supplies four initialized, writable bytes. The [Zag proofs](examples/pixel/swap.zag)
-cover **every possible input pixel**.
+Given four initialized, writable bytes, the [proofs](examples/pixel/swap.zag)
+cover **every possible pixel**. All accesses stay in bounds, red and blue
+trade places, and green and alpha keep their values.
 
-- `SwapAccess` proves all reads and writes stay within those four bytes.
-- `SwapResult` proves red and blue trade places while green and alpha keep their values.
-
-Writing a byte back unchanged still counts as a write.
-[Pixel.zag](examples/pixel/Pixel.zag) defines two rules for the byte offset
-`i`. The stricter rule allows only red and blue.
+[Pixel.zag](examples/pixel/Pixel.zag) lets you choose which offsets may be touched.
 
 ```zig
 .pixel => i.lt(n(4)),

@@ -1,0 +1,12 @@
+// Both routines take a single initialized, writable four-byte pixel.
+const z = @import("zag");
+const mem = @import("std").mem;
+
+pub fn entry(comptime flow: z.Flow) z.Claim {
+    if (!mem.eql(u8, flow.name, "flow_rgbaToBgra") and
+        !mem.eql(u8, flow.name, "flow_argbToRgba"))
+        @compileError("no pixel contract for " ++ flow.name);
+    return @import("zag/Ownership").named(flow.name, flow, .{
+        .regions = &.{.{ .index = 0, .bytes = 4 }},
+    });
+}

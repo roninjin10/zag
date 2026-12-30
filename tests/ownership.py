@@ -1,7 +1,9 @@
 """Ownership policy exercised against real Zig IR, with kernel replay."""
+import hashlib
 import json
 from pathlib import Path
 import shutil
+import subprocess
 import tempfile
 import unittest
 
@@ -226,6 +228,68 @@ export fn another() void {
         self.assertEqual({p: p.read_bytes() for p in app.rglob("*") if p.is_file()}, original)
         source.write_text(source.read_text() + "\nexport fn extra() void {}\n")
         command(ZAG, "check", *opts, fails="missing ownership contract for flow_extra")
+
+    def test_function_without_export(self):
+        app = self.root / "pixels"
+        app.mkdir()
+        original = ROOT / "examples/pixel"
+        shutil.copytree(original / "src", app / "src")
+        source = app / "pixel.zig"
+        source.write_bytes((original / "pixel.zig").read_bytes())
+        rules = self.root / "Bounds.zag"
+        rules.write_bytes((original / "Bounds.zag").read_bytes())
+        before = {p: p.read_bytes() for p in app.rglob("*") if p.is_file()}
+        opts = (source, "--function", "rgbaToBgra", "--policy", rules)
+        output = json.loads(command(ZAG, "check", *opts, "--json", "--record", self.log))
+        receipt = output["receipt"]
+        self.assertEqual(receipt["source"], hashlib.sha256(before[source]).hexdigest())
+        self.assertNotEqual(receipt["runtime"], receipt["source"])
+        self.assertEqual(receipt["selected_function"], {
+            "name": "rgbaToBgra", "symbol": "src.channels.rgbaToBgra", "policy": "Bounds.zag"})
+        self.assertNotIn("export_policy", receipt)
+        self.assertEqual(list(receipt["flows"]), ["rgbaToBgra"])
+        self.assertIsNone(output["artifact"])
+        self.assertIn("kernel replay accepted 1", command(ZAG, "check", *opts, "--against", self.log))
+        self.assertIn("src.channels.rgbaToBgra", command(ZAG, "reflect", *opts))
+        command(ZAG, "check", *opts, "--emit-object", self.obj, fails="analysis only")
+        self.assertFalse(self.obj.exists())
+        command(ZAG, "check", source, "--function", "argbToRgba", "--policy", rules,
+                "--against", self.log, fails="stale receipt")
+        command(ZAG, "check", source, "--function", "rgbaToBgra", fails="Pointer inputs need a contract")
+        command(ZAG, "check", source, "--function", "missing", fails="missing")
+        command(ZAG, "check", source, "--function", "channels", fails="function declaration")
+        self.assertEqual(before, {p: p.read_bytes() for p in app.rglob("*") if p.is_file()})
+        leaf = app / "src/channels.zig"
+        leaf.write_text(leaf.read_text().replace("p[2] = red;", "p[4] = red;"))
+        command(ZAG, "check", *opts, "--against", self.log, fails="stale receipt")
+        command(ZAG, "check", *opts, fails="offset outside region")
+
+    def test_function_default_policy(self):
+        src = self.root / "math.zig"
+        src.write_text("""
+fn increment(p: *u32) void { p.* +%= 1; }
+pub fn next(n: u32) u32 { var answer = n; increment(&answer); return answer; }
+""")
+        result = command(ZAG, "check", src, "--function", "next")
+        self.assertIn("analysis only", result)
+        self.assertIn("1 path · unit.increment, unit.next", result)
+        self.assertIn("kernel replay accepted 1", result)
+        command(ZAG, "check", src, "--function", "not.an.identifier", fails="top-level name")
+
+    def test_external_policy_edit_during_replay(self):
+        rules = self.root / "Rules.zag"
+        sample = ROOT / "examples/ownership"
+        rules.write_bytes((sample / "Rules.zag").read_bytes())
+        args = [ZAG, "check", sample / "library.zig", "--policy", rules,
+                "--record", self.log, "--emit-object", self.obj]
+        with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as child:
+            self.assertIn("Zig 0.17.1", child.stdout.readline())
+            rules.write_text(rules.read_text() + "\n// new consumer policy revision\n")
+            output, _ = child.communicate(timeout=90)
+            self.assertNotEqual(child.returncode, 0)
+            self.assertIn("input changed during verification: Rules.zag", output)
+            self.assertNotIn("kernel replay accepted", output)
+            self.assertFalse(self.obj.exists() or self.log.exists())
 
 
 if __name__ == "__main__":

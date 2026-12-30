@@ -43,7 +43,30 @@ Use `--json` to inspect the policy, roots, path counts, functions and file
 digests in the receipt. With `build --checked` the executable is linked
 from the captured object after fresh replay. Use a new output path each time.
 
-## Check one function
+## Check a function without exporting it
+
+For top-level functions taking no pointers, run
+`zag check path/to/file.zig --function name`. For pointer inputs,
+choose a contract. With installed Zag, try this from an empty directory.
+
+```sh
+zag init pixels --example pixel
+zag check pixels/pixel.zig --function rgbaToBgra --policy pixels/Bounds.zag
+```
+
+The [contract](../examples/pixel/Bounds.zag) declares one four-byte
+region. The function is re-exported from a nested module. Expect
+`src.channels.rgbaToBgra` and one accepted claim. This claim checks
+ownership and bounds. The [pixel proofs](pixel.md) also verify the result.
+
+`--function` works with `check` and `reflect`. It makes Zig retain
+the chosen function by appending a data reference to a scratch copy.
+The checker follows the reference in the emitted IR. This can change
+compile-time reflection or reachability. The receipt identifies this
+separate compilation with `selected_function`. Other entries stay
+unchecked. The temporary object cannot be published.
+
+## Write a proof driver
 
 ```sh
 ./zag check examples/ownership/main.zag

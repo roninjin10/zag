@@ -53,3 +53,10 @@ verifies the policy fold over the resulting paths. Each policy defines the
 meaning of success. Ownership claims assume the entry contract and cover
 the modeled memory operations reachable from that entry. They provide no
 general ownership guarantee for code outside this subset.
+
+With `--function`, the checker appends a reference to a single named
+declaration in a temporary copy. It admits the function reached through
+the reference in that compilation. Both source digests and the resolved
+symbol are recorded. An added declaration can affect Zig introspection,
+so these checks cannot publish the analysis object. Use the all-export
+policy without `--function` to gate an unmodified build.

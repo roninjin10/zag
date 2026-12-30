@@ -85,8 +85,36 @@ def describe_flow(key, raw):
     return definition, f"pub const {key}: z.Flow = {binding};"
 
 
-def driver(ir, policy):
-    """Generate proof-only code for every exported entry in this compilation.
+def select_source(runtime, name):
+    """Make Zig emit a function even if no application entry calls it.
+
+    Append a data reference in the scratch copy. No generated call, ABI
+    conversion or source-level reconstruction of the chosen function.
+    """
+    require(re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", name), "--function expects a top-level name")
+    return runtime + f'''
+comptime {{
+    if (@typeInfo(@TypeOf(@field(@This(), "{name}"))) != .@"fn")
+        @compileError("--function requires a function declaration");
+}}
+export const zag_selected: *const anyopaque = @ptrCast(&@field(@This(), "{name}"));
+'''.encode()
+
+
+def selected_symbol(ir):
+    """Follow the unique emitted reference, including through Zig re-exports."""
+    alias = re.findall(r"^@zag_selected = (.+)$", ir, re.M)
+    values = re.findall(r"^@unit\.zag_selected = (.+)$", ir, re.M)
+    require(alias == ["alias ptr, ptr @unit.zag_selected"] and len(values) == 1,
+            "cannot resolve the selected function reference")
+    m = re.fullmatch(r"private unnamed_addr constant ptr getelementptr inbounds "
+                     r"\(i8, ptr @([A-Za-z0-9_.$-]+), i64 0\), align 8", values[0])
+    require(m, "unsupported selected function reference")
+    return m[1]
+
+
+def exports(ir):
+    """Find every exported entry in this compilation.
 
     Restrict the entire public surface to ordinary Zig export aliases. Unknown
     linkage must stop the gate instead of silently excluding an entry point.
@@ -101,8 +129,13 @@ def driver(ir, policy):
             m = re.fullmatch(r"@([A-Za-z][A-Za-z0-9_]*) = alias [^,()]+ \(.*\), ptr @[A-Za-z0-9_.$-]+", line)
             require(m, f"policy: unsupported export or global: {line[:100]}")
             roots.append(m[1])
-    require(roots, "policy: no exported functions. Use a .zag driver for a pub fn.")
+    require(roots, "policy: no exported functions. Use --function NAME for a pub fn.")
     require(len(set(roots)) == len(roots), "policy: duplicate export")
+    return roots
+
+
+def driver(roots, policy):
+    """Generate one policy application per selected root."""
     require(re.fullmatch(r"zag/Ownership|[A-Za-z][A-Za-z0-9_]*\.zag", policy),
             "policy: use a simple filename such as Rules.zag")
     subjects = ", ".join(f"@flow({k})" for k in roots)

@@ -130,7 +130,7 @@ def publish(outputs):
             raise
 
 
-def verify(opts, work, source, original, proof, zig, started, root, files):
+def verify(opts, work, source, original, runtime, proof, zig, started, root, files):
     trace = {}
     flows = {}
     obj = (work / "unit.o").read_bytes()
@@ -138,15 +138,18 @@ def verify(opts, work, source, original, proof, zig, started, root, files):
     core = (LIB / "Core.lean").read_text() + (LIB / "Exec.lean").read_text()
     spans = []
     library_root = source.parent
+    selected = None
     if opts.policy:
-        from compiler.flow_view import driver
+        from compiler.flow_view import driver, exports, selected_symbol
         library_root, module, snapshot = opts.policy
-        proof = driver(ir.decode(), module)
+        if opts.function:
+            selected = {opts.function: selected_symbol(ir.decode())}
+        proof = driver(selected or exports(ir.decode()), module)
     if proof and proof[0].startswith(b"proof comptime"):
         api = (LIB / "proof.zig").read_bytes()
         libraries, goals, air, script, spans = translate(
             zig, work, source, proof, ir.decode(), obj, core, api, getattr(opts, "timeout", 90),
-            trace, flows, library_root)
+            trace, flows, library_root, selected)
         if opts.policy:
             require(libraries.get(module) == snapshot, "stale: policy changed during compilation")
     else:
@@ -154,7 +157,7 @@ def verify(opts, work, source, original, proof, zig, started, root, files):
         script = assemble(core, libraries, subjects, goals)
     if opts.command == "reflect":
         project.validate(work, source, original, root, files, libraries, library_root)
-        require((work / "runtime/unit.zig").read_bytes() == split_source(original)[0]
+        require((work / "runtime/unit.zig").read_bytes() == runtime
                 and (work / "unit.o").read_bytes() == obj and (work / "unit.ll").read_bytes() == ir,
                 "capture changed during reflection")
         if opts.session:
@@ -207,7 +210,11 @@ def verify(opts, work, source, original, proof, zig, started, root, files):
     }
     if flows:
         record["flows"] = flows
-        if opts.policy:
+        if selected:
+            record["scope"] = "selected function in an analysis-only compilation"
+            record["selected_function"] = {"name": opts.function, "symbol": selected[opts.function],
+                                           "policy": module}
+        elif opts.policy:
             record["export_policy"] = module
         for name in ("flow.py", "flow_view.py"):
             record["decoder"][name] = sha((ROOT / "compiler" / name).read_bytes())
@@ -227,10 +234,14 @@ def verify(opts, work, source, original, proof, zig, started, root, files):
     labels = [spans[i][1] if spans else goal for i, goal in enumerate(record["goals"])]
     if not opts.json:
         print(f"Zig {ZIG} · {TARGET} baseline · ReleaseFast · object {record['object'][:16]}")
+        if selected:
+            print(f"  analysis only · {opts.function} resolves to {selected[opts.function]}")
         for name, path in trace.items():
             print(f"  model  {name} forwards to {' -> '.join(path)}")
         for name, info in flows.items():
-            print(f"  flow   {name} · {info['paths']} paths · {', '.join(info['functions'])}")
+            count = info["paths"]
+            unit = "path" if count == 1 else "paths"
+            print(f"  flow   {name} · {count} {unit} · {', '.join(info['functions'])}")
         for label in labels:
             print("  goal  " + label)
         sys.stdout.flush()
@@ -242,7 +253,10 @@ def verify(opts, work, source, original, proof, zig, started, root, files):
     if proc.returncode:
         reason = proc.stdout + proc.stderr
         if spans:
-            raise ValueError(diagnose(reason, spans, script))
+            message = diagnose(reason, spans, script)
+            if opts.policy and module == "zag/Ownership" and "missing or empty input region" in message:
+                message += "\n  Pointer inputs need a contract. Use --policy Rules.zag and see zag guide ownership."
+            raise ValueError(message)
         raise ValueError("lean failed\n" + reason)
     elaborated = time.monotonic()
     result = invoke(common + ["--run", "Replay.lean"] + record["goals"], work,
@@ -264,7 +278,7 @@ def verify(opts, work, source, original, proof, zig, started, root, files):
     require((LIB / "Core.lean").read_text() + (LIB / "Exec.lean").read_text() == core
             and (LIB / "Replay.lean").read_bytes() == checker, "stale: proof runtime changed")
     require((work / "unit.o").read_bytes() == obj and (work / "unit.ll").read_bytes() == ir
-            and (work / "runtime/unit.zig").read_bytes() == split_source(original)[0]
+            and (work / "runtime/unit.zig").read_bytes() == runtime
             and (work / "Proof.lean").read_bytes() == script
             and (work / "Replay.lean").read_bytes() == checker
             and all(sha((work / "air" / (sha(("unit." + n).encode()) + ".json")).read_bytes()) == v
@@ -370,7 +384,10 @@ def main():
                            help="publish the captured object after successful replay only")
         if name in ("check", "build", "reflect"):
             p.add_argument("--policy", metavar="ownership|Rules.zag",
-                           help="select every compiled export of a .zig file for this flow policy")
+                           help="apply a flow policy to a .zig file (all compiled exports by default)")
+        if name in ("check", "reflect"):
+            p.add_argument("--function", metavar="NAME",
+                           help="analyze one top-level Zig function, even without an export (default policy: ownership)")
         if name in ("check", "build"):
             p.add_argument("--json", action="store_true", help="emit machine-readable check results")
             p.add_argument("--record", type=Path, help="create a new JSON receipt after replay")
@@ -378,6 +395,12 @@ def main():
             p.add_argument("--timeout", type=float, default=90, help="seconds per proof phase")
     opts = parser.parse_args()
     opts.policy = getattr(opts, "policy", None)
+    opts.function = getattr(opts, "function", None)
+    if opts.function is not None:
+        require(opts.function, "--function expects a top-level name")
+        require(not getattr(opts, "emit_object", None), "--function is analysis only. Cannot emit an object.")
+        if opts.policy is None:
+            opts.policy = "ownership"
     if opts.command == "check":
         if len(opts.file) > 1:
             require(opts.policy is None, "--policy requires one .zig file")
@@ -426,6 +449,9 @@ def main():
     original = source.read_bytes()
     runtime, proof = split_source(original)
     require(source.suffix != ".zig" or not proof, "inline proofs require a .zag file")
+    if opts.function:
+        from compiler.flow_view import select_source
+        runtime = select_source(runtime, opts.function)
     checking = gate or opts.command == "reflect"
     if checking:
         require(proof or opts.policy, f"{source.name}: no proof declarations. Add a proof comptime block.")
@@ -448,8 +474,10 @@ def main():
             raise ValueError(message.replace("runtime/unit.zig:", source.name + ":").replace("runtime/", "").rstrip() or "zig failed")
         if checking:
             try:
-                verify(opts, work, source, original, proof, zig, started, root, files)
+                verify(opts, work, source, original, runtime, proof, zig, started, root, files)
             except Unsupported as exc:
+                if opts.policy:
+                    raise ValueError(f"{source.name}: {exc}") from exc
                 line = runtime.count(b"\n") + 1
                 raise ValueError(f"{source.name}:{line}: {exc}") from exc
             return

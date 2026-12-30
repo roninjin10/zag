@@ -209,6 +209,9 @@ class Onboarding(unittest.TestCase):
         self.assertIn("Same final arena.", results[3])
         self.assertIn("2 drivers · accepted", results[4])
         self.assertIn("Grey pixel preserved.", results[4])
+        self.assertIn("kernel replay accepted 1", self.command(
+            launcher, "check", "pixels/pixel.zig", "--function", "rgbaToBgra",
+            "--policy", "pixels/Bounds.zag"))
         fee = self.work / "charges/Fee.zag"
         fee.write_text(fee.read_text().replace('z.use("double", .{rate})', "z.refl"))
         self.command(launcher, "check", "charges/touch.zag", fail="price: proof not established")

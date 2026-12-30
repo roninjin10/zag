@@ -34,7 +34,7 @@ def plan_section(obj):
 
 
 def translate(zig, work, source, lines, ir, obj, core, api, timeout, trace=None, flows=None,
-              library_root=None):
+              library_root=None, selected=None):
     library_root = library_root or source.parent
     header = HEADER.fullmatch(lines[0].decode().strip())
     require(header, f"{source.name}: expected proof comptime (exportName) {{")
@@ -49,7 +49,7 @@ def translate(zig, work, source, lines, ir, obj, core, api, timeout, trace=None,
         words = None
         if target and target[1] == "flow":
             from .flow import paths
-            graph = paths(ir, symbol)
+            graph = paths(ir, selected[symbol] if selected else symbol)
             definition, binding = describe_flow(key, graph)
             if flows is not None:
                 flows[symbol] = {

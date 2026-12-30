@@ -9,6 +9,7 @@ sys.path.insert(0, str(ROOT))
 from compiler import flow
 from compiler.capture import Unsupported
 from compiler.flow import Event, paths
+from compiler.flow_view import selected_symbol
 
 TARGET = 'target triple = "aarch64-apple-macosx15.0.0-unknown"\n'
 
@@ -385,6 +386,16 @@ class Flow(unittest.TestCase):
                 self.rejects("unsupported parameter", body.replace("ptr nonnull %0", param))
         with self.assertRaisesRegex(Unsupported, "unexpected target"):
             paths(body, "unit.f")
+
+    def test_single_function_reference(self):
+        alias = "@zag_selected = alias ptr, ptr @unit.zag_selected\n"
+        ref = ("@unit.zag_selected = private unnamed_addr constant ptr "
+               "getelementptr inbounds (i8, ptr @src.module.target, i64 0), align 8\n")
+        self.assertEqual(selected_symbol(alias + ref), "src.module.target")
+        for changed in [ref, alias, alias * 2 + ref, alias + ref * 2,
+                        alias + ref.replace("i64 0", "i64 1")]:
+            with self.subTest(reference=changed), self.assertRaises(Unsupported):
+                selected_symbol(changed)
 
 
 if __name__ == "__main__":

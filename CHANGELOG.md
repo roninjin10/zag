@@ -42,3 +42,8 @@ Ownership contracts now support integer regions and stack locals with
 8-, 16-, 32- and 64-bit elements. [Move a local](examples/ownership/words.zag)
 without extending its storage lifetime. Custom flow policies should inspect
 `e.width` when counting bytes. Regenerate earlier receipts.
+
+`zag check file.zig --function NAME` checks a single top-level function
+without a manual wrapper, including a function imported from another file.
+Supply a [separate contract](examples/pixel/Bounds.zag) for pointer inputs.
+This analysis mode cannot publish an object.
