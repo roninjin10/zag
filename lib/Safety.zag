@@ -1,0 +1,227 @@
+//! Type checking and soundness for the closed safety profile.
+//! One authority per slot. Reborrowing replaces it for the entire subcommand.
+//! An owner may resize, a writable loan may store, any active token may read.
+const d = @import("zag/Derive");
+const Str = []const u8;
+pub const Ref = struct { slot: usize, token: usize };
+pub const Bin = enum { add, sub, mul, xor, band, bor };
+pub const Expr = union(enum) {
+    val: u64,
+    reg: usize,
+    len: Ref,
+    bin: struct { Bin, *const Expr, *const Expr },
+};
+pub const Guard = struct { enum { eq, ne, lt, le, gt, ge }, *const Expr, *const Expr };
+pub const Cmd = union(enum) {
+    skip,
+    set: struct { usize, *const Expr },
+    load: struct { usize, Ref, *const Expr },
+    store: struct { Ref, *const Expr, *const Expr },
+    grow: struct { Ref, *const Expr },
+    seq: struct { *const Cmd, *const Cmd },
+    branch: struct { Guard, *const Cmd, *const Cmd },
+    loop: struct { Guard, *const Cmd },
+    localBuf: struct { Ref, *const Expr, *const Cmd },
+    loan: struct { Ref, usize, bool, *const Expr, *const Expr, *const Cmd },
+    move: struct { Ref, usize, *const Cmd },
+};
+pub const Entry = struct { name: Str, body: *const Cmd };
+
+const Access = enum { shared, mut, owned };
+const Binding = struct { ref: Ref, access: Access };
+
+fn permit(comptime env: []const Binding, comptime ref: Ref, comptime need: Access) void {
+    var i = env.len;
+    while (i > 0) {
+        i -= 1;
+        const b = env[i];
+        if (b.ref.slot != ref.slot) continue;
+        if (b.ref.token != ref.token) @compileError("owner suspended or moved");
+        if (need != .shared and need != b.access and b.access != .owned)
+            @compileError("insufficient authority for this access");
+        return;
+    }
+    @compileError("access requires a live buffer");
+}
+
+fn expression(comptime env: []const Binding, comptime x: *const Expr) void {
+    switch (x.*) {
+        .val, .reg => {},
+        .len => |r| permit(env, r, .shared),
+        .bin => |v| {
+            expression(env, v[1]);
+            expression(env, v[2]);
+        },
+    }
+}
+
+fn bind(comptime env: []const Binding, comptime r: Ref, comptime k: Access, comptime token: usize) []const Binding {
+    if (token == r.token) @compileError("transfer requires a new token");
+    permit(env, r, k);
+    return env ++ [_]Binding{.{ .ref = .{ .slot = r.slot, .token = token }, .access = k }};
+}
+
+fn check(comptime env: []const Binding, comptime cmd: *const Cmd) void {
+    switch (cmd.*) {
+        .skip => {},
+        .set => |v| expression(env, v[1]),
+        .load => |v| {
+            permit(env, v[1], .shared);
+            expression(env, v[2]);
+        },
+        .store => |v| {
+            permit(env, v[0], .mut);
+            expression(env, v[1]);
+            expression(env, v[2]);
+        },
+        .grow => |v| {
+            permit(env, v[0], .owned);
+            expression(env, v[1]);
+        },
+        .seq => |v| {
+            check(env, v[0]);
+            check(env, v[1]);
+        },
+        inline .branch, .loop => |v| {
+            expression(env, v[0][1]);
+            expression(env, v[0][2]);
+            check(env, v[1]);
+            if (cmd.* == .branch) check(env, cmd.branch[2]);
+        },
+        .localBuf => |v| {
+            for (env) |b| if (b.ref.slot == v[0].slot) @compileError("allocation needs a fresh slot");
+            expression(env, v[1]);
+            check(env ++ [_]Binding{.{ .ref = v[0], .access = .owned }}, v[2]);
+        },
+        .loan => |v| {
+            expression(env, v[3]);
+            expression(env, v[4]);
+            check(bind(env, v[0], if (v[2]) .mut else .shared, v[1]), v[5]);
+        },
+        .move => |v| check(bind(env, v[0], .owned, v[1]), v[2]),
+    }
+}
+
+const seq = d.seq;
+const exact = d.exact;
+const branch = d.branch;
+const split = d.split;
+const hole = d.hole;
+
+// Construct both halves of Good. In the first half the concrete result
+// constructor is distinct from fault. In the second we transport liveness.
+fn good(comptime live: anytype) d.Proof {
+    return exact(d.pair(d.by(seq(.{ d.intro(.{"absurd"}), d.cases("absurd") })), live));
+}
+
+fn atoms() d.Claim {
+    const separate = d.simp(.{ "Op.ok", "Bool.and_eq_true" }, "ht");
+    const keep = good("live");
+    const set = good(.{ "live.set", hole, hole });
+    const binds = .{
+        .{ "a", "Oracle" }, .{ "e", "Env" }, .{ "s", "State" },
+        .{ "live", .{ "Live", "e", "s" } }, .{ "op", "Op" },
+        .{ "ht", d.eq(.{ "op.ok", "e" }, "true") },
+    };
+    return d.claim(d.all(binds, .{ "Good", "e", .{ "primitive", "a", "e", "s", "op" } }), seq(.{
+        d.intro(.{ "a", "e", "s", "live", "op", "ht" }),
+        d.unfold("primitive"),
+        d.simp(.{ "ht", "ite_true" }, null),
+        d.cases("op"),
+        branch(.{ "set", "dst", "v" }, set),
+        branch(.{ "grow", "r", "size" }, seq(.{
+            separate, d.simp(.{"grow"}, null),
+            split(good(.{ "live.tick.replace", hole, .{ "present", "ht.1" }, hole }), keep),
+        })),
+        branch(.{ "load", "dst", "r", "index" }, seq(.{ d.simp(.{}, null), split(set, keep) })),
+        branch(.{ "store", "r", "index", "v" }, seq(.{
+            separate, d.simp(.{}, null),
+            split(good(.{ "live.replace", hole, .{ "present", "ht.1.1" }, hole }), keep),
+        })),
+    }));
+}
+
+fn step(comptime live: anytype, comptime typed: Str) d.Term {
+    return d.term(.{ "ih", hole, hole, hole, live, typed });
+}
+
+// A proof over arbitrary fuel covers every finite execution prefix.
+// The induction hypothesis is polymorphic in environment, state and body.
+fn preservation() d.Claim {
+    const separate = d.simp(.{ "check", "Bool.and_eq_true" }, "ht");
+    const unpack = d.simp(.{ "ht.1.1", "ht.1.2", "Bool.and_self", "ite_true" }, null);
+    const keep = good("live");
+    const start = .{ "a", "fuel", "e", "s", "c", "live", "ht" };
+    const binds = .{
+        .{ "a", "Oracle" }, .{ "fuel", "Nat" }, .{ "e", "Env" }, .{ "s", "State" }, .{ "c", "Cmd" },
+        .{ "live", .{ "Live", "e", "s" } }, .{ "ht", d.eq(.{ "check", "e", "c" }, "true") },
+    };
+    const valid = .{ "Good", "e", .{ "run", "a", "fuel", "e", "s", "c" } };
+    const loan = .{ "Live.change", "hp", "t" };
+    const move = .{ "Live.change", "ht.1.1", "t" };
+    return d.claim(d.all(binds, valid), seq(.{
+        d.intro(start),
+        d.induction("fuel", .{ "e", "s", "c" }),
+        branch(.{"zero"}, keep),
+        branch(.{ "succ", "n", "ih" }, seq(.{
+            d.cases("c"), d.each(d.rewrite(.{"run"})),
+            branch(.{"skip"}, keep),
+            branch(.{ "atom", "op" }, exact(.{ "atomic", "a", "e", "s", "live", "op", "ht" })),
+            branch(.{ "seq", "x", "y" }, seq(.{
+                separate, d.obtain("hx", .{ "ih", "e", "s", "x", "live", "ht.1" }),
+                split(exact(step("hx.2", "ht.2")), exact("hx")),
+            })),
+            branch(.{ "branch", "g", "x", "y" }, seq(.{
+                separate, d.simp(.{ "ht.1.1.1", "ht.1.1.2", "Bool.and_self", "ite_true" }, null),
+                split(exact(step("live", "ht.1.2")), exact(step("live", "ht.2"))),
+            })),
+            branch(.{ "loop", "g", "x" }, seq(.{
+                d.obtain("again", "ht"), separate, unpack,
+                split(seq(.{
+                    d.obtain("hx", step("live", "ht.2")),
+                    split(exact(step("hx.2", "again")), exact("hx")),
+                }), keep),
+            })),
+            branch(.{ "localBuf", "r", "size", "x" }, seq(.{
+                separate, unpack,
+                split(seq(.{
+                    d.obtain("hx", .{ "ih", hole, hole, "x",
+                        .{ "live.tick.fresh", "r", .{ "blank", d.field(.{ "size.eval", "s" }, "toNat") } }, "ht.2" }),
+                    exact(d.pair("hx.1", .{ "hx.2.close", "ht.1.1" })),
+                }), keep),
+            })),
+            branch(.{ "move", "r", "t", "x" }, seq(.{
+                separate, unpack,
+                d.obtain("hx", .{ "ih", hole, hole, "x", .{ d.field(move, "mpr"), "live" }, "ht.2" }),
+                exact(d.pair("hx.1", .{ d.field(move, "mp"), "hx.2" })),
+            })),
+            branch(.{ "loan", "r", "t", "rw", "lo", "hi", "x" }, seq(.{
+                separate, d.obtain("hp", "ht.1.1.1.1"),
+                d.simp(.{ "hp", "ht.1.1.1.2", "ht.1.1.2", "ht.1.2", "Bool.and_self", "ite_true" }, null),
+                split(seq(.{
+                    d.rename("valid"),
+                    d.obtain("inner", .{ "live.replace", hole, .{ "present", "hp" },
+                        .{ "slice", .{ "s.get", "r.slot" }, hole, hole, "valid" } }),
+                    d.obtain("hx", .{ "ih", hole, hole, "x", .{ d.field(loan, "mpr"), "inner" }, "ht.2" }),
+                    exact(d.pair("hx.1", .{ d.field(.{ d.field(loan, "mp"), "hx.2" }, "replace"),
+                        hole, .{ "present", "hp" }, hole })),
+                }), keep),
+            })),
+        })),
+    }));
+}
+
+pub fn prove(comptime entry: Entry) d.Proof {
+    check(&.{}, entry.body);
+    return seq(.{
+        d.lemma("atomic", atoms()),
+        d.lemma("preserve", preservation()),
+        d.lemma("typed", d.claim(d.eq(.{ "check", "empty", d.subject }, "true"), d.refl)),
+        d.intro(.{ "a", "fuel", "inputs" }),
+        d.obtain("result", .{ "preserve", "a", "fuel", "empty", .{ "initial", "inputs" },
+            d.subject, d.lambda(.{"i"}, "rfl"), "typed" }),
+        d.constructor, exact("result.1"),
+        d.intro(.{"i"}), d.obtain("hh", .{ "result.2", "i" }),
+        d.simplify(.{"empty"}, "hh"), exact("hh"),
+    });
+}

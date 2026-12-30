@@ -1,0 +1,132 @@
+//! Proof terms constructed in Zag comptime. Tuples are function applications,
+//! strings are single names / field projections, numbers are natural literals.
+//! Only structured data crosses the backend boundary.
+const std = @import("std");
+const Str = []const u8;
+pub const Term = struct { ir: Str };
+pub const Proof = struct { ir: Str };
+pub const Claim = struct { statement: Term, proof: Proof };
+
+pub const subject: Term = .{ .ir = "[\"subject\"]" };
+pub const hole: Term = .{ .ir = "[\"hole\"]" };
+
+fn name(comptime text: Str) Str {
+    if (text.len == 0) @compileError("empty proof name");
+    for (text) |c| if (!(std.ascii.isAlphanumeric(c) or c == '_' or c == '.'))
+        @compileError("expected a name, not prover text: " ++ text);
+    return "\"" ++ text ++ "\"";
+}
+
+fn array(comptime xs: anytype, comptime encode: anytype) Str {
+    var out: Str = "[";
+    for (xs, 0..) |x, i| out = out ++ (if (i == 0) "" else ",") ++ encode(x);
+    return out ++ "]";
+}
+
+fn expr(comptime x: anytype) Str {
+    const T = @TypeOf(x);
+    if (T == Term) return x.ir;
+    return switch (@typeInfo(T)) {
+        .int, .comptime_int => std.fmt.comptimePrint("{d}", .{x}),
+        .pointer => name(x),
+        .@"struct" => "[\"app\"," ++ array(x, expr) ++ "]",
+        else => @compileError("expected term, name, number or application"),
+    };
+}
+
+pub fn term(comptime x: anytype) Term {
+    return .{ .ir = expr(x) };
+}
+
+fn node(comptime tag: Str, comptime xs: anytype) Term {
+    return .{ .ir = "[" ++ name(tag) ++ "," ++ array(xs, expr) ++ "]" };
+}
+
+pub fn eq(comptime x: anytype, comptime y: anytype) Term {
+    return node("eq", .{ x, y });
+}
+pub fn both(comptime p: anytype, comptime q: anytype) Term {
+    return node("both", .{ p, q });
+}
+pub fn implies(comptime p: anytype, comptime q: anytype) Term {
+    return node("implies", .{ p, q });
+}
+pub fn pair(comptime p: anytype, comptime q: anytype) Term {
+    return node("pair", .{ p, q });
+}
+pub fn field(comptime t: anytype, comptime key: Str) Term {
+    return node("field", .{ t, key });
+}
+pub fn all(comptime args: anytype, comptime result: anytype) Term {
+    return node("all", .{ args, result });
+}
+pub fn lambda(comptime args: anytype, comptime result: anytype) Term {
+    return node("lambda", .{ args, result });
+}
+pub fn claim(comptime statement: anytype, comptime proof: Proof) Claim {
+    return .{ .statement = term(statement), .proof = proof };
+}
+
+fn step(comptime tag: Str, comptime args: anytype) Proof {
+    return .{ .ir = node(tag, args).ir };
+}
+fn code(comptime proof: Proof) Str {
+    return proof.ir;
+}
+pub fn seq(comptime steps: anytype) Proof {
+    return .{ .ir = "[\"seq\"," ++ array(steps, code) ++ "]" };
+}
+pub fn intro(comptime binders: anytype) Proof {
+    return step("intro", binders);
+}
+pub fn exact(comptime t: anytype) Proof {
+    return step("exact", .{t});
+}
+pub fn apply(comptime t: anytype) Proof {
+    return step("apply", .{t});
+}
+pub fn obtain(comptime label: Str, comptime t: anytype) Proof {
+    return step("obtain", .{ label, t });
+}
+pub fn lemma(comptime label: Str, comptime theorem: Claim) Proof {
+    return .{ .ir = "[\"lemma\",[" ++ name(label) ++ "," ++ theorem.statement.ir ++ "," ++ theorem.proof.ir ++ "]]" };
+}
+pub fn cases(comptime key: Str) Proof {
+    return step("cases", .{key});
+}
+pub fn induction(comptime key: Str, comptime generalize: anytype) Proof {
+    return step("induction", .{ key, generalize });
+}
+pub fn branch(comptime binders: anytype, comptime body: Proof) Proof {
+    return .{ .ir = "[\"case\",[" ++ array(binders, name) ++ "," ++ body.ir ++ "]]" };
+}
+pub fn split(comptime left: Proof, comptime right: Proof) Proof {
+    return .{ .ir = "[\"split\",[" ++ left.ir ++ "," ++ right.ir ++ "]]" };
+}
+pub fn each(comptime action: Proof) Proof {
+    return .{ .ir = "[\"each\",[" ++ action.ir ++ "]]" };
+}
+pub fn rewrite(comptime rules: anytype) Proof {
+    return step("rewrite", rules);
+}
+pub fn unfold(comptime key: Str) Proof {
+    return step("unfold", .{key});
+}
+pub fn rename(comptime key: Str) Proof {
+    return step("rename", .{key});
+}
+pub fn simp(comptime rules: anytype, comptime at: ?Str) Proof {
+    return step("simp", .{ rules, at orelse "target" });
+}
+pub fn by(comptime proof: Proof) Term {
+    return .{ .ir = "[\"by\"," ++ proof.ir ++ "]" };
+}
+
+pub const refl = exact("rfl");
+pub const constructor = step("constructor", .{});
+pub const arithmetic = step("arithmetic", .{});
+pub const assumption = step("assumption", .{});
+
+pub fn simplify(comptime rules: anytype, comptime at: ?Str) Proof {
+    return step("simplify", .{ rules, at orelse "target" });
+}

@@ -1,0 +1,20 @@
+//! Require failure of the initial allocation to return OOM with unchanged
+//! state for every input and every positive execution budget.
+const d = @import("zag/Derive");
+const safety = @import("zag/Safety");
+
+pub fn prove(comptime entry: safety.Entry) d.Claim {
+    if (entry.body.* != .localBuf)
+        @compileError(entry.name ++ " must allocate first");
+
+    const state = .{ "initial", "inputs" };
+    const result = .{ "run", "a", .{ "Nat.succ", "n" }, "empty", state, d.subject };
+    return d.claim(d.all(.{
+        .{ "a", "Oracle" }, .{ "n", "Nat" },
+        .{ "inputs", d.implies("Nat", "Word") },
+        .{ "failed", d.eq(.{ "a", 0 }, "false") },
+    }, d.eq(result, d.pair("Code.oom", state))), d.seq(.{
+        d.intro(.{ "a", "n", "inputs", "failed" }),
+        d.simplify(.{ d.subject, "run", "initial", "empty", "Expr.ok", "failed" }, null),
+    }));
+}
