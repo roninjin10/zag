@@ -1,0 +1,102 @@
+//! A generation is a logical identity. Reallocating a slot never revives an old link.
+const z = @import("zag");
+const n = z.num;
+const zero = n(0);
+const one = n(1);
+const two = n(2);
+
+const Arena = struct {
+    pub const State = struct {
+        generation: z.Nat,
+        allocated: z.Nat = zero,
+        // Zero names the permanent node. A link to slot one encodes
+        // 1 + (current generation - generation at publication).
+        root_age: z.Nat = zero,
+        parent_set: z.Nat = zero,
+        violation: z.Nat = zero,
+
+        fn live(s: State) z.Prop {
+            const ready = s.allocated.eq(one).both(s.parent_set.eq(one));
+            return s.root_age.eq(zero).either(ready.both(s.root_age.eq(one)));
+        }
+    };
+
+    pub fn read(_: Arena, s: State, base: z.Nat, i: z.Nat) z.Read(State) {
+        const allocated = s.allocated.eq(one);
+        const parent = i.eq(two).both(allocated).both(s.parent_set.eq(one));
+        const allowed = i.eq(zero).either(i.eq(one)).either(parent);
+        const root = s.root_age.eq(zero).choose(zero, one);
+        return .{
+            .allow = base.eq(zero).both(allowed),
+            .value = i.eq(zero).choose(allocated.choose(two, one), i.eq(one).choose(root, zero)),
+            .state = s,
+        };
+    }
+
+    pub fn write(_: Arena, s: State, base: z.Nat, i: z.Nat, x: z.Nat) z.Write(State) {
+        const allocate = i.eq(zero).both(x.eq(two)).both(s.allocated.eq(zero));
+        const rewind = i.eq(zero).both(x.eq(one)).both(s.allocated.eq(one));
+        const publish = i.eq(one).both(x.eq(one));
+        const restore = i.eq(one).both(x.eq(zero));
+        const link = i.eq(two).both(x.eq(zero)).both(s.allocated.eq(one));
+        const allowed = allocate.either(rewind).either(publish).either(restore).either(link);
+        // Reuse ages every outstanding link to this slot.
+        const age = allocate.both(s.root_age.eq(zero).neg()).choose(s.root_age.add(one), s.root_age);
+        var next = State{
+            .generation = allocate.choose(s.generation.add(one), s.generation),
+            .allocated = allocate.choose(one, rewind.choose(zero, s.allocated)),
+            .root_age = publish.choose(one, restore.choose(zero, age)),
+            .parent_set = i.eq(zero).choose(zero, link.choose(one, s.parent_set)),
+        };
+        // Latch a violation at the store that caused it, even if later repaired.
+        next.violation = next.live().choose(s.violation, one);
+        return .{ .allow = base.eq(zero).both(allowed), .state = next };
+    }
+};
+
+const seed = z.nat("seed");
+
+fn trial(f: z.Code) z.Result(Arena.State) {
+    return z.run(f, Arena{}, one, .{z.buf(zero, zero)}, .{ .generation = seed });
+}
+
+// Ignore only the sticky observation when comparing the returned graph.
+fn returned(f: z.Code) z.Prop {
+    const ignored = z.nat("ignored");
+    return z.exists(.{ignored}, trial(f).finishes(finish(ignored)));
+}
+
+pub fn sameReturn(left: z.Code, right: z.Code) z.Prop {
+    return z.all(.{seed}, returned(left).both(returned(right)));
+}
+
+fn finish(violation: z.Nat) Arena.State {
+    return .{
+        .generation = seed.add(two),
+        .allocated = one,
+        .parent_set = one,
+        .violation = violation,
+    };
+}
+
+fn history(f: z.Code, violation: z.Nat) z.Prop {
+    return z.all(.{seed}, trial(f).finishes(finish(violation)));
+}
+
+pub fn alwaysLive(f: z.Code) z.Prop {
+    return history(f, zero);
+}
+
+pub fn dangling(f: z.Code) z.Prop {
+    return history(f, one);
+}
+
+pub fn followStores() z.Proof {
+    return z.seq(.{ z.intro(.{"seed"}), z.refl });
+}
+
+pub fn compareReturns() z.Proof {
+    const left = z.seq(.{ z.witness(zero), z.refl });
+    const right = z.seq(.{ z.witness(one), z.refl });
+    return z.seq(.{ z.intro(.{"seed"}), z.pair(left, right) });
+}

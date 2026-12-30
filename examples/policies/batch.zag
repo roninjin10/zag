@@ -1,0 +1,33 @@
+const failed: u32 = 0xffffffff;
+
+export fn perOp(gas: u32, frame: [*]u8) u32 {
+    if (gas < 1) return failed;
+    frame[0] +%= 1;
+    if (gas < 2) return failed;
+    frame[0] +%= 1;
+    return gas -% 2;
+}
+
+export fn batched(gas: u32, frame: [*]u8) u32 {
+    if (gas < 2) return failed;
+    frame[0] +%= 2;
+    return gas -% 2;
+}
+
+extern "c" fn puts(s: [*:0]const u8) c_int;
+export fn main() c_int {
+    var left = [1]u8{0};
+    var right = left;
+    if (perOp(1, &left) != failed or batched(1, &right) != failed) return 1;
+    if (left[0] != 1 or right[0] != 0) return 1;
+    _ = puts("Out of gas in both. Failed frames contain 1 and 0.");
+    return 0;
+}
+
+proof comptime (perOp, batched) {
+    const Gas = @import("Gas.zag");
+    return &.{
+        z.claim(@src(), "Committed", Gas.committed(code.perOp, code.batched), Gas.byBudget()),
+        z.claim(@src(), "Separated", Gas.separated(code.perOp, code.batched), Gas.byExecution()),
+    };
+}

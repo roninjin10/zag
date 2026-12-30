@@ -1,0 +1,77 @@
+//! Count logical byte requests. This observer ignores byte values and addresses.
+const z = @import("zag");
+const zero = z.num(0);
+const one = z.num(1);
+const n = z.nat("n");
+const dst = z.buf(zero, zero);
+const src = z.buf(one, zero);
+
+const Meter = struct {
+    pub const State = struct {
+        reads: z.Nat = zero,
+        writes: z.Nat = zero,
+
+        fn exact(s: State, count: z.Nat) z.Prop {
+            return s.reads.eq(count).both(s.writes.eq(count));
+        }
+    };
+
+    pub fn read(_: Meter, s: State, _: z.Nat, _: z.Nat) z.Read(State) {
+        return .{ .value = zero, .state = .{ .reads = s.reads.add(one), .writes = s.writes } };
+    }
+
+    pub fn write(_: Meter, s: State, _: z.Nat, _: z.Nat, _: z.Nat) z.Write(State) {
+        return .{ .state = .{ .reads = s.reads, .writes = s.writes.add(one) } };
+    }
+};
+
+fn run(copy: z.Code) z.Result(Meter.State) {
+    // One entry block, three per trip, three to exit. Fuel is not traffic.
+    const fuel = z.num(3).mul(n).add(z.num(4));
+    return z.run(copy, Meter{}, fuel, .{ dst, src, z.word(n) }, .{});
+}
+
+pub fn exact(copy: z.Code) z.Prop {
+    const counts = z.after(Meter.State).exact(n);
+    return z.all(.{n}, n.lt(z.num(1 << 64)).implies(run(copy).ensures(counts)));
+}
+
+// Discover the stack slots from the reflected entry, without fixing SSA numbers.
+// Each proposed binding is checked on entry and again at the back edge.
+fn liveAtHead(comptime copy: z.Code) [copy.blocks[0].instructions.len + 1]z.Binding {
+    const setup = copy.blocks[0].instructions;
+    var live: [setup.len + 1]z.Binding = undefined;
+    live[0] = .{ .bank = .reg, .id = 2, .value = z.word(n) };
+    for (setup, 1..) |op, j| {
+        live[j] = switch (op.tag) {
+            .alloc => .{ .bank = .reg, .id = op.result.?, .value = z.slot(op.result.?) },
+            .store => .{ .bank = .cell, .id = op.rhs.?.reg, .value = switch (op.lhs.?) {
+                .lit => |init| if (init == 0) z.word(z.nat("index")) else @compileError("expected a zero-based loop"),
+                .reg => |arg| switch (arg) {
+                    0 => dst,
+                    1 => src,
+                    else => @compileError("unexpected copy argument"),
+                },
+            } },
+            else => @compileError("expected copy loop setup"),
+        };
+    }
+    return live;
+}
+
+pub fn countTraffic(comptime copy: z.Code) z.Proof {
+    const live = liveAtHead(copy);
+    const loop = z.loop(run(copy), z.after(Meter.State).exact(n), .{
+        .head = copy.blocks[0].exit.jump,
+        .count = n,
+        .entry = 1,
+        .stride = 3,
+        .tail = 3,
+        .bindings = &live,
+        .invariant = z.current(Meter.State).exact(z.nat("index")),
+        .base = z.pair(z.refl, z.refl),
+        .advance = z.pair(z.linear, z.linear),
+        .finish = z.exact("inv"),
+    });
+    return z.seq(.{ z.intro(.{ "n", "bound" }), loop });
+}

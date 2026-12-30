@@ -1,0 +1,68 @@
+//! Two unit-cost operations on a one-byte frame.
+const z = @import("zag");
+const n = z.num;
+const failed = n(0xffffffff);
+
+const Cell = struct {
+    pub const State = struct { byte: z.Nat };
+
+    fn inFrame(base: z.Nat, offset: z.Nat) z.Prop {
+        return base.eq(n(0)).both(offset.eq(n(0)));
+    }
+
+    pub fn read(_: Cell, s: State, base: z.Nat, offset: z.Nat) z.Read(State) {
+        return .{ .allow = inFrame(base, offset), .value = s.byte, .state = s };
+    }
+
+    pub fn write(_: Cell, _: State, base: z.Nat, offset: z.Nat, value: z.Nat) z.Write(State) {
+        return .{ .allow = inFrame(base, offset), .state = .{ .byte = value } };
+    }
+};
+
+fn eval(f: z.Code, gas: z.Nat, byte: z.Nat) z.Result(Cell.State) {
+    return z.run(f, Cell{}, n(5), .{ z.word(gas), z.buf(n(0), n(0)) }, .{ .byte = byte });
+}
+
+// Both implementations must return. A failed call hides its final byte,
+// while success exposes both the remaining gas and the complete final frame.
+fn commits(f: z.Code, gas: z.Nat, byte: z.Nat) z.Prop {
+    const result = eval(f, gas, byte);
+    const hidden = z.nat("hidden");
+    const failure = z.exists(.{hidden}, result.returns(failed, .{ .byte = hidden }));
+    const success = result.returns(gas.sub(n(2)), .{ .byte = byte.add(n(2)).mod(n(256)) });
+    return gas.lt(n(2)).implies(failure).both(n(2).le(gas).implies(success));
+}
+
+pub fn committed(left: z.Code, right: z.Code) z.Prop {
+    const gas = z.nat("gas");
+    const byte = z.nat("byte");
+    const valid = gas.lt(n(1 << 32)).both(byte.lt(n(256)));
+    return z.all(.{ gas, byte }, valid.implies(commits(left, gas, byte).both(commits(right, gas, byte))));
+}
+
+// Show that the equivalence depends on discarding the failed frame.
+pub fn separated(left: z.Code, right: z.Code) z.Prop {
+    return eval(left, n(1), n(0)).returns(failed, .{ .byte = n(1) })
+        .both(eval(right, n(1), n(0)).returns(failed, .{ .byte = n(0) }));
+}
+
+pub fn byExecution() z.Proof {
+    return z.pair(z.refl, z.refl);
+}
+
+pub fn byBudget() z.Proof {
+    const gas = z.nat("gas");
+    const low = gas.lt(n(2));
+    const one = z.seq(.{ z.have("single", gas.eq(n(1)), z.linear), z.rewrite("single"), z.reduce });
+
+    // At least two gas units remain. Both updates commit, modulo 256.
+    const enough = z.seq(.{
+        z.have("positive", gas.eq(n(0)).neg(), z.linear),
+        z.reduce,
+        z.linear,
+    });
+    return z.seq(.{
+        z.intro(.{ "gas", "byte", "valid" }),
+        z.cases(low, z.cases(gas.eq(n(0)), z.reduce, one), enough),
+    });
+}

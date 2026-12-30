@@ -1,0 +1,28 @@
+extern "c" fn puts(s: [*:0]const u8) c_int;
+
+export fn copy(dst: [*]u8, src: [*]const u8, n: usize) void {
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        dst[i] = src[i];
+    }
+}
+
+export fn plus(a: u32, b: u32) u32 {
+    return a +% b;
+}
+
+export fn main() c_int {
+    const greeting = comptime "Hello, " ++ "Zag!";
+    var out: [greeting.len:0]u8 = undefined;
+    copy(&out, greeting, greeting.len);
+    out[greeting.len] = 0;
+    _ = puts(&out);
+    return if (plus(0xffffffff, 2) == 1) 0 else 1;
+}
+
+proof comptime (copy) {
+    const Meter = @import("Meter.zag");
+    return &.{
+        z.claim(@src(), "Exact", Meter.exact(code.copy), Meter.countTraffic(code.copy)),
+    };
+}
