@@ -153,7 +153,7 @@ def verify(opts, work, source, original, proof, zig, started):
     }
     if spans:
         record["comptime"] = {k: sha((ROOT / "compiler" / k).read_bytes())
-                              for k in ("comptime.py", "logic.py", "view.py")}
+                              for k in ("comptime.py", "logic.py", "simulation.py", "view.py")}
         record["comptime"]["library"] = sha(api)
         phase = {filename: (work / filename).read_bytes()
                  for filename in ("bindings.zig", "check.zig", "check.o", "proof.zig")}
@@ -208,7 +208,7 @@ def verify(opts, work, source, original, proof, zig, started):
         print(f"Emitted {opts.emit_object} · sha256 {record['object']}")
     print(result.stdout.strip())
     if spans and any("Zag.Subject.text_" in g for g in record["goals"]):
-        print("Text matches bind words only. Comptime instruction interpretation is outside kernel replay.")
+        print("Selected text is model input. No proof of hardware execution or ABI correctness.")
     print("Checked model claims only. Source validity, callers and backend preservation are open.")
     print(f"capture {captured-started:.3f}s · elaborate {elaborated-captured:.3f}s · "
           f"replay {time.monotonic()-elaborated:.3f}s")

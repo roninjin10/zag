@@ -11,6 +11,7 @@ from .comptime import IMPORT
 
 
 def snapshot(source, use):
+    source = source.resolve()
     h = hashlib.sha256()
 
     def consume(path):

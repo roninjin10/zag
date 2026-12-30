@@ -19,7 +19,7 @@ fn hops(comptime code: z.Code, comptime start: usize, comptime stop: ?usize) usi
 }
 
 // Derive the loop schedule and live stack map from the reflected entry block.
-pub fn prove(comptime code: z.Code, comptime policy: anytype) z.Claim {
+pub fn Layout(comptime code: z.Code) type {
     const entry = code.blocks[0];
     const head = code.block(entry.exit.jump);
     const paths = head.exit.branch;
@@ -37,15 +37,46 @@ pub fn prove(comptime code: z.Code, comptime policy: anytype) z.Claim {
             else => @compileError("expected only stack setup before the loop"),
         };
     }
+    const map = live;
+    return struct {
+        const slots = map;
+        pub const path = z.Path{
+            .code = code, .head = head.label, .entry = 1, .stride = stride,
+            .tail = tail, .bindings = &slots,
+        };
+    };
+}
+
+pub fn prove(comptime code: z.Code, comptime policy: anytype) z.Claim {
+    const path = Layout(code).path;
     const S = @TypeOf(policy).State;
-    const result = z.run(code, policy, z.num(stride).mul(n).add(z.num(tail + 1)),
+    const result = z.run(code, policy, path.fuel(n),
         .{dst, src, z.word(n)}, policy.initial());
     const post = policy.observe(z.after(S), n);
     return z.claim(@src(), policy.name, z.all(policy.variables(n),
         n.lt(z.num(1 << 64)).implies(result.ensures(post))),
         z.inModule(@TypeOf(policy), z.seq(.{policy.introduce(), z.loop(result, post, .{
-            .head = head.label, .count = n, .stride = stride, .tail = tail, .entry = 1,
-            .bindings = &live, .invariant = policy.observe(z.current(S), index),
+            .head = path.head, .count = n, .stride = path.stride, .tail = path.tail, .entry = path.entry,
+            .bindings = path.bindings, .invariant = policy.observe(z.current(S), index),
             .base = policy.base(), .advance = policy.advance(index), .finish = z.exact("inv"),
         })})));
+}
+
+// At each step, split the next two abstract calls. Even handlers rejecting
+// either operation must produce equal outcomes. The successful path recurs.
+pub fn agreement(comptime a: z.Code, comptime b: z.Code) z.Claim {
+    const left = Layout(a).path;
+    const right = Layout(b).path;
+    const args = .{dst, src, z.word(n)};
+    const x = z.abstractRun(a, left.fuel(n), args);
+    const y = z.abstractRun(b, right.fuel(n), args);
+    const success = z.seq(.{z.executeBoth, z.resumeBoth});
+    const write = z.writeCases(zero, index, z.nat("value"), z.executeBoth, success);
+    const trip = z.readCases(z.num(1), index, "value", z.executeBoth, write);
+    return z.claim(@src(), "allHandlers",
+        z.forHandlers(z.all(.{n}, n.lt(z.num(1 << 64)).implies(x.eq(y)))),
+        z.seq(.{
+            z.introHandler, z.intro(.{"n", "bound"}),
+            z.lockstep(n, left, right, z.executeBoth, trip),
+        }));
 }

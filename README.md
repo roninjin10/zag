@@ -39,7 +39,7 @@ Expect `Hello, Zag!`, `kernel replay accepted 1`, then a typed block containing 
 
 ## Write a policy
 
-Start with the [Zag author guide](docs/authoring.md). It walks through a new state machine, induction, a failing policy and a repair. The [proof library](lib/proof.zig) is ordinary Zig code.
+Start with the [Zag author guide](docs/authoring.md). It walks through a new state machine, induction, a failing policy and a repair. The [proof library](lib/proof.zig) is ordinary Zig code. The [standalone policies](examples/policies/README.md) are two-file examples that you can copy into a clean directory.
 
 ```sh
 ./zag check examples/guillotine/ops.zag
@@ -74,14 +74,15 @@ Expect another greeting, a successful replay and silent `cmp`. Use a fresh path 
 
 ## Earlier compiler capture
 
-Stock Zag uses Zig's unoptimized LLVM output. The [optional instrumented compiler](docs/compiler.md) also captures post-Sema AIR before legalization. With that compiler on PATH, `./zag check examples/air.zag` replays six claims. The same Zag induction procedure handles both AIR and LLVM loops. The [scalar library](examples/Leaf.zag) interprets actual AIR and object words at comptime. The kernel checks data equality and the resulting expressions. The correctness of that comptime interpretation is an assumption.
+Stock Zag uses Zig's unoptimized LLVM output. The [optional instrumented compiler](docs/compiler.md) also captures post-Sema AIR before legalization. With that compiler on PATH, `./zag check examples/air.zag` replays seven claims. A Zag-authored induction proves the two copy loops agree under every modeled memory handler, including handlers that reject an operation. Two scalar claims compare AIR, LLVM and modeled AArch64 results. [Decode.zag](examples/Decode.zag) constructs symbolic instruction interpreters. The kernel evaluates their operand choices and arithmetic on the actual captured data. See the [proof rules and limits](docs/authoring.md#compare-two-implementations).
 
 ## Development and compatibility
 
 ```sh
 python3 tests/comptime.py
+python3 tests/policies.py
 python3 tests/check.py
 python3 tests/bench.py -n 7
 ```
 
-The [compatibility suite](examples/legacy) preserves the earlier direct backend proofs, including stronger all-handler loop agreement and direct decoding inside replay. These are separate from the Zag-only examples. See [verification](docs/verification.md), [limitations](docs/evidence.md) and the [changelog](CHANGELOG.md). This development checkout has no published release or registry installation. On upgrade, preserve your sources, select the target revision and its pinned tools, and regenerate receipts at fresh paths. Restore the old revision and toolchains to recover. Existing directive syntax remains supported. Avoid mixing the two forms in one file.
+The [compatibility suite](examples/legacy) preserves the earlier direct backend proofs, including independent formulations of all-handler loop agreement and direct decoding inside replay. These are separate from the Zag-only examples. See [verification](docs/verification.md), [limitations](docs/evidence.md) and the [changelog](CHANGELOG.md). This development checkout has no published release or registry installation. On upgrade, preserve your sources, select the target revision and its pinned tools, and regenerate receipts at fresh paths. Restore the old revision and toolchains to recover. Existing directive syntax remains supported. Avoid mixing the two forms in one file.

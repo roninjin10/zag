@@ -31,6 +31,7 @@ proof comptime (plus, @air(plus), @text(plus), pipeline, @air(pipeline), @text(p
     return &.{
         leaf.check(code.plus, code.text_plus, code.air_plus),
         leaf.check(code.pipeline, code.text_pipeline, code.air_pipeline),
+        loop.agreement(code.air_copy, code.copy),
         loop.prove(code.air_copy, Frame{ .name = "airFrame" }),
         loop.prove(code.copy, Frame{ .name = "llvmFrame" }),
         loop.prove(code.air_copy, Meter{ .name = "airTraffic" }),

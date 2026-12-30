@@ -83,6 +83,13 @@ class Lower:
                 return f"(Zag.Val.word {t(n)})"
             case ["buf", base, offset]:
                 return f"(Zag.Val.buf {t(base)} {t(offset)})"
+            case ["forHandlers", body]:
+                return ("(∀ (_State : Type) (_handler : Zag.Handler _State) (_start : _State), "
+                        + self.term(body, dict(ctx, abstract=True)) + ")")
+            case ["abstractRun", key, fuel, args]:
+                require(ctx.get("abstract"), "abstractRun requires forHandlers")
+                params = ", ".join(map(t, args))
+                return f"(Zag.run {self.ref(key, 'Fn')} _handler {t(fuel)} [{params}] _start)"
             case ["run", key, handler, fuel, args, initial]:
                 f = self.ref(key, "Fn")
                 h, _ = self.handler(handler, ctx)
@@ -108,6 +115,20 @@ class Lower:
             case ["ensures", e, condition]:
                 p = self.term(condition, dict(ctx, after=self.width(e)))
                 return f"(∃ _after, {t(e)} = .done none _after ∧ {p})"
+            case ["let", [sort, x], value, body]:
+                return f"(let {var(x)} : {SORT[sort]} := {t(value)}; {t(body)})"
+            case ["textWord", key, i]:
+                return f"({self.ref(key, 'Text')}.words[{number(i)}]?.getD 0)"
+            case ["airResult", key]:
+                return f"({self.ref(key, 'Air')}.result)"
+            case ["airOperand", key, i, which]:
+                require(which in ("lhs", "rhs"), "bad operand selector")
+                return (f"(({self.ref(key, 'Air')}.body[{number(i)}]?.getD "
+                        f"(Zag.AirInst.mk .add 0 0)).{which})")
+            case ["airIs", key, i, op]:
+                require(op in ("add", "sub", "mul"), "bad operator selector")
+                return (f"(({self.ref(key, 'Air')}.body[{number(i)}]?.getD "
+                        f"(Zag.AirInst.mk .add 0 0)).op = Zag.Arith.{op})")
             case ["air", key, n, body, result]:
                 steps = []
                 for op, a, b in body:
@@ -215,6 +236,10 @@ apply _walk {n} 0 (Nat.zero_add _)
     def proof(self, p):
         sub = self.proof
         match p:
+            case ["handler"]: return "intro _State _handler _start"
+            case ["lockstep", count, left, right, end, step]:
+                from .simulation import Simulation
+                return Simulation(self, count, left, right).generate(end, step)
             case ["loop", *args]: return self.loop(*args)
             case ["specialize", h, args]:
                 return "specialize " + var(h) + " " + " ".join(map(self.term, args))

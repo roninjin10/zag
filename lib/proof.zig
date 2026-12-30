@@ -61,6 +61,15 @@ pub const Air = struct {
     arity: usize,
     body: []const struct { op: enum { add, sub, mul }, lhs: usize, rhs: usize },
     result: usize,
+    pub fn operand(comptime self: Air, i: usize, which: enum { lhs, rhs }) Nat {
+        return .{ .ir = binary("airOperand", ident(self.name), number(i) ++ "," ++ ident(@tagName(which))) };
+    }
+    pub fn is(comptime self: Air, i: usize, op: enum { add, sub, mul }) Prop {
+        return .{ .ir = binary("airIs", ident(self.name), number(i) ++ "," ++ ident(@tagName(op))) };
+    }
+    pub fn resultIndex(comptime self: Air) Nat {
+        return .{ .ir = unary("airResult", ident(self.name)) };
+    }
     pub fn matches(comptime self: Air) Prop {
         var xs: Str = "[";
         for (self.body, 0..) |ins, i| xs = xs ++ (if (i == 0) "" else ",") ++
@@ -71,6 +80,9 @@ pub const Air = struct {
 pub const Text = struct {
     name: Str,
     words: []const u32,
+    pub fn at(comptime self: Text, i: usize) Nat {
+        return .{ .ir = binary("textWord", ident(self.name), number(i)) };
+    }
     pub fn matches(comptime self: Text) Prop {
         var xs: Str = "[";
         for (self.words, 0..) |w, i| xs = xs ++ (if (i == 0) "" else ",") ++ number(w);
@@ -326,12 +338,10 @@ pub const Loop = struct {
     finish: Proof,
 };
 pub fn loop(comptime result: anytype, comptime post: Prop, comptime l: Loop) Proof {
-    var rows: Str = "[";
-    for (l.bindings, 0..) |b, i| rows = rows ++ (if (i == 0) "" else ",") ++
-        binary(@tagName(b.bank), number(b.id), b.value.ir);
+    const rows = bindingList(l.bindings);
     return .{ .ir = binary("loop", result.ir, post.ir ++ "," ++ l.count.ir ++ "," ++
         number(l.head) ++ "," ++ number(l.stride) ++ "," ++ number(l.tail) ++ "," ++
-        number(l.entry) ++ "," ++ rows ++ "]," ++ l.invariant.ir ++ "," ++ l.base.ir ++
+        number(l.entry) ++ "," ++ rows ++ "," ++ l.invariant.ir ++ "," ++ l.base.ir ++
         "," ++ l.advance.ir ++ "," ++ l.finish.ir) };
 }
 pub fn specialize(comptime name: Str, comptime args: anytype) Proof {
@@ -356,4 +366,60 @@ pub fn change(goal: Prop) Proof {
 /// Identify the policy supplying a proof procedure for diagnostics.
 pub fn inModule(comptime M: type, p: Proof) Proof {
     return .{ .ir = binary("context", ident(@typeName(M)), p.ir) };
+}
+
+/// One arbitrary state type, handler and initial world, shared by every
+/// abstractRun in the body. No laws or purity assumptions on the handler.
+pub fn forHandlers(p: Prop) Prop {
+    return .{ .ir = unary("forHandlers", p.ir) };
+}
+pub const AbstractResult = struct {
+    ir: Str,
+    pub fn eq(self: AbstractResult, other: AbstractResult) Prop {
+        return .{ .ir = binary("eq", self.ir, other.ir) };
+    }
+};
+pub fn abstractRun(comptime f: Code, fuel: Nat, comptime args: anytype) AbstractResult {
+    for (args) |arg| if (@TypeOf(arg) != Arg) @compileError("expected word() or buf()");
+    return .{ .ir = binary("abstractRun", ident(f.name), fuel.ir ++ "," ++ list(args)) };
+}
+pub const Path = struct {
+    code: Code,
+    head: usize,
+    entry: usize,
+    stride: usize,
+    tail: usize,
+    bindings: []const Binding,
+    pub fn fuel(comptime self: Path, count: Nat) Nat {
+        return num(self.stride).mul(count).add(num(self.entry + self.tail));
+    }
+    fn encodePath(comptime self: Path) Str {
+        return binary("path", ident(self.code.name), number(self.head) ++ "," ++
+            number(self.entry) ++ "," ++ number(self.stride) ++ "," ++ number(self.tail) ++ "," ++
+            bindingList(self.bindings));
+    }
+};
+pub const introHandler: Proof = .{ .ir = "[\"handler\"]" };
+pub const executeBoth: Proof = .{ .ir = "[\"both\"]" };
+pub const resumeBoth: Proof = .{ .ir = "[\"resume\"]" };
+pub fn readCases(base: Nat, index: Nat, comptime value: Str, denied: Proof, allowed: Proof) Proof {
+    return .{ .ir = binary("readCases", base.ir, index.ir ++ "," ++ ident(value) ++ "," ++ denied.ir ++ "," ++ allowed.ir) };
+}
+pub fn writeCases(base: Nat, index: Nat, value: Nat, denied: Proof, allowed: Proof) Proof {
+    return .{ .ir = binary("writeCases", base.ir, index.ir ++ "," ++ value.ir ++ "," ++ denied.ir ++ "," ++ allowed.ir) };
+}
+pub fn lockstep(count: Nat, comptime left: Path, comptime right: Path, exit: Proof, trip: Proof) Proof {
+    return .{ .ir = binary("lockstep", count.ir, left.encodePath() ++ "," ++ right.encodePath() ++ "," ++ exit.ir ++ "," ++ trip.ir) };
+}
+
+fn bindingList(comptime bindings: []const Binding) Str {
+    var rows: Str = "[";
+    for (bindings, 0..) |b, i| rows = rows ++ (if (i == 0) "" else ",") ++
+        binary(@tagName(b.bank), number(b.id), b.value.ir);
+    return rows ++ "]";
+}
+
+/// A local symbolic definition inside a term, reduced during kernel replay.
+pub fn letIn(comptime variable: anytype, value: @TypeOf(variable), body: anytype) @TypeOf(body) {
+    return .{ .ir = binary("let", variable.ir, value.ir ++ "," ++ body.ir) };
 }

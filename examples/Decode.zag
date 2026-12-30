@@ -1,0 +1,56 @@
+// Symbolic decoders. Loop unrolling depends on the length proved by
+// matches(). All operand selections and operations use the subject itself.
+const z = @import("zag");
+const std = @import("std");
+const zero = z.num(0);
+const one = z.num(1);
+const limit = z.num(1 << 32);
+fn inputs() z.Heap {
+    return z.constant(zero).set(zero, z.nat("a")).set(one, z.nat("b"));
+}
+fn registers(comptime i: usize) z.Heap {
+    return z.heap(std.fmt.comptimePrint("registers{d}", .{i}));
+}
+
+pub fn scalar(comptime f: z.Air) z.Nat {
+    return z.letIn(registers(0), inputs(), ssa(f, 0));
+}
+fn ssa(comptime f: z.Air, comptime i: usize) z.Nat {
+    const r = registers(i);
+    if (i == f.body.len) return r.get(f.resultIndex());
+    const x = r.get(f.operand(i, .lhs));
+    const y = r.get(f.operand(i, .rhs));
+    const value = f.is(i, .add).choose(x.add(y),
+        f.is(i, .sub).choose(x.add(limit).sub(y), x.mul(y)));
+    return z.letIn(registers(i + 1), r.set(z.num(i + 2), value.mod(limit)), ssa(f, i + 1));
+}
+
+// Unsupported operations, invalid accesses and missing RET return a sentinel
+// outside the range of a W register. The proof must rule that result out.
+pub fn machine(comptime text: z.Text) z.Nat {
+    const initialized = z.constant(zero).set(zero, one).set(one, one);
+    return z.letIn(registers(0), inputs(), decode(text, 0, initialized));
+}
+fn decode(comptime text: z.Text, comptime i: usize, defined: z.Heap) z.Nat {
+    if (i == text.words.len) return limit;
+    const r = registers(i);
+    const ins = z.nat(std.fmt.comptimePrint("ins{d}", .{i}));
+    if (i + 1 == text.words.len)
+        return text.at(i).eq(z.num(0xd65f03c0)).choose(r.get(zero), limit);
+    const d = ins.mod(z.num(32));
+    const rn = ins.div(z.num(1 << 5)).mod(z.num(32));
+    const rm = ins.div(z.num(1 << 16)).mod(z.num(32));
+    const x = r.get(rn);
+    const y = r.get(rm);
+    const op = ins.div(z.num(1 << 21));
+    const shift = ins.div(z.num(1 << 10)).mod(z.num(64));
+    const add = op.eq(z.num(0x58)).both(shift.eq(zero));
+    const sub = op.eq(z.num(0x258)).both(shift.eq(zero));
+    const mul = op.eq(z.num(0xd8)).both(shift.eq(z.num(31)));
+    const legal = d.lt(z.num(18)).both(defined.get(rn).eq(one))
+        .both(defined.get(rm).eq(one)).both(add.either(sub).either(mul));
+    const value = add.choose(x.add(y), sub.choose(x.add(limit).sub(y), x.mul(y)));
+    const rest = decode(text, i + 1, defined.set(d, one));
+    return z.letIn(ins, text.at(i),
+        legal.choose(z.letIn(registers(i + 1), r.set(d, value.mod(limit)), rest), limit));
+}

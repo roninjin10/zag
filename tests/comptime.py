@@ -3,11 +3,14 @@ import ctypes
 import hashlib
 import json
 from pathlib import Path
+import re
 import shutil
+import subprocess
 import tempfile
 import unittest
 
 from check import ROOT, ZAG, command
+from compiler.watch import snapshot
 
 
 class Comptime(unittest.TestCase):
@@ -86,6 +89,29 @@ class Comptime(unittest.TestCase):
         self.assertIn("kernel replay accepted 1", command(ZAG, "check", self.src))
         self.reject("stale receipt", "--against", self.receipt)
 
+    def test_nested_edit_during_replay(self):
+        nested = self.dir / "pricing"
+        nested.mkdir()
+        shutil.copytree(ROOT / "tests/policy", self.dir, dirs_exist_ok=True)
+        self.src = self.dir / "touch.zag"
+        self.src.write_text(self.src.read_text().replace("Fee.zag", "pricing/Public.zag"))
+        model = nested / "Fee.zag"
+        (self.dir / "Fee.zag").rename(model)
+        (nested / "Public.zag").write_text(
+            'const Fee = @import("Fee.zag");\npub const lemma = Fee.lemma;\npub const verify = Fee.verify;\n')
+        no_legacy = re.compile("(?!)")
+        generation = snapshot(self.src, no_legacy)
+        with subprocess.Popen([ZAG, "check", self.src, "--emit-object", self.obj],
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as child:
+            self.assertIn("Zig 0.17.1", child.stdout.readline())
+            model.write_text(model.read_text() + "\n// changed policy revision\n")
+            self.assertNotEqual(generation, snapshot(self.src, no_legacy))
+            output, _ = child.communicate(timeout=90)
+            self.assertNotEqual(child.returncode, 0)
+            self.assertIn("input changed", output)
+            self.assertNotIn("kernel replay accepted", output)
+            self.assertFalse(self.obj.exists())
+
     def test_state_dependent_guards(self):
         shutil.copytree(ROOT / "examples/guillotine", self.dir, dirs_exist_ok=True)
         self.src = self.dir / "relay.zag"
@@ -110,13 +136,46 @@ class Comptime(unittest.TestCase):
             report = command(ZAG, "check", self.src)
             self.assertIn(f"kernel replay accepted {count}", report)
             if filename == "hello":
-                self.assertIn("outside kernel replay", report)
+                self.assertIn("No proof of hardware execution", report)
         self.src.write_text(self.src.read_text().replace(".byte = one", ".byte = zero"))
         self.reject("failedFrames: proof not established")
         self.src = self.dir / "arena.zag"
         self.src.write_text(self.src.read_text().replace("right.finishes(A.finish(seed, z.num(1)))",
                                                         "right.finishes(A.finish(seed, z.num(0)))"))
         self.reject("temporaryGap: proof not established")
+
+    def test_relational_proof(self):
+        # Two independent captures. Keep one fixed while changing the other.
+        base = ROOT / "examples/guillotine"
+        shutil.copy(base / "ByteLoop.zag", self.dir)
+        runtime = (base / "relay.zag").read_text().split("proof comptime")[0]
+        other = runtime.replace("relay(", "second(")
+        policy = """proof comptime (relay, second) {
+    return &.{@import("ByteLoop.zag").agreement(code.relay, code.second)};
+}
+"""
+        self.src.write_text(runtime + other + policy)
+        self.gate(1)
+        self.src.write_text(runtime + other.replace("= src[i];", "= src[i] +% 1;") + policy)
+        self.reject("allHandlers: proof not established")
+        self.src.write_text(runtime + other + policy)
+        lib = self.dir / "ByteLoop.zag"
+        lib.write_text(lib.read_text().replace('z.nat("value"), z.executeBoth', 'zero, z.executeBoth'))
+        self.reject("loop step could not reach")
+
+    def test_symbolic_decoder(self):
+        for src in ("hello.zag", "Leaf.zag", "Decode.zag", "guillotine"):
+            path = ROOT / "examples" / src
+            if path.is_dir():
+                shutil.copytree(path, self.dir / src)
+            else:
+                shutil.copy(path, self.dir)
+        self.src = self.dir / "hello.zag"
+        # Keep exact text equality and the hardware object intact. The wrong
+        # symbolic ADD operation must sink the claim during kernel checking.
+        model = self.dir / "Decode.zag"
+        model.write_text(model.read_text().replace("add.choose(x.add(y)", "add.choose(x.mul(y)"))
+        self.reject("addition: proof not established")
 
     def test_contracts(self):
         shutil.copytree(ROOT / "examples/guillotine", self.dir, dirs_exist_ok=True)

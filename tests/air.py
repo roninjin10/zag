@@ -66,9 +66,17 @@ def main(tmp, stock):
     src = ROOT / "examples/air.zag"
     report = command(ZAG, "check", src, "--emit-object", tmp / "new.o")
     print(report)
-    assert "kernel replay accepted 6" in report
+    assert "kernel replay accepted 7" in report
+    assert "allHandlers" in report
     assert (tmp / "new.o").read_bytes() == plain.read_bytes()
     command(ZAG, "check", src, env=stock, fails="semantic-export")
+    fresh = tmp / "primary"
+    shutil.copytree(ROOT / "examples", fresh)
+    decoder = fresh / "Decode.zag"
+    decoder.write_text(decoder.read_text().replace("f.is(i, .sub)", "f.is(i, .mul)"))
+    command(ZAG, "check", fresh / "air.zag", "--emit-object", tmp / "bad.o",
+            fails="pipeline: proof not established")
+    assert not (tmp / "bad.o").exists()
     print("AIR checks passed")
 
 

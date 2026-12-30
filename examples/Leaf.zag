@@ -1,69 +1,30 @@
-// Two direct symbolic interpreters. Zig evaluates their control flow at
-// comptime. A symbolic register denotes a term over the caller's inputs.
+// Every arithmetic operation in the checked expression is selected by
+// projections of the actual subject. Comptime constructs the proof.
 const z = @import("zag");
+const decode = @import("Decode.zag");
 const limit = z.num(1 << 32);
 const a = z.nat("a");
 const b = z.nat("b");
-
-fn scalar(comptime f: z.Air) z.Nat {
-    if (f.arity != 2) @compileError("expected two inputs");
-    var v: [2 + f.body.len]z.Nat = undefined;
-    v[0] = a;
-    v[1] = b;
-    for (f.body, 2..) |ins, i| {
-        const x = v[ins.lhs];
-        const y = v[ins.rhs];
-        const result = switch (ins.op) {
-            .add => x.add(y),
-            .sub => x.add(limit).sub(y),
-            .mul => x.mul(y),
-        };
-        v[i] = result.mod(limit);
-    }
-    return v[f.result];
-}
-
-fn machine(comptime text: z.Text) z.Nat {
-    var r: [18]?z.Nat = @splat(null);
-    r[0] = a;
-    r[1] = b;
-    for (text.words, 0..) |word, i| {
-        if (word == 0xd65f03c0 and i + 1 == text.words.len) return r[0].?;
-        const d = word & 31;
-        const x = r[(word >> 5) & 31] orelse @compileError("undefined A64 input");
-        const y = r[(word >> 16) & 31] orelse @compileError("undefined A64 input");
-        const shift = (word >> 10) & 63;
-        const value = switch (word >> 21) {
-            0x58 => if (shift == 0) x.add(y) else @compileError("shifted add"),
-            0x258 => if (shift == 0) x.add(limit).sub(y) else @compileError("shifted subtract"),
-            0xd8 => if (shift == 31) x.mul(y) else @compileError("multiply-accumulate"),
-            else => @compileError("unsupported A64 instruction"),
-        };
-        r[d] = value.mod(limit);
-    }
-    @compileError("missing RET X30");
-}
 
 fn relate(comptime f: z.Code, comptime text: z.Text, comptime value: z.Nat) z.Prop {
     const result = z.pure(f, .{z.word(a), z.word(b)});
     return text.matches().both(z.all(.{a, b},
         a.lt(limit).implies(b.lt(limit).implies(
-            result.returns(value, .{}).both(machine(text).eq(value))))));
+            result.returns(value, .{}).both(decode.machine(text).eq(value))))));
 }
 
-// The compiler may swap the inputs of ADD. Inspect the actual encoding
-// before deciding whether to rewrite by commutativity.
+// The compiler may swap the inputs of ADD. Inspect the encoding to choose
+// a lemma. Neither the decision nor the lemma is taken on trust.
 fn prove(comptime text: z.Text) z.Proof {
     const swapped = (text.words[0] >> 5) & 31 == 1;
     const alignment = if (swapped) z.seq(.{
-        z.have("swap", b.add(a).eq(a.add(b)), z.linear), z.rewrite("swap"),
-    }) else z.refl;
-    return z.pair(z.refl, z.seq(.{
-        z.intro(.{"a", "b", "ha", "hb"}), z.pair(z.refl, alignment),
-    }));
+        z.have("swap", b.add(a).eq(a.add(b)), z.linear), z.reduce,
+    }) else z.reduce;
+    return z.pair(z.refl, z.seq(.{z.intro(.{"a", "b", "ha", "hb"}), alignment}));
 }
 pub fn check(comptime f: z.Code, comptime text: z.Text, comptime air: z.Air) z.Claim {
-    return z.claim(@src(), f.name, air.matches().both(relate(f, text, scalar(air))),
+    if (air.arity != 2) @compileError("expected a binary operation");
+    return z.claim(@src(), f.name, air.matches().both(relate(f, text, decode.scalar(air))),
         z.pair(z.refl, prove(text)));
 }
 pub fn add(comptime f: z.Code, comptime text: z.Text) z.Claim {
