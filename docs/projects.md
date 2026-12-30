@@ -74,3 +74,25 @@ Expect one accepted claim and the same message. The earlier executable
 remains at `$out/packet`. The gate never replaces a prior build. If two
 builds request the same path, a collision fails and leaves the winning
 artifact intact.
+
+## Check a project in CI
+
+Pass an explicit list of drivers to check them in order. For example, this
+command runs the starter and packet proof from the Zag checkout.
+
+```sh
+./zag check examples/start.zag examples/project/main.zag --json
+```
+
+The exit code is zero only when every driver passed. The JSON report has
+one aggregate `status` and an ordered `checks` array. Every element includes
+`file` and the individual check result. A failed proof does not prevent the
+next driver from reporting its own result. If an observed input changes
+while a later check runs, the previous result is marked stale. Use stable
+sources in CI. The before/after comparison cannot observe a transient edit
+that was reverted during the run.
+
+Each driver gets a new workspace and replay. List only entry files,
+excluding proof libraries. A shared `--zig-root` applies to all drivers.
+Otherwise each driver uses its own directory. To emit objects, compare
+a receipt or gate an executable, check the specific driver separately.

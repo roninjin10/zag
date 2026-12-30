@@ -25,17 +25,41 @@ Here `code.plus` is a captured function. The proof introduces both inputs and th
 
 ## First run
 
-Use Apple Silicon macOS 15 or later, Command Line Tools (`cc`), Python 3.12+ and Zig **0.17.1** on PATH. Proof checking also needs the Lean **4.35.0** backend. Install with `elan toolchain install leanprover/lean4:v4.35.0` and put `~/.elan/bin` on PATH, or use that release directly. The pins live in `.zigversion` and `lean-toolchain`. The repository is private. Only build trusted projects.
+Use Apple Silicon macOS 15 or newer, Command Line Tools (`cc`), Python 3.12+
+and Zig **0.17.1**. Proof checking also needs Lean **4.35.0** as a backend.
+The [installation guide](docs/install.md) covers tool selection, offline
+installation, upgrades and rollback. Only build trusted projects.
+
+Start in a clean private checkout. This installs into a temporary folder
+and creates an independent project. Keep the folder to continue editing.
 
 ```sh
 git clone git@github.com:roninjin10/zag.git
 cd zag
-./zag run examples/start.zag
-./zag check examples/start.zag
-./zag reflect examples/start.zag
+out=$(mktemp -d)
+python3 tools/install.py --prefix "$out/tools"
+export PATH="$out/tools/bin:$PATH"
+zag doctor
+zag init "$out/counter"
+(
+  cd "$out/counter" &&
+    zag build main.zag --checked -o app &&
+    ./app
+)
 ```
 
-Expect `Hello, Zag!`, `kernel replay accepted 1`, then a typed block containing `.op = .add`. A nonzero status means failure. If a version check fails, check `which zig`, `zig version` and `lean --version` in that shell. Runtime builds need no proof tools or network. `reflect` runs comptime and displays the captured input without checking the claim.
+Expect `kernel replay accepted 1` and `Two half turns landed on zero.`
+In `$out/counter/main.zag`, change `position +% distance` to
+`position -% distance`. Run `zag run "$out/counter/main.zag"`. Two half
+turns still land on zero, so the example passes. Run
+`zag check "$out/counter/main.zag"`. The claim about **every** pair of
+inputs now fails. Restore `+%` and check again.
+
+The commands below use the checkout directly. For a quick first look,
+`./zag run examples/start.zag` prints `Hello, Zag!` and
+`./zag reflect examples/start.zag` shows the captured `.op = .add`.
+Runtime builds need no proof tools or network. Reflection runs comptime
+without checking the claim.
 
 ## Check an existing Zig module
 
@@ -80,7 +104,7 @@ Start with the [Zag author guide](docs/authoring.md). It walks through a new sta
 | [Gas](examples/gas.zag) | Batching preserves committed results. One unit of gas distinguishes discarded frames. | 2 |
 | [Hello](examples/hello.zag) | Copy contracts and a Zag interpreter for a small AArch64 leaf. | 3 |
 
-Use `./zag watch examples/guillotine/relay.zag` during edits. It watches nested library imports and cancels obsolete checks. Each edit still starts a full check. Stop with Ctrl-C. A failed proof means the claim was not established. It can also mean the procedure needs a lemma.
+Use `./zag watch examples/guillotine/relay.zag` during edits. It follows nested imports, cancels obsolete checks and [keeps a checker session warm](docs/performance.md). Each saved proof gets a new replay. Use a separate checked build to publish an artifact. Stop with Ctrl-C. A failed proof means the claim was not established. It can also mean the procedure needs a lemma.
 
 ## Gate a build
 
@@ -93,7 +117,11 @@ out=$(mktemp -d)
 cmp "$out/hello.o" "$out/plain.o"
 ```
 
-Expect another greeting, a successful replay and silent `cmp`. Use a fresh path for each output and check the exit status. The object comes directly from capture. A separate proof-only compilation generates proof data and adds no bytes to it. The gate rechecks inputs and publishes the captured object only after kernel replay. Existing files block publication. A receipt detects changes locally and `--against` always replays. Keep the source, receipt and test logs together. Remove only your scratch outputs when done.
+Expect a greeting, a successful replay and silent `cmp`. Use a fresh path for each output and check the exit status. The object comes directly from capture. A separate proof-only compilation generates proof data and adds no bytes to it. The gate rechecks inputs and publishes the captured object only after kernel replay. Existing files block publication. A receipt detects changes locally and `--against` always replays. Keep the source, receipt and test logs together. Remove only your scratch outputs when done.
+
+In CI, run `./zag check examples/start.zag examples/project/main.zag --json`.
+The [project report](docs/projects.md#check-a-project-in-ci) includes each driver
+and returns a nonzero status if any claim fails or an input changes.
 
 ## Earlier compiler capture
 
@@ -102,7 +130,9 @@ Stock Zag uses Zig's unoptimized LLVM output. The [optional instrumented compile
 ## Development and compatibility
 
 ```sh
+python3 tests/onboard.py
 python3 tests/project.py
+python3 tests/session.py
 python3 tests/comptime.py
 python3 tests/policies.py
 python3 tests/check.py

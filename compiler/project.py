@@ -154,3 +154,24 @@ def watch_inputs(source: Path, zig_root=None):
                     queue.append((base, path.parent, path.read_text(), proof))
                 except (OSError, UnicodeError):
                     pass
+
+
+def generation(source, root):
+    """Fingerprint paths as well as bytes for a multi-driver check."""
+    import hashlib
+    paths = set(watch_inputs(source, root))
+    try:
+        text = source.read_text()
+        for name in re.findall(r'^proof use "([A-Za-z0-9_./-]+\.lean)";', text, re.M):
+            path = (source.parent / name).resolve()
+            if source.parent in path.parents:
+                paths.add(path)
+    except (OSError, UnicodeError):
+        pass
+    result = {}
+    for path in paths:
+        try:
+            result[path] = hashlib.sha256(path.read_bytes()).digest()
+        except OSError as exc:
+            result[path] = exc.errno
+    return result

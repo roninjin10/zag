@@ -78,6 +78,34 @@ const data = @embedFile("data file.bin");
 '''
         self.assertEqual(list(import_paths(text)), ["sub-dir/file.zig", "data file.bin"])
 
+    def test_check_many(self):
+        starter = ROOT / "examples/start.zag"
+        log = json.loads(command(ZAG, "check", self.src, starter, "--json"))
+        self.assertEqual(log["status"], "accepted")
+        self.assertEqual([item["file"] for item in log["checks"]], [str(self.src), str(starter)])
+        self.assertEqual(len(log["checks"][0]["claims"]), 1)
+        self.policy.write_text(self.policy.read_text().replace("add(z.num(2))", "add(z.num(4))"))
+        failed = json.loads(command(ZAG, "check", self.src, starter, "--json",
+                                    fails="advance did not restore"))
+        self.assertEqual(failed["status"], "failed")
+        self.assertEqual([r["status"] for r in failed["checks"]], ["failed", "accepted"])
+        command(ZAG, "check", self.src, self.src, fails="duplicate proof driver")
+        out = self.tmp / "many.o"
+        command(ZAG, "check", self.src, starter, "--emit-object", out, fails="single proof driver")
+        self.assertFalse(out.exists())
+
+    def test_edit_between_drivers(self):
+        # The second driver must never certify a superseded first one.
+        starter = ROOT / "examples/start.zag"
+        with subprocess.Popen([ZAG, "check", self.src, starter], stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True) as child:
+            self.assertIn("Checking", child.stdout.readline())
+            self.assertIn(str(starter), child.stdout.readline())
+            self.leaf.write_bytes(self.leaf.read_bytes() + b"\n// changed after first replay\n")
+            output, _ = child.communicate(timeout=90)
+            self.assertIn("input changed during group check", output)
+            self.assertNotEqual(child.returncode, 0)
+
     def test_program(self):
         exe = self.tmp / "demo"
         log = json.loads(command(ZAG, "build", self.src, "--checked", "-o", exe, "--json"))

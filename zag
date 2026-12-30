@@ -14,7 +14,7 @@ import sys
 import tempfile
 import time
 
-from compiler import project
+from compiler import onboard, project
 from compiler.air import admit
 from compiler.comptime import translate, diagnose
 from compiler.capture import reflect, text_words, require, Unsupported
@@ -270,16 +270,66 @@ def verify(opts, work, source, original, proof, zig, started, root, files):
     print(" · ".join(f"{key} {value:.3f}s" for key, value in elapsed.items()))
 
 
+def check_many(opts, driver):
+    """One ordinary isolated check per driver. No aggregate artifact gate."""
+    require(not any((opts.record, opts.against, opts.emit_object)),
+            "--record, --against and --emit-object require a single proof driver")
+    sources = [f.resolve() for f in opts.file]
+    require(len(set(sources)) == len(sources), "duplicate proof driver")
+    require(all(f.suffix == ".zag" for f in sources), "expected a list of .zag proof drivers")
+    before = [project.generation(f, opts.zig_root) for f in sources]
+    results = []
+    for name, source in zip(opts.file, sources):
+        if not opts.json:
+            print(f"Checking {name}", flush=True)
+        args = [sys.executable, driver, "check", source, "--json", "--timeout", str(opts.timeout)]
+        if opts.zig_root:
+            args.extend(["--zig-root", opts.zig_root])
+        proc = subprocess.run(args, capture_output=True, text=True)
+        try:
+            result = json.loads(proc.stdout)
+            require(isinstance(result, dict) and result.get("status") in ("accepted", "unknown", "failed")
+                    and (result["status"] == "accepted") == (proc.returncode == 0),
+                    "invalid child result")
+        except ValueError:
+            result = {"status": "failed", "error": proc.stderr.strip() or "missing check result"}
+        results.append({"file": str(name), **result})
+    for result, source, original in zip(results, sources, before):
+        if original != project.generation(source, opts.zig_root):
+            result.clear()
+            result.update(file=str(source), status="failed", error="stale: input changed during group check")
+    statuses = {r["status"] for r in results}
+    status = "failed" if "failed" in statuses else "unknown" if "unknown" in statuses else "accepted"
+    if opts.json:
+        print(json.dumps({"status": status, "checks": results}))
+    else:
+        for result in results:
+            if result["status"] == "accepted":
+                print(f"{result['file']} · kernel replay accepted {len(result['claims'])}")
+            else:
+                print(f"{result['file']} · {result['error']}", file=sys.stderr)
+        print(f"{len(results)} drivers · {status} · selected model claims only")
+    return int(status != "accepted")
+
+
 def main():
     started = time.monotonic()
-    parser = argparse.ArgumentParser(description=__doc__)
+    status = onboard.dispatch(sys.argv[1:], ROOT)
+    if status is not None:
+        return status
+    parser = argparse.ArgumentParser(prog="zag", description=__doc__,
+        epilog="Start with 'zag doctor' and 'zag init counter'. Run 'zag COMMAND --help' for details.")
+    parser.add_argument("--version", action="store_true", help="show revision and toolchain pins")
     sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("init", help="create a starter project in a new or empty PATH")
+    sub.add_parser("doctor", help="check tools, run the starter and replay its proof (--air for patched Zig)")
+    sub.add_parser("version", help="show revision and toolchain pins")
     for name, help_text in [("run", "compile, link and execute"), ("build", "emit executable or object"),
                             ("reflect", "inspect the captured program"),
                             ("watch", "recheck on edits and cancel stale checks"),
                             ("check", "capture, elaborate and replay all requested claims")]:
         p = sub.add_parser(name, help=help_text)
-        p.add_argument("file", type=Path, metavar="FILE.zag")
+        p.add_argument("file", type=Path, metavar="FILE.zag", nargs="+" if name == "check" else None)
         p.add_argument("--zig-root", type=Path, metavar="DIR",
                        help="resolve runtime imports relative to DIR (default: driver's folder)")
         if name == "reflect":
@@ -300,6 +350,10 @@ def main():
             p.add_argument("--against", type=Path, help="require a matching receipt and recheck")
             p.add_argument("--timeout", type=float, default=90, help="seconds per proof phase")
     opts = parser.parse_args()
+    if opts.command == "check":
+        if len(opts.file) > 1:
+            return check_many(opts, Path(__file__).resolve())
+        opts.file = opts.file[0]
     source = opts.file.resolve()
     require(source.suffix == ".zag", "expected a .zag file")
     root = project.source_root(source, opts.zig_root or os.environ.get("ZAG_WATCH_ZIG_ROOT"))

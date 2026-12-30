@@ -17,3 +17,7 @@ Generic proof policies now keep their module names in diagnostics. The tariffs e
 Added local Zig import and embed tracking, a checked executable build, JSON results, the bundled `zag/ByteLoop` library and a multi-file [packet example](examples/project/main.zag). Proof drivers can select a separate source tree with `--zig-root`. Regenerate receipts after updating.
 
 Added [direct attachment to the pinned Guillotine module](examples/guillotine/README.md), source locations for capture failures and joint staging of receipts and build outputs. Regression checks cover linker input identity, output collisions, policy repair and edits during replay.
+
+`zag check` can now check an explicit list of proof drivers with one JSON report. It revalidates local dependencies after the last check and reports individual failures.
+
+Added `zag init PATH`, `zag doctor [--air]`, `zag version` and a private [offline installer](docs/install.md). [Watch](docs/performance.md) keeps the checker warm and replays each comptime edit in a clean environment. Fresh isolated checks remain the build gate.
