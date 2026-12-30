@@ -89,6 +89,16 @@ class Comptime(unittest.TestCase):
         self.assertIn("kernel replay accepted 1", command(ZAG, "check", self.src))
         self.reject("stale receipt", "--against", self.receipt)
 
+    def test_generic_library(self):
+        shutil.copytree(ROOT / "examples/guillotine", self.dir, dirs_exist_ok=True)
+        self.src = self.dir / "costs.zag"
+        self.gate(2)
+        policy = self.dir / "Tariff.zag"
+        policy.write_text(policy.read_text().replace("add(z.num(read_rate))", "add(z.num(0))"))
+        log = command(ZAG, "check", self.src, fails="fivePerByte: proof not established")
+        self.assertIn("Tariff.zag via ByteLoop.zag", log)
+        self.assertNotIn("writesOnly: proof not established", log)
+
     def test_nested_edit_during_replay(self):
         nested = self.dir / "pricing"
         nested.mkdir()

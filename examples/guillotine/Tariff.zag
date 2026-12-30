@@ -1,0 +1,26 @@
+const z = @import("zag");
+
+// One proof generator, specialized independently for any fixed pair of rates.
+pub fn Price(comptime read_rate: u32, comptime write_rate: u32) type {
+    return struct {
+        const Self = @This();
+        name: []const u8,
+        pub const State = struct { total: z.Nat };
+
+        pub fn initial(_: Self) State { return .{ .total = z.num(0) }; }
+        pub fn read(_: Self, s: State, _: z.Nat, _: z.Nat) z.Read(State) {
+            return .{ .state = .{ .total = s.total.add(z.num(read_rate)) }, .value = z.num(0) };
+        }
+        pub fn write(_: Self, s: State, _: z.Nat, _: z.Nat, _: z.Nat) z.Write(State) {
+            return .{ .state = .{ .total = s.total.add(z.num(write_rate)) } };
+        }
+        pub fn observe(_: Self, s: State, i: z.Nat) z.Prop {
+            const rate = @as(u64, read_rate) + write_rate;
+            return s.total.eq(i.mul(z.num(rate)));
+        }
+        pub fn variables(_: Self, n: z.Nat) @TypeOf(.{n}) { return .{n}; }
+        pub fn introduce(_: Self) z.Proof { return z.intro(.{"n", "bound"}); }
+        pub fn base(_: Self) z.Proof { return z.refl; }
+        pub fn advance(_: Self, _: z.Nat) z.Proof { return z.linear; }
+    };
+}

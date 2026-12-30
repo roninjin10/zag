@@ -44,6 +44,7 @@ Start with the [Zag author guide](docs/authoring.md). It walks through a new sta
 ```sh
 ./zag check examples/guillotine/ops.zag
 ./zag check examples/guillotine/relay.zag
+./zag check examples/guillotine/costs.zag
 ./zag check examples/arena.zag
 ./zag check examples/gas.zag
 ./zag check examples/hello.zag
@@ -53,6 +54,7 @@ Start with the [Zag author guide](docs/authoring.md). It walks through a new sta
 | --- | --- | ---: |
 | [Guillotine excerpts](examples/guillotine/README.md) | Actual inlined copy and word count. Verify every byte, framing, traffic and rounding. | 3 |
 | [Relay](examples/guillotine/Handshake.zag) | A write must consume the pending byte at the next index. | 1 |
+| [Tariffs](examples/guillotine/costs.zag) | One generic Zag model, two differently priced interpretations of a loop. | 2 |
 | [Arena](examples/arena.zag) | Same returned graph, different root liveness between writes. | 3 |
 | [Gas](examples/gas.zag) | Batching preserves committed results. One unit of gas distinguishes discarded frames. | 2 |
 | [Hello](examples/hello.zag) | Copy contracts and a Zag interpreter for a small AArch64 leaf. | 3 |

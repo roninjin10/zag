@@ -55,6 +55,14 @@ two and four does not preserve the proposed cost. Change the multiplier
 in `observe` to six to restore the proof. This is logical traffic under this
 policy. It measures neither elapsed time nor physical loads.
 
+For a generic version run `./zag check examples/guillotine/costs.zag`.
+[Tariff.zag](../examples/guillotine/Tariff.zag) defines `Price(read_rate, write_rate)`
+as a type-producing function. [costs.zag](../examples/guillotine/costs.zag)
+instantiates it twice. The same captured function has both a five-unit
+tariff and a writes-only tariff. Expect two proofs for all lengths under
+the respective fixed rates. These are proof-library specializations.
+Capturing arbitrary generic runtime instances is a separate, open problem.
+
 ## How the pieces fit
 
 * [relay.zag](../examples/guillotine/relay.zag) passes a reflected function and

@@ -1,0 +1,15 @@
+export fn transfer(dst: [*]u8, src: [*]const u8, n: usize) void {
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        dst[i] = src[i];
+    }
+}
+
+proof comptime (transfer) {
+    const loop = @import("ByteLoop.zag");
+    const Price = @import("Tariff.zag").Price;
+    return &.{
+        loop.prove(code.transfer, Price(2, 3){ .name = "fivePerByte" }),
+        loop.prove(code.transfer, Price(0, 7){ .name = "writesOnly" }),
+    };
+}

@@ -365,7 +365,11 @@ pub fn change(goal: Prop) Proof {
 
 /// Identify the policy supplying a proof procedure for diagnostics.
 pub fn inModule(comptime M: type, p: Proof) Proof {
-    return .{ .ir = binary("context", ident(@typeName(M)), p.ir) };
+    // Specializations have names like module_1.Cost(2). Only the file
+    // component identifies the source and belongs in the wire format.
+    const full = @typeName(M);
+    const end = std.mem.indexOfScalar(u8, full, '.') orelse full.len;
+    return .{ .ir = binary("context", ident(full[0..end]), p.ir) };
 }
 
 /// One arbitrary state type, handler and initial world, shared by every
