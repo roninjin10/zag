@@ -382,9 +382,16 @@ def main():
         if name == "check":
             p.add_argument("--emit-object", type=Path, metavar="NEW.o",
                            help="publish the captured object after successful replay only")
-        if name in ("check", "build", "reflect"):
+        if name != "watch":
+            p.add_argument("--safe", action="store_true",
+                           help="require memory safety for every entry in the sequential Safe Zig profile")
             p.add_argument("--policy", metavar="ownership|Rules.zag",
-                           help="apply a flow policy to a .zig file (all compiled exports by default)")
+                           help="flow policy on .zig, or an additional proof library with --safe")
+        if name in ("run","build"):
+            p.add_argument("--entry", help="select a scalar launcher for --safe (all entries still checked)")
+        if name == "run":
+            p.add_argument("--arg", action="append", default=[], type=int, help="unsigned input to --safe (repeatable)")
+            p.add_argument("--fail-at", type=int, help="simulate OOM at allocation request N in a --safe run")
         if name in ("check", "reflect"):
             p.add_argument("--function", metavar="NAME",
                            help="analyze one top-level Zig function, even without an export (default policy: ownership)")
@@ -396,6 +403,15 @@ def main():
     opts = parser.parse_args()
     opts.policy = getattr(opts, "policy", None)
     opts.function = getattr(opts, "function", None)
+    if getattr(opts, "safe", False):
+        from compiler import safe
+        try:
+            return safe.run(opts, ROOT, FLAGS, ZIG, LEAN, tool, publish)
+        except RecursionError as exc:
+            raise ValueError("source or expanded proof exceeds the safe nesting limit") from exc
+    require(getattr(opts,"entry",None) is None and not getattr(opts,"arg",None) and
+            getattr(opts,"fail_at",None) is None and not (opts.command == "run" and opts.policy is not None),
+            "use --safe with these launcher options")
     if opts.function is not None:
         require(opts.function, "--function expects a top-level name")
         require(not getattr(opts, "emit_object", None), "--function is analysis only. Cannot emit an object.")
