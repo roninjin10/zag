@@ -1,0 +1,209 @@
+//! Lexical parameter loans, returned reborrows, and explicit ownership
+//! transfers. This is a Zag policy. The compiler provides only flow events.
+const z = @import("zag");
+const n = z.num;
+const zero = n(0);
+const one = n(1);
+const shared = n(1);
+const unique = n(2);
+const owned = n(3);
+const empty = z.constant(zero);
+
+/// Root buffers are disjoint, initialized regions. Index counts scalar
+/// arguments too. A mutable pointer is borrowed unless explicitly owned.
+pub const Region = struct { index: usize, bytes: usize, owned: bool = false };
+pub const Move = struct { function: []const u8, index: usize };
+pub const Contract = struct {
+    regions: []const Region,
+    moves: []const Move = &.{},
+    // A pointer returned by the entry must be derived from this argument.
+    returns: ?usize = null,
+};
+
+const World = struct {
+    base: z.Heap = empty, // handle -> allocation identity
+    mode: z.Heap = empty, // handle -> shared, unique or owned
+    token: z.Heap = empty, // offsets carry the same authority
+    remaining: z.Heap = empty,
+    previous: z.Heap = empty, // writer suspended by this loan
+    writer: z.Heap = empty, // allocation -> current exclusive token
+    readers: z.Heap = empty,
+    home: z.Heap = empty, // frame holding the allocation, zero for a caller loan
+    ready: z.Heap = empty, // byte locals start uninitialized
+    returned: z.Nat = zero,
+};
+
+const Transition = z.Transition(World);
+
+pub const Policy = struct {
+    pub const State = World;
+    flow: z.Flow,
+    contract: Contract,
+
+    pub fn initial(_: Policy) State {
+        return .{};
+    }
+    pub fn finish(_: Policy, _: State) z.Nat {
+        return zero;
+    }
+
+    pub fn step(comptime self: Policy, s: State, comptime tag: z.Flow.Tag, e: z.Event) Transition {
+        var t = s;
+        const p = e.src;
+        const d = e.dst;
+        const region = s.base.get(p);
+        const mode = s.mode.get(p);
+        const writer = s.writer.get(region);
+        const readers = s.readers.get(region);
+        const active = writer.eq(s.token.get(p)).both(writer.eq(zero).neg());
+        const readable = active.either(mode.eq(shared).both(zero.lt(readers)));
+        const exclusive = active.both(readers.eq(zero));
+        const initialized = s.ready.get(region).eq(one);
+        var fault = zero;
+        switch (tag) {
+            .enter => {},
+            .local => {
+                t.base = s.base.set(d, d);
+                t.token = s.token.set(d, d);
+                t.mode = s.mode.set(d, unique);
+                t.remaining = s.remaining.set(d, one);
+                t.home = s.home.set(d, e.frame);
+                t.writer = s.writer.set(d, d);
+                // The single initialization bit is precise for one-byte locals.
+                fault = e.index.eq(one).choose(zero, n(10));
+            },
+            .param => {
+                const root = p.eq(zero);
+                var bytes = zero;
+                var transfer = zero;
+                for (self.contract.regions) |r| {
+                    bytes = e.index.eq(n(r.index)).choose(n(r.bytes), bytes);
+                    if (r.owned) transfer = root.both(e.index.eq(n(r.index))).choose(one, transfer);
+                }
+                for (self.contract.moves) |m| {
+                    const id = self.flow.functionId(m.function);
+                    transfer = e.function.eq(id).both(e.index.eq(n(m.index))).choose(one, transfer);
+                }
+                const take = transfer.eq(one);
+                const read = e.readonly.eq(one);
+                const b = root.choose(d, region);
+                const m = take.choose(owned, read.choose(shared, unique));
+                const can_move = mode.eq(owned).both(p.eq(s.token.get(p)));
+                const conflict = read.choose(
+                    readable.both(initialized).choose(zero, n(2)),
+                    exclusive.choose(take.both(can_move.neg()).choose(n(4), zero), n(3)),
+                );
+                fault = take.both(read).choose(n(4), root.choose(bytes.eq(zero).choose(n(1), zero), conflict));
+                t.base = s.base.set(d, b);
+                t.mode = s.mode.set(d, m);
+                t.token = s.token.set(d, d);
+                t.remaining = s.remaining.set(d, root.choose(bytes, s.remaining.get(p)));
+                t.previous = s.previous.set(d, s.writer.get(b));
+                t.writer = s.writer.set(b, read.choose(s.writer.get(b), d));
+                t.readers = s.readers.set(b, s.readers.get(b).add(read.choose(one, zero)));
+                t.home = s.home.set(b, take.choose(e.frame, s.home.get(b)));
+                t.ready = s.ready.set(b, root.choose(one, s.ready.get(b)));
+                if (self.contract.returns) |from| {
+                    t.returned = root.both(e.index.eq(n(from))).choose(d, s.returned);
+                }
+            },
+            .offset => {
+                fault = readable.choose(e.index.lt(s.remaining.get(p)).choose(zero, n(5)), n(2));
+                t.base = s.base.set(d, region);
+                t.mode = s.mode.set(d, mode);
+                t.token = s.token.set(d, s.token.get(p));
+                t.remaining = s.remaining.set(d, s.remaining.get(p).sub(e.index));
+            },
+            .read => {
+                fault = readable.choose(initialized.choose(zero, n(6)), n(2));
+            },
+            .write => {
+                fault = exclusive.choose(zero, n(3));
+                t.ready = s.ready.set(region, one);
+            },
+            .leave => {
+                // Only a borrower of a longer-lived allocation can escape
+                // this frame. Returning an owner transfers its whole region.
+                const live = s.home.get(region).lt(e.frame);
+                const movable = mode.eq(owned).both(exclusive).both(p.eq(s.token.get(p)));
+                const outlives = live.either(movable);
+                const tie = e.index.eq(zero).neg().either(s.returned.eq(region));
+                fault = p.eq(zero).choose(zero, readable.both(initialized).choose(outlives.choose(tie.choose(zero, n(8)), n(7)), n(2)));
+            },
+            .end => {
+                // A consumed token is never restored to the old owner.
+                const mut = mode.eq(unique);
+                fault = mut.both(active.neg()).choose(n(9), zero);
+                t.writer = s.writer.set(region, mut.choose(s.previous.get(p), writer));
+                t.readers = s.readers.set(region, readers.sub(mode.eq(shared).choose(one, zero)));
+            },
+            .@"resume" => {
+                // Formal loans have ended. Reborrow in the caller or move
+                // the result back using a fresh identity.
+                const read = mode.eq(shared);
+                const take = mode.eq(owned);
+                t.base = s.base.set(d, region);
+                t.mode = s.mode.set(d, mode);
+                t.token = s.token.set(d, d);
+                t.remaining = s.remaining.set(d, s.remaining.get(p));
+                t.previous = s.previous.set(d, writer);
+                t.readers = s.readers.set(region, readers.add(read.choose(one, zero)));
+                t.writer = s.writer.set(region, read.choose(writer, d));
+                t.home = s.home.set(region, take.choose(e.index, s.home.get(region)));
+                fault = read.neg().both(readers.eq(zero).neg()).choose(n(3), zero);
+            },
+        }
+        return .{ .state = t, .fault = fault };
+    }
+};
+
+const Fault = enum {
+    ok,
+    missing_or_empty_input_region,
+    read_or_borrow_after_move_or_during_exclusive_loan,
+    conflicting_exclusive_access_or_use_after_move,
+    move_requires_a_whole_owned_region,
+    offset_outside_region,
+    uninitialized_read,
+    returned_borrow_outlives_its_owner,
+    returned_pointer_needs_matching_returns_parameter,
+    loan_did_not_end_in_order,
+    expected_one_byte_stack_slot,
+};
+
+pub fn prove(comptime flow: z.Flow, comptime contract: Contract) z.Claim {
+    return named("Ownership", flow, contract);
+}
+
+fn hasPointer(comptime flow: z.Flow, comptime function: []const u8, comptime index: usize) bool {
+    for (flow.paths) |path| for (path) |e| {
+        if (e.tag == .param and index == e.index and
+            @import("std").mem.eql(u8, flow.functions[e.function], function)) return true;
+    };
+    return false;
+}
+
+pub fn named(comptime label: []const u8, comptime flow: z.Flow, comptime contract: Contract) z.Claim {
+    const root = flow.functions[flow.paths[0][0].function];
+    for (contract.regions, 0..) |r, i| {
+        if (!hasPointer(flow, root, r.index)) @compileError("region must name an entry pointer parameter");
+        for (contract.regions[0..i]) |earlier| {
+            if (earlier.index == r.index) @compileError("duplicate entry region");
+        }
+    }
+    for (contract.moves) |move| {
+        if (@import("std").mem.eql(u8, root, move.function))
+            @compileError("use .owned for entry parameters");
+        if (!hasPointer(flow, move.function, move.index))
+            @compileError("move requires a captured pointer parameter in " ++ move.function);
+    }
+    if (contract.returns) |from| {
+        if (!hasPointer(flow, root, from)) @compileError("returns must name an entry pointer parameter");
+        for (flow.paths) |path| for (path) |e| {
+            if (e.tag == .leave and e.frame == 1 and e.src == 0)
+                @compileError("returns requires a pointer result");
+        };
+    }
+    const policy = Policy{ .flow = flow, .contract = contract };
+    return z.claim(@src(), label, z.walk(flow, policy).eq(zero), z.walkProof(Fault));
+}

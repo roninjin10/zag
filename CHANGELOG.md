@@ -27,3 +27,8 @@ Added [offline guides](docs/learn.md), `zag guide`, five more `zag init --exampl
 Human-readable `zag reflect` output now ends with a newline. Ordinary and checked builds use identical linker arguments to keep the executable UUID and ad hoc signature consistent on the tested Apple toolchain. The preview setup sheet includes prerequisite version checks. Regenerate old development receipts after upgrading.
 
 Added `zag init pixels --example pixel` and [the offline heap tutorial](docs/pixel.md). Two ordinary Zig functions share a model with configurable access rules, four-channel views and a proof about every address. Diagnostics now distinguish completion, observed results and direct heap equality.
+
+Added [cross-function ownership and lifetime checks](docs/ownership.md).
+The new `@flow` subject follows acyclic direct calls and branches.
+`zag/Ownership` and custom Zag policies run against all captured paths.
+Regenerate receipts after updating the proof library and checker.

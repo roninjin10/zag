@@ -80,6 +80,6 @@ Writing a byte back unchanged still counts as a write.
 Zag checks a [model of the function](docs/evidence.md) built from Zig's
 unoptimized LLVM output. The optimizer may remove that extra write.
 
-[Check existing Zig code](docs/projects.md) · [Write a proof](docs/authoring.md) ·
+[Ownership and lifetimes](docs/ownership.md) · [Check existing Zig code](docs/projects.md) · [Write a proof](docs/authoring.md) ·
 [Prove a byte copy stays in bounds](examples/guillotine/README.md) ·
 [All guides](docs/README.md)

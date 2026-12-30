@@ -427,3 +427,70 @@ fn bindingList(comptime bindings: []const Binding) Str {
 pub fn letIn(comptime variable: anytype, value: @TypeOf(variable), body: anytype) @TypeOf(body) {
     return .{ .ir = binary("let", variable.ir, value.ir ++ "," ++ body.ir) };
 }
+
+/// Complete paths through the supported interprocedural LLVM fragment.
+pub const Flow = struct {
+    name: Str,
+    functions: []const Str,
+    paths: []const []const Flow.Event,
+
+    pub const Tag = enum { enter, param, local, offset, read, write, leave, end, @"resume" };
+    pub const Event = struct {
+        tag: Tag,
+        function: usize,
+        frame: usize,
+        dst: usize,
+        src: usize,
+        index: usize,
+        readonly: usize,
+        serial: usize,
+    };
+    pub fn functionId(comptime f: Flow, comptime name: Str) Nat {
+        for (f.functions, 0..) |s, i| {
+            if (std.mem.eql(u8, s, name)) return num(i);
+        }
+        @compileError("unknown function in the captured call graph: " ++ name);
+    }
+};
+
+/// Symbolic fields are projections of the kernel's subject, including for
+/// users who construct an alternative comptime view of a Flow.
+pub const Event = struct {
+    function: Nat,
+    frame: Nat,
+    dst: Nat,
+    src: Nat,
+    index: Nat,
+    readonly: Nat,
+    serial: Nat,
+};
+
+pub fn Transition(comptime S: type) type {
+    return struct { state: S, fault: Nat = num(0) };
+}
+
+pub fn walk(comptime f: Flow, comptime policy: anytype) Nat {
+    const S = @TypeOf(policy).State;
+    const state = symbolic(S, "state");
+    var event: Event = undefined;
+    for (std.meta.fieldNames(Event)) |key|
+        @field(event, key) = .{ .ir = unary("event", ident(key)) };
+    var steps: Str = "[";
+    for (std.meta.fieldNames(Flow.Tag), 0..) |tag, i| {
+        const result: Transition(S) = policy.step(state, @field(Flow.Tag, tag), event);
+        steps = steps ++ (if (i == 0) "" else ",") ++ "[" ++ result.fault.ir ++ "," ++
+            fields(S, result.state) ++ "]";
+    }
+    return .{ .ir = binary("walk", ident(f.name), sorts(S) ++ "," ++ fields(S, policy.initial()) ++ "," ++
+        steps ++ "]," ++ policy.finish(state).ir) };
+}
+
+/// Reduce an entire flow to zero, with library-defined names for diagnostics.
+pub fn walkProof(comptime Fault: type) Proof {
+    var names: Str = "[";
+    for (std.meta.fieldNames(Fault), 0..) |field, i| {
+        if (i != @intFromEnum(@field(Fault, field)) or i >= 1000) @compileError("expected consecutive fault codes from zero");
+        names = names ++ (if (i == 0) "" else ",") ++ ident(field);
+    }
+    return .{ .ir = unary("walkRefl", names ++ "]") };
+}

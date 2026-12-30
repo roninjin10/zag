@@ -133,3 +133,22 @@ def observeVoid {S T : Type} (result : Outcome S) (project : S → T) : Outcome 
   | _ => .fault
 
 end Zag
+
+namespace Zag
+
+/-- Check every transition, starting each path from the same initial world.
+    Zero is acceptance. A nonzero code identifies the first failed obligation. -/
+def walkPath {S : Type} (step : S → FlowEvent → Nat × S)
+    (finish : S → Nat) (s : S) : List FlowEvent → Nat
+  | [] => finish s
+  | e :: rest =>
+    let r := step s e
+    if r.1 = 0 then walkPath step finish r.2 rest else e.serial * 1000 + r.1
+
+def walkFlow {S : Type} (step : S → FlowEvent → Nat × S)
+    (finish : S → Nat) (init : S) (f : Flow) : Nat :=
+  f.paths.foldr (fun p next =>
+    let r := walkPath step finish init p
+    if r = 0 then next else r) 0
+
+end Zag

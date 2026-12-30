@@ -132,6 +132,7 @@ def publish(outputs):
 
 def verify(opts, work, source, original, proof, zig, started, root, files):
     trace = {}
+    flows = {}
     obj = (work / "unit.o").read_bytes()
     ir = (work / "unit.ll").read_bytes()
     core = (LIB / "Core.lean").read_text() + (LIB / "Exec.lean").read_text()
@@ -139,7 +140,7 @@ def verify(opts, work, source, original, proof, zig, started, root, files):
     if proof and proof[0].startswith(b"proof comptime"):
         api = (LIB / "proof.zig").read_bytes()
         libraries, goals, air, script, spans = translate(
-            zig, work, source, proof, ir.decode(), obj, core, api, getattr(opts, "timeout", 90), trace)
+            zig, work, source, proof, ir.decode(), obj, core, api, getattr(opts, "timeout", 90), trace, flows)
     else:
         libraries, subjects, goals, air = claims(proof, source.parent, ir.decode(), obj, work, trace)
         script = assemble(core, libraries, subjects, goals)
@@ -196,6 +197,10 @@ def verify(opts, work, source, original, proof, zig, started, root, files):
                     for name in ("capture.py", "air.py", "structured.py", "project.py")},
         "goals": [statement for statement, _ in goals],
     }
+    if flows:
+        record["flows"] = flows
+        for name in ("flow.py", "flow_view.py"):
+            record["decoder"][name] = sha((ROOT / "compiler" / name).read_bytes())
     if spans:
         record["comptime"] = {k: sha((ROOT / "compiler" / k).read_bytes())
                               for k in ("comptime.py", "logic.py", "simulation.py", "view.py")}
@@ -214,6 +219,8 @@ def verify(opts, work, source, original, proof, zig, started, root, files):
         print(f"Zig {ZIG} · {TARGET} baseline · ReleaseFast · object {record['object'][:16]}")
         for name, path in trace.items():
             print(f"  model  {name} forwards to {' -> '.join(path)}")
+        for name, info in flows.items():
+            print(f"  flow   {name} · {info['paths']} paths · {', '.join(info['functions'])}")
         for label in labels:
             print("  goal  " + label)
         sys.stdout.flush()

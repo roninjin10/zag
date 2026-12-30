@@ -1,0 +1,23 @@
+// A project-defined rule on the same call graph as the ownership example.
+const z = @import("zag");
+const Self = @This();
+seal: z.Nat,
+
+pub const State = struct { frozen: z.Nat };
+pub fn initial(_: Self) State {
+    return .{ .frozen = z.num(0) };
+}
+pub fn step(self: Self, s: State, comptime tag: z.Flow.Tag, e: z.Event) z.Transition(State) {
+    return switch (tag) {
+        .leave => .{ .state = .{ .frozen = e.function.eq(self.seal).choose(z.num(1), s.frozen) } },
+        .write => .{ .state = s, .fault = s.frozen },
+        else => .{ .state = s },
+    };
+}
+pub fn finish(_: Self, s: State) z.Nat {
+    return s.frozen.eq(z.num(1)).choose(z.num(0), z.num(2));
+}
+pub fn prove(comptime f: z.Flow) z.Claim {
+    const policy = Self{ .seal = f.functionId("src.operations.finish") };
+    return z.claim(@src(), "Freeze", z.walk(f, policy).eq(z.num(0)), z.walkProof(enum { ok, write_after_publication, missing_publication }));
+}

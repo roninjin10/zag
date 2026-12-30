@@ -73,3 +73,23 @@ structure Air where
   deriving Repr, DecidableEq
 
 end Zag
+
+namespace Zag
+
+/-- Events in a dynamic call tree, one path per combination of branch choices.
+    The semantics of an event is supplied by the author of a Zag library. -/
+structure FlowEvent where
+  tag : Nat
+  function : Nat
+  frame : Nat
+  dst : Nat
+  src : Nat
+  index : Nat
+  readonly : Nat
+  serial : Nat
+
+structure Flow where
+  functions : List String
+  paths : List (List FlowEvent)
+
+end Zag

@@ -8,6 +8,7 @@ from .capture import require, reflect, text_words
 from .air import admit
 from .logic import Lower, name
 from .view import describe
+from .flow_view import describe_flow
 from .project import BUNDLED, STANDARD, references, local, read
 
 HEADER = re.compile(r"proof comptime\s*\((.*)\)\s*\{")
@@ -32,18 +33,30 @@ def plan_section(obj):
     return json.loads(found[0])
 
 
-def translate(zig, work, source, lines, ir, obj, core, api, timeout, trace=None):
+def translate(zig, work, source, lines, ir, obj, core, api, timeout, trace=None, flows=None):
     header = HEADER.fullmatch(lines[0].decode().strip())
     require(header, f"{source.name}: expected proof comptime (exportName) {{")
     subjects, libraries, air, desc = {}, {}, {}, []
     runtime = (work / "runtime/unit.zig").read_bytes()
     for raw in header[1].split(","):
         arg = raw.strip()
-        target = re.fullmatch(r"@(text|air)\((\w+)\)", arg)
+        target = re.fullmatch(r"@(text|air|flow)\((\w+)\)", arg)
         symbol = name(target[2] if target else arg)
         key = target[1] + "_" + symbol if target else symbol
         require(key not in subjects, "duplicate subject " + key)
         words = None
+        if target and target[1] == "flow":
+            from .flow import paths
+            graph = paths(ir, symbol)
+            definition, binding = describe_flow(key, graph)
+            if flows is not None:
+                flows[symbol] = {
+                    "paths": len(graph),
+                    "functions": sorted({e.fn for row in graph for e in row}),
+                }
+            subjects[key] = definition
+            desc.append(binding)
+            continue
         if target and target[1] == "air":
             definition, air[symbol] = admit(work / "air", symbol, runtime)
         elif target:
@@ -138,7 +151,17 @@ def diagnose(output, spans, script):
         start, where = loc
         region = lines[start-1:n]
         stage = next((s.strip()[7:] for s in reversed(region) if s.strip().startswith("-- zag.")), None)
-        if stage in STAGES:
+        label = where.rsplit(": ", 1)[-1]
+        code = re.search(r'\("zag\.walk\.' + re.escape(label) + r'", (\d+)\)', output)
+        if code and int(code[1]):
+            serial, fault = divmod(int(code[1]), 1000)
+            row = next(s for s in lines if s.startswith(f"-- flow {label} "))
+            _, _, _, key, *faults = row.split()
+            reason = faults[fault].replace("_", " ") if fault < len(faults) else f"fault {fault}"
+            prefix = f"-- event {key} {serial} "
+            pos = next((s[len(prefix):] for s in lines if s.startswith(prefix)), "final state")
+            hint = f"{reason} at {pos}"
+        elif stage in STAGES:
             hint = STAGES[stage]
         elif "rfl" in reason:
             hint = REFL_HINTS.get(stage, "z.refl could not equate both sides. Check the captured operation and expected result, or rewrite with a lemma.")

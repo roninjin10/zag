@@ -8,7 +8,7 @@ from .capture import require
 
 
 LIB = Path(__file__).resolve().parents[1] / "lib"
-BUNDLED = {"zag/ByteLoop": LIB / "ByteLoop.zag"}
+BUNDLED = {"zag/" + name: LIB / (name + ".zag") for name in ("ByteLoop", "Ownership")}
 STANDARD = {"std", "builtin", "root"}
 
 # Skip comments, ordinary and multiline strings, quoted identifiers and

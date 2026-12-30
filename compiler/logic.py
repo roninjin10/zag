@@ -1,6 +1,7 @@
 """Lower the data produced by Zag comptime. Never interpolate user prover text."""
 import re
 from .capture import require
+from .flow_view import TAGS, FIELDS
 
 SORT = {"nat": "Nat", "heap": "(Nat → Nat)"}
 OPS = {"add": "+", "sub": "-", "mul": "*", "mod": "%", "div": "/",
@@ -75,6 +76,24 @@ class Lower:
                 return "_" + k
             case ["state" | "after" | "current" as k, i]:
                 return component("_" + k, i, ctx[k])
+            case ["event", field]:
+                require(ctx.get("event") and field in (*FIELDS, "function", "serial"), "bad event field")
+                return "_event." + field
+            case ["walk", key, kinds, initial, steps, finish]:
+                flow = self.ref(key, "Flow")
+                require(kinds and len(steps) == len(TAGS), "invalid flow handler")
+                state = " × ".join(SORT[k] for k in kinds)
+                local = dict(ctx, state=len(kinds))
+                def update(xs, env):
+                    require(len(xs) == len(kinds), "invalid flow state")
+                    return product([self.term(x, env) for x in xs])
+                parts = []
+                for i, (fault, values) in enumerate(steps):
+                    env = dict(local, event=True)
+                    parts.append(f"if _event.tag = {i} then ({self.term(fault, env)}, {update(values, env)}) else ")
+                step = "".join(parts) + "(999, _state)"
+                return (f"(Zag.walkFlow (S := {state}) (fun _state _event => {step}) "
+                        f"(fun _state => {self.term(finish, local)}) {update(initial, ctx)} {flow})")
             case [op, a, b] if op in OPS:
                 return f"({t(a)} {OPS[op]} {t(b)})"
             case ["not", p]:
@@ -306,7 +325,11 @@ apply _walk {n} 0 (Nat.zero_add _)
                 where = locations[module + ".zig"] + " via " + where
             self.used = {}
             self.statement = True
-            statement = self.term(term)
+            diagnostic = proof[0] == "walkRefl"
+            if diagnostic:
+                require(len(proof) == 2 and term[0] == "eq" and term[1][0] == "walk" and
+                        term[2] == ["num", 0], "expected a flow check against zero")
+            statement = self.term(term[1] if diagnostic else term)
             args = " ".join(f"(arg_{k} : Zag.{ty})" for k,ty in self.used.items())
             if kind == "claim":
                 require(self.used, where + ": claim must refer to a captured subject")
@@ -314,6 +337,17 @@ apply _walk {n} 0 (Nat.zero_add _)
             predicate = "Zag.Spec." + label
             goal = " ".join([predicate] + ["Zag.Subject." + k for k in self.used])
             self.statement = False
+            if diagnostic:
+                require(len(self.used) == 1, "expected a single flow subject")
+                key = name(term[1][1])
+                faults = " ".join(map(name, proof[1]))
+                check = "Zag.evaluate" + str(len(goals))
+                # #reduce is for diagnostics. Only the checked equality counts.
+                out += [f"def {check} {args} : Nat := {statement}",
+                        f"-- flow {label} {key} {faults}",
+                        f'#reduce ("zag.walk.{label}", {check} Zag.Subject.{key})']
+                statement = f"{check} arg_{key} = 0"
+                proof = ["refl"]
             try:
                 pf = self.proof(proof)
             except ValueError as exc:
