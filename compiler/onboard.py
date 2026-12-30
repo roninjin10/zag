@@ -37,21 +37,43 @@ def _cli():
     return shlex.quote(launcher)
 
 
-def _init(root, target):
+# Relative to the release root. The first file of each example is its entry.
+# Copy only named sources, never the user's build outputs or edits elsewhere.
+EXAMPLES = {
+    "counter": ("templates/starter", ("main.zag", "Counter.zag", "README.md")),
+    "packet": ("examples/project", ("main.zag", "Budget.zag", "src/packet.zig",
+                                    "src/detail/bytes.zig", "src/label.txt")),
+    "fee": ("examples/fee", ("touch.zag", "Fee.zag")),
+    "copy": ("examples/policies", ("copy.zag", "Meter.zag")),
+    "rollback": ("examples/policies", ("rollback.zag", "Arena.zag")),
+    "batch": ("examples/policies", ("batch.zag", "Gas.zag")),
+}
+GUIDES = ("learn", "authoring", "projects", "install")
+
+
+def _init(root, target, example):
+    if example not in EXAMPLES:
+        raise ValueError(f"unknown example {example!r}. Choose from " + ", ".join(EXAMPLES))
     if target.is_symlink() or target.exists() and (not target.is_dir() or any(target.iterdir())):
         raise ValueError(f"{target} already exists. Choose a new path or an empty directory.")
-    template = root / "templates" / "starter"
-    files = {name: (template / name).read_bytes() for name in ("main.zag", "Counter.zag", "README.md")}
+    folder, names = EXAMPLES[example]
+    files = {name: (root / folder / name).read_bytes() for name in names}
     target.mkdir(parents=True, exist_ok=True)
     for name, data in files.items():
-        with (target / name).open("xb") as out:
+        path = target / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("xb") as out:
             out.write(data)
     cli = _cli()
-    entry = shlex.quote(str(target / "main.zag"))
-    print(f"Created {target} with main.zag, Counter.zag and README.md")
-    print(f"  {cli} run {entry}")
+    entry = shlex.quote(str(target / names[0]))
+    print(f"Created {target} with " + ", ".join(names))
+    if example != "fee":
+        print(f"  {cli} run {entry}")
     print(f"  {cli} check {entry}")
-    print("Try changing +% to -% in advance. Which command notices? See the project README.")
+    if example == "counter":
+        print("Try changing +% to -% in advance. Which command notices? See the project README.")
+    else:
+        print(f"Read the walkthrough with {cli} guide.")
 
 
 def _installed(zig, lean):
@@ -170,19 +192,27 @@ def _doctor(root, require_air):
             if expected not in report.splitlines():
                 raise ValueError(f"{command} did not report {expected!r}\n{report}")
             print(f"  ok  {command}  {expected}")
-        entry.write_text(entry.read_text().replace("comptime (advance)", "comptime (advance, @air(advance))"))
+        # Probe a separate AIR subject. Every requested subject must occur
+        # in a claim, including when the only goal is toolchain diagnosis.
+        prefix = entry.read_text().split("proof comptime", 1)[0]
+        entry.write_text(prefix + """proof comptime (@air(advance)) {
+    const body = code.air_advance;
+    return &.{z.claim(@src(), "airAddition",
+        body.matches().both(body.is(0, .add)), z.pair(z.refl, z.refl))};
+}
+""")
         try:
-            bindings = _probe([*driver, "reflect", entry], work, timeout=60)
-            if "air_advance: z.Air" not in bindings:
-                raise ValueError("missing AIR binding")
-            print("  ok  Patched Zig exported AIR and Zag decoded advance.")
+            report = _probe([*driver, "check", entry], work, timeout=120)
+            if "airAddition" not in report or "kernel replay accepted 1" not in report.splitlines():
+                raise ValueError("missing AIR addition check")
+            print("  ok  Patched Zig exported AIR and Zag checked the addition in advance.")
         except ValueError as error:
             if "unrecognized parameter: --semantic-export" not in str(error):
                 raise
             if require_air:
-                print("FAIL  Stock Zig cannot export AIR. Put the patched compiler first on PATH (docs/compiler.md).")
+                print("FAIL  Stock Zig cannot export AIR. Put the patched compiler first on PATH (see zag guide install).")
                 return 1
-            print("      Stock Zig. Optional @air requires the patched compiler first on PATH (docs/compiler.md).")
+            print("      Stock Zig. Optional @air requires the patched compiler first on PATH (see zag guide install).")
     print(f"Ready. Try {_cli()} init counter")
     return 0
 
@@ -192,7 +222,9 @@ def dispatch(argv, root):
     if not argv:
         return None
     cmd, args = argv[0], argv[1:]
-    usage = {"init": "init PATH", "doctor": "doctor [--air]", "version": "version", "--version": "--version"}
+    usage = {"init": "init PATH [--example " + "|".join(EXAMPLES) + "]",
+             "guide": "guide [" + "|".join(GUIDES) + "] [--path]",
+             "doctor": "doctor [--air]", "version": "version", "--version": "--version"}
     if cmd not in usage:
         if cmd in {"run", "build", "reflect", "check", "watch"} and not {"-h", "--help"}.intersection(args):
             checking = cmd in {"check", "watch"} or (cmd == "build" and "--checked" in args)
@@ -202,8 +234,22 @@ def dispatch(argv, root):
         print("usage: zag " + usage[cmd])
         return 0
     try:
-        if cmd == "init" and len(args) == 1 and args[0] and not args[0].startswith("-"):
-            _init(root, Path(args[0]))
+        if cmd == "init" and len(args) == 3 and args[0] == "--example":
+            args = [args[2], *args[:2]]
+        if (cmd == "init" and (len(args) == 1 or len(args) == 3 and args[1] == "--example")
+                and args[0] and not args[0].startswith("-")):
+            _init(root, Path(args[0]), args[2] if len(args) == 3 else "counter")
+        elif cmd == "guide" and len(args) <= 2 and args.count("--path") <= 1:
+            topics = [arg for arg in args if arg != "--path"]
+            if len(topics) > 1 or topics and topics[0] not in GUIDES:
+                print("usage: zag " + usage[cmd], file=sys.stderr)
+                return 2
+            topic = topics[0] if topics else "learn"
+            path = root / "docs" / (topic + ".md")
+            if "--path" in args:
+                print(path)
+            else:
+                print(path.read_text(), end="")
         elif cmd == "doctor" and args in ([], ["--air"]):
             return _doctor(root, bool(args))
         elif cmd in ("version", "--version") and not args:

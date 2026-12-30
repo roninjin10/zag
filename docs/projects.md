@@ -7,10 +7,15 @@ re-exports [a regular Zig function](../examples/project/src/detail/bytes.zig)
 and embeds a message. The export in the driver supplies the C ABI entry
 point. The byte loop runs in the existing Zig source.
 
+Use the installed `zag` in an empty working directory. With a checkout,
+first put the checkout root on PATH. The following moves the proof files
+out of the ordinary Zig tree.
+
 ```sh
 out=$(mktemp -d)
-cp examples/project/{main,Budget}.zag "$out/"
-./zag build "$out/main.zag" --zig-root examples/project --checked -o "$out/packet"
+zag init "$out/app" --example packet
+mv "$out/app/main.zag" "$out/app/Budget.zag" "$out/"
+zag build "$out/main.zag" --zig-root "$out/app" --checked -o "$out/packet"
 "$out/packet"
 ```
 
@@ -56,7 +61,7 @@ a byte from three to four while keeping the original five-unit invariant.
 
 ```sh
 sed -i '' 's/add(z.num(3))/add(z.num(4))/' "$out/Budget.zag"
-./zag build "$out/main.zag" --zig-root examples/project --checked -o "$out/revised"
+zag build "$out/main.zag" --zig-root "$out/app" --checked -o "$out/revised"
 test ! -e "$out/revised"
 ```
 
@@ -66,7 +71,7 @@ effects, then check again.
 
 ```sh
 sed -i '' 's/mul(z.num(5))/mul(z.num(6))/' "$out/Budget.zag"
-./zag build "$out/main.zag" --zig-root examples/project --checked -o "$out/revised"
+zag build "$out/main.zag" --zig-root "$out/app" --checked -o "$out/revised"
 "$out/revised"
 ```
 
@@ -78,10 +83,12 @@ artifact intact.
 ## Check a project in CI
 
 Pass an explicit list of drivers to check them in order. For example, this
-command runs the starter and packet proof from the Zag checkout.
+command checks two projects in a new working directory.
 
 ```sh
-./zag check examples/start.zag examples/project/main.zag --json
+zag init counter
+zag init packet --example packet
+zag check counter/main.zag packet/main.zag --json
 ```
 
 The exit code is zero only when every driver passed. The JSON report has

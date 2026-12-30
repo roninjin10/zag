@@ -64,7 +64,7 @@ class Comptime(unittest.TestCase):
         self.assertEqual(self.obj.read_bytes(), ordinary.read_bytes())
 
     def test_external_policy(self):
-        shutil.copytree(ROOT / "tests/policy", self.dir, dirs_exist_ok=True)
+        shutil.copytree(ROOT / "examples/fee", self.dir, dirs_exist_ok=True)
         self.src = self.dir / "touch.zag"
         self.gate(2)
         policy = self.dir / "Fee.zag"
@@ -79,9 +79,9 @@ class Comptime(unittest.TestCase):
         tutorial = (ROOT / "docs/authoring.md").read_text().split("```zig\n")[1].split("```")[0]
         model = self.dir / "Cost.zag"
         model.write_text(tutorial)
-        examples = ROOT / "examples/guillotine"
-        self.src.write_text((examples / "relay.zag").read_text().replace("Handshake.zag", "Cost.zag"))
-        shutil.copy(examples / "ByteLoop.zag", self.dir)
+        examples = ROOT / "examples/project"
+        self.src.write_text((examples / "main.zag").read_text().replace("Budget.zag", "Cost.zag"))
+        shutil.copytree(examples / "src", self.dir / "src")
         self.gate(1)
         model.write_text(tutorial.replace("add(z.num(3))", "add(z.num(4))"))
         self.reject("advance did not restore the invariant")
@@ -102,7 +102,7 @@ class Comptime(unittest.TestCase):
     def test_nested_edit_during_replay(self):
         nested = self.dir / "pricing"
         nested.mkdir()
-        shutil.copytree(ROOT / "tests/policy", self.dir, dirs_exist_ok=True)
+        shutil.copytree(ROOT / "examples/fee", self.dir, dirs_exist_ok=True)
         self.src = self.dir / "touch.zag"
         self.src.write_text(self.src.read_text().replace("Fee.zag", "pricing/Public.zag"))
         model = nested / "Fee.zag"

@@ -45,7 +45,7 @@ too if you want to type just `zag` right away.
   e.g. `export PATH="$HOME/.local/opt/zig-0.17.1:$PATH"`. The doctor prints
   the selected paths and versions. Check that these are the ones you intended.
 * **Optional AIR** requires a patched Zig of the same version. Stock Zig
-  handles this entire starter. See [compiler.md](compiler.md) in a full
+  handles this entire starter. See `docs/compiler.md` in a full
   checkout to build the patch. Put its `install/bin` first on PATH and run
   `zag doctor --air` to require a successful export and decode.
 
@@ -77,12 +77,25 @@ again. Edit the reusable specification in `Counter.zag` with
 here is Zag. Replay checks the captured block model, with the compiler,
 ABI and native execution left as assumptions.
 
+## Keep learning offline
+
+Run `zag guide` for [the walkthrough](learn.md), `zag guide authoring` for
+[proof combinators](authoring.md) and `zag guide projects` for [working
+with existing Zig](projects.md). Use `zag guide --path` to locate the
+installed Markdown and source links. Try `zag init packet --example packet`,
+then `zag check packet/main.zag`. All the example projects in the walkthrough
+work with stock Zig, without access to the private repository.
+
 ## Private offline handoff
 
 From a clean checkout at the desired commit, run
 `python3 tools/package.py ../zag.tar.gz`. Keep the printed full revision
-and SHA-256. The archive contains the driver, compiler, runtime libraries,
-tool pins, starter, installer and setup notes from that commit. It excludes
+and SHA-256. For a self-contained handoff, run
+`python3 tools/package.py --preview ../preview` with a new output directory.
+This creates the archive, checksum, first-use guide and a ZIP containing
+those same three files. Extract the ZIP in a fresh location, then follow
+its `START-HERE.md`. The archive contains the driver, compiler, runtime libraries,
+tool pins, example projects, installer and offline guides from that commit. It excludes
 Git history, caches, development tests and third-party tools.
 
 Receive the archive and matching `.sha256` file from a trusted source.

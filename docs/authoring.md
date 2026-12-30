@@ -9,12 +9,14 @@ scope in the proof phase. Use `@src()` at each claim so errors point to your fil
 
 ## A new cost semantics in five minutes
 
-From the checkout root, copy the relay to a fresh directory. The loop library comes with Zag.
+From a working directory with the installed `zag` on PATH,
+create a packet project and point it at a new proof library. With a
+source checkout, first put the checkout root on PATH.
 
 ```sh
 demo=$(mktemp -d)
-cp examples/guillotine/relay.zag "$demo/"
-sed -i '' -e 's/Handshake.zag/Cost.zag/' -e 's|ByteLoop.zag|zag/ByteLoop|' "$demo/relay.zag"
+zag init "$demo" --example packet
+sed -i '' 's/Budget.zag/Cost.zag/' "$demo/main.zag"
 ```
 
 Save this as `Cost.zag` in that directory. It assigns two units to each
@@ -44,8 +46,8 @@ pub fn advance(_: Cost, _: z.Nat) z.Proof { return z.linear; }
 ```
 
 ```sh
-./zag check "$demo/relay.zag"
-./zag reflect "$demo/relay.zag"
+zag check "$demo/main.zag"
+zag reflect "$demo/main.zag"
 ```
 
 Expect `fivePerByte` and `kernel replay accepted 1`. Change the write cost
@@ -55,17 +57,9 @@ two and four does not preserve the proposed cost. Change the multiplier
 in `observe` to six to restore the proof. This is logical traffic under this
 policy. It measures neither elapsed time nor physical loads.
 
-For a generic version run `./zag check examples/guillotine/costs.zag`.
-[Tariff.zag](../examples/guillotine/Tariff.zag) defines `Price(read_rate, write_rate)`
-as a type-producing function. [costs.zag](../examples/guillotine/costs.zag)
-instantiates it twice. The same captured function has both a five-unit
-tariff and a writes-only tariff. Expect two proofs for all lengths under
-the respective fixed rates. These are proof-library specializations.
-Capturing arbitrary generic runtime instances is a separate, open problem.
-
 ## How the pieces fit
 
-* [relay.zag](../examples/guillotine/relay.zag) passes a reflected function and
+* [main.zag](../examples/project/main.zag) passes a reflected function and
   a policy to [ByteLoop.zag](../lib/ByteLoop.zag).
   The library walks successors, computes fuel and derives the stack map from
   entry instructions. It expects two byte regions, an unsigned length in
@@ -79,21 +73,14 @@ Capturing arbitrary generic runtime instances is a separate, open problem.
   conventions of ByteLoop. Here `observe(state, i)` is the invariant after
   `i` trips. At zero, `z.refl` suffices. At the next trip `z.linear` checks
   the symbolic equation. The exit uses `z.exact("inv")` at the final index.
-* [Handshake.zag](../examples/guillotine/Handshake.zag) requires the next
-  read to be in order and the next write to consume precisely its pending
-  byte. The invariant supplies the current next index and idle status. The
-  loop rule exposes non-quantified conjuncts while simplifying guards.
-  [Frame.zag](../examples/guillotine/Frame.zag) specializes a quantified
-  invariant at an arbitrary address and splits the proof into cases.
-* For a proof without ByteLoop, see [Fee.zag](../tests/policy/Fee.zag).
+* For a proof without ByteLoop, see [Fee.zag](../examples/fee/Fee.zag).
   It traverses captured instructions, constructs a price proof, introduces
   an existential witness and uses a named induction lemma. Run
-  `./zag check tests/policy/touch.zag`. Expect two checked declarations.
-* [Leaf.zag](../examples/Leaf.zag) uses [symbolic interpreters](../examples/Decode.zag)
-  over two representations. It branches on actual operand order to decide
-  whether the proof needs commutativity.
-  [Fuel.zag](../examples/Fuel.zag) and [Lifetime.zag](../examples/Lifetime.zag)
-  select observations of the interpreter's final state inside the checked logic.
+  `zag init charges --example fee`, then `zag check charges/touch.zag`. Expect two checked declarations.
+* [Meter.zag](../examples/policies/Meter.zag) builds its own loop proof.
+  [Gas.zag](../examples/policies/Gas.zag) splits on symbolic gas budgets.
+  [Arena.zag](../examples/policies/Arena.zag) proves two observations about
+  the same pair of programs.
 
 ## API reference
 
@@ -164,61 +151,6 @@ means the supplied state facts cannot discharge a guard, the next header
 was not reached or the live map changed. An advance failure means the
 new state still needs a proof of the invariant. A base failure asks you
 to compare `initial` with `observe(state, 0)`. Check reflected operands
-and successors with `./zag reflect FILE.zag`. Isolate arithmetic with
+and successors with `zag reflect FILE.zag`. Isolate arithmetic with
 `z.have`, then introduce it into the larger proof. A timeout is unknown.
 Never run a failed mutation as part of the proof.
-
-## Compare two implementations
-
-With the optional compiler, run `./zag check examples/air.zag`. Look for
-`allHandlers` and `kernel replay accepted 7`. The procedure in
-[ByteLoop.zag](../lib/ByteLoop.zag) builds a relation between
-two loop headers. The left and right headers, stack slots and registers can
-differ. Each binding gives an equality to a symbolic value. Both machines
-start with the same arbitrary world and handler. A read may return any
-natural and a new world, or reject. A write may also reject or update the
-world in any way. The proof checks the complete outcome including failure.
-
-```zig
-const success = z.seq(.{z.executeBoth, z.resumeBoth});
-const write = z.writeCases(zero, index, z.nat("value"), z.executeBoth, success);
-const trip = z.readCases(z.num(1), index, "value", z.executeBoth, write);
-```
-
-Use `z.forHandlers(p)` and `z.introHandler` to quantify and introduce an
-arbitrary state type, a handler on that type and a starting state.
-`z.abstractRun(code, fuel, args)` executes with those common parameters.
-Compare two executions with `.eq`. The proof `z.lockstep(n,left,right,exit,trip)`
-takes two `z.Path` values with equal entry, stride and exit block counts.
-Each path describes a captured function, header and its live register and
-cell map. The proof generator unfolds both entry paths and inducts on
-remaining trips. At exit and in every effect branch, `z.executeBoth`
-reduces both executions. `z.resumeBoth` must then restore the live maps
-at the next index and invoke the induction hypothesis. An incorrect case
-tree does not supply any extra assumptions. It leaves a goal unsolved.
-This proof rule requires a shared handler, equal worlds at the header,
-one index increment per trip and a 64-bit length bound. The example uses
-exactly `3*n+4` blocks of fuel. It does not establish trace agreement
-for complete compiler semantics or arbitrary fuel.
-
-### Scalar agreement
-
-[Decode.zag](../examples/Decode.zag) illustrates the distinction between
-inspecting a known instruction to choose a proof and putting the instruction
-itself inside a theorem. `text.words[i]` is a Zig integer available at
-comptime. `text.at(i)` is a symbolic natural projected from the theorem's
-text argument. Similarly, `air.operand(i,.lhs)`, `air.is(i,.add)` and
-`air.resultIndex()` are symbolic projections. These indexing operations
-default to a zero word or an add of indices zero on a missing element.
-Require `matches()` and use the reflected lengths when unrolling a decoder.
-Use `z.letIn(symbol, value, body)` to bind a symbolic natural or heap in
-a local term. The decoder threads an SSA vector or a register file through
-these bindings.
-
-The AArch64 model accepts unshifted 32-bit register ADD, SUB, MUL and a
-final RET X30. Invalid operands and instructions produce an out-of-range
-sentinel. The two-input examples prove a 32-bit return, ruling that sentinel
-out. The proof checks the selected symbol's words and the symbolic
-decoding of those words. It assumes that the chosen model, captured ABI,
-compiler and environment have the intended meaning. A library that only
-checks `matches()` establishes no execution result.

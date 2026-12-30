@@ -2,6 +2,7 @@
 import hashlib
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import subprocess
@@ -9,6 +10,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+import zipfile
 from unittest.mock import patch
 from session import Watch
 
@@ -87,7 +89,7 @@ class Onboarding(unittest.TestCase):
         # Isolate commits, upgrades and deliberate edits from the developer's tree.
         source = self.work / "private checkout"
         source.mkdir()
-        for name in ("compiler", "lib", "templates", "tools", "docs"):
+        for name in ("compiler", "lib", "templates", "tools", "docs", "examples"):
             shutil.copytree(ROOT / name, source / name,
                             ignore=shutil.ignore_patterns("__pycache__", "*.olean*", ".DS_Store"))
         for name in ("zag", ".zigversion", "lean-toolchain", ".gitignore"):
@@ -135,6 +137,76 @@ class Onboarding(unittest.TestCase):
         self.command(*install, "--uninstall")
         self.assertFalse(os.path.lexists(launcher))
         self.assertEqual(sample.read_bytes(), original)
+
+    def test_preview_guides_and_examples(self):
+        source = self.fixture()
+        target = self.work / "preview"
+        package = (PYTHON, source / "tools/package.py", "--preview")
+        self.command(*package, target)
+        self.command(*package, target, fail="File exists")
+        other = self.work / "duplicate"
+        self.command(*package, other)
+        first = next(target.glob("Zag-Preview-*.zip"))
+        self.assertEqual(first.read_bytes(), (other / first.name).read_bytes())
+        with zipfile.ZipFile(first) as bundle:
+            names = ("START-HERE.md", "zag.tar.gz", "zag.tar.gz.sha256")
+            self.assertEqual(set(bundle.namelist()), {first.stem + "/" + name for name in names})
+            for name in names:
+                self.assertEqual(bundle.read(first.stem + "/" + name), (target / name).read_bytes())
+            bundle.extractall(self.work)
+        home = self.work / first.stem
+        shutil.rmtree(source)
+        start = (home / "START-HERE.md").read_text()
+        digest = hashlib.sha256((home / "zag.tar.gz").read_bytes()).hexdigest()
+        self.assertIn(digest, start)
+        env = dict(self.env, PATH=str(Path(PYTHON).parent) + os.pathsep + self.env["PATH"])
+        script = start.split("```sh\n")[1].split("```")[0]
+        message = self.command("/bin/sh", "-ec", 'cd "$1" && ' + script, "sh", home, env=env)
+        self.assertIn(MESSAGE, message)
+        self.assertIn("kernel replay accepted 1", message)
+        extracted = home / "zag"
+        revision = (extracted / "ZAG-REVISION").read_text()
+        self.assertIn(revision, start)
+        self.assertIn(revision, message)
+        self.assertFalse((extracted / "examples/guillotine").exists())
+        self.assertFalse((extracted / "tests").exists())
+        for page in [home / "START-HERE.md", *extracted.rglob("*.md")]:
+            for link in re.findall(r"\]\(([^)]+)\)", page.read_text()):
+                path = (page.parent / link.split("#")[0]).resolve()
+                self.assertTrue(path.is_relative_to(extracted) and path.is_file(), (page, link))
+        shutil.rmtree(extracted)
+
+        launcher = home / "tools/bin/zag"
+        self.command(launcher, "init", "missing", "--example", "typo", fail="unknown example")
+        self.assertFalse((self.work / "missing").exists())
+        self.command(launcher, "guide", "typo", fail="usage:")
+        for topic in ("learn", "authoring", "projects", "install"):
+            path = Path(self.command(launcher, "guide", topic, "--path").strip())
+            self.assertTrue(path.is_relative_to(home / "tools"))
+            self.assertEqual(self.command(launcher, "guide", topic), path.read_text())
+        # Run the exact public example commands after removing all source trees.
+        walkthrough = self.command(launcher, "guide")
+        blocks = re.findall(r"```sh\n(.*?)```", walkthrough, re.S)
+        self.assertEqual(len(blocks), 4)
+        env["PATH"] = str(launcher.parent) + os.pathsep + env["PATH"]
+        results = [self.command("/bin/sh", "-ec", block, env=env) for block in blocks]
+        self.assertIn(MESSAGE, results[0])
+        self.assertIn("Packet copied.", results[1])
+        self.assertIn("kernel replay accepted 2", results[2])
+        self.assertIn("3 drivers · accepted", results[3])
+        self.assertIn("Same final arena.", results[3])
+        fee = self.work / "charges/Fee.zag"
+        fee.write_text(fee.read_text().replace('z.use("double", .{rate})', "z.refl"))
+        self.command(launcher, "check", "charges/touch.zag", fail="price: proof not established")
+        policy = self.work / "packet/Budget.zag"
+        policy.write_text(policy.read_text().replace("add(z.num(3))", "add(z.num(4))"))
+        build = (launcher, "build", "packet/main.zag", "--checked", "-o", "changed")
+        self.command(*build, fail="advance did not restore")
+        self.assertFalse((self.work / "changed").exists())
+        policy.write_text(policy.read_text().replace("mul(z.num(5))", "mul(z.num(6))")
+                          .replace("fivePerByte", "sixPerByte"))
+        self.assertIn("sixPerByte", self.command(*build))
+        self.command(launcher, "check", "packet/main.zag", "--against", "send.json", fail="stale receipt")
 
     def test_offline_package_and_repair(self):
         source = self.fixture()

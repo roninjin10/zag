@@ -11,6 +11,8 @@ from compiler.capture import Unsupported
 
 
 def main(tmp, stock):
+    assert "Patched Zig exported AIR" in command(ZAG, "doctor", "--air")
+    command(ZAG, "doctor", "--air", env=stock, fails="Stock Zig cannot export AIR")
     src = tmp / "air.zag"
     shutil.copytree(ROOT / "examples/legacy", tmp, dirs_exist_ok=True)
     obj, receipt = tmp / "air.o", tmp / "air.json"

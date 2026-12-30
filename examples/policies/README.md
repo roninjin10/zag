@@ -5,7 +5,7 @@ Each example needs two files. One contains ordinary Zig and a final
 the meaning of reads and writes, the propositions and the proof procedures.
 Copy a pair to an empty directory to experiment with it.
 
-From the repository root with the [starter prerequisites](../../README.md), run
+From the checkout or extracted archive root with the [starter prerequisites](../../docs/install.md), run
 
 ```sh
 ./zag check examples/policies/copy.zag
@@ -80,10 +80,10 @@ the second claim exposes the two discarded bytes, one and zero.
 
 In a scratch copy of `Meter.zag`, replace `s.reads.add(one)` with
 `s.reads.add(z.num(2))`. Checking `copy.zag` should fail at `Exact`.
-The native program still prints `Hello, Zag!`. Run `python3 tests/policies.py`
-from the repository root to test all three pairs, including incorrect
+The native program still prints `Hello, Zag!`. With a full source checkout, run
+`python3 tests/policies.py` from its root to test all three pairs, including incorrect
 observations, object equality and execution without the proof modules.
 
 The proofs cover selected functions under the stated execution models.
 They do not establish source validity, caller obligations or preservation
-by the optimizing backend. See [evidence and assumptions](../../docs/evidence.md).
+by the optimizing backend. See [scope and assumptions](../../docs/learn.md#what-a-check-covers).

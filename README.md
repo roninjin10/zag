@@ -55,6 +55,8 @@ turns still land on zero, so the example passes. Run
 `zag check "$out/counter/main.zag"`. The claim about **every** pair of
 inputs now fails. Restore `+%` and check again.
 
+Run `zag guide` for the [offline walkthrough](docs/learn.md), `zag guide authoring` for the proof API or `zag guide projects` to attach a driver to a Zig tree. The installer keeps the guides and all six example projects with the selected revision. Try `zag init "$out/packet" --example packet` to work with nested Zig imports.
+
 The commands below use the checkout directly. For a quick first look,
 `./zag run examples/start.zag` prints `Hello, Zag!` and
 `./zag reflect examples/start.zag` shows the captured `.op = .add`.
@@ -125,7 +127,7 @@ and returns a nonzero status if any claim fails or an input changes.
 
 ## Earlier compiler capture
 
-Stock Zag uses Zig's unoptimized LLVM output. The [optional instrumented compiler](docs/compiler.md) also captures post-Sema AIR before legalization. With that compiler on PATH, `./zag check examples/air.zag` replays seven claims. A Zag-authored induction proves the two copy loops agree under every modeled memory handler, including handlers that reject an operation. Two scalar claims compare AIR, LLVM and modeled AArch64 results. [Decode.zag](examples/Decode.zag) constructs symbolic instruction interpreters. The kernel evaluates their operand choices and arithmetic on the actual captured data. See the [proof rules and limits](docs/authoring.md#compare-two-implementations).
+Stock Zag uses Zig's unoptimized LLVM output. The [optional instrumented compiler](docs/compiler.md) also captures post-Sema AIR before legalization. With that compiler on PATH, `./zag check examples/air.zag` replays seven claims. A Zag-authored induction proves the two copy loops agree under every modeled memory handler, including handlers that reject an operation. Two scalar claims compare AIR, LLVM and modeled AArch64 results. [Decode.zag](examples/Decode.zag) constructs symbolic instruction interpreters. The kernel evaluates their operand choices and arithmetic on the actual captured data. See the [proof rules and limits](docs/advanced.md#compare-two-implementations).
 
 ## Development and compatibility
 

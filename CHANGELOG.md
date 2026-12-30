@@ -21,3 +21,5 @@ Added [direct attachment to the pinned Guillotine module](examples/guillotine/RE
 `zag check` can now check an explicit list of proof drivers with one JSON report. It revalidates local dependencies after the last check and reports individual failures.
 
 Added `zag init PATH`, `zag doctor [--air]`, `zag version` and a private [offline installer](docs/install.md). [Watch](docs/performance.md) keeps the checker warm and replays each comptime edit in a clean environment. Fresh isolated checks remain the build gate.
+
+Added [offline guides](docs/learn.md), `zag guide`, five more `zag init --example` projects and reproducible preview ZIPs. Moved the worked fee proof to [examples/fee](examples/fee). The optional `doctor --air` probe now submits and checks an explicit claim about the captured addition.
