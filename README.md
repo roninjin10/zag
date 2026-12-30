@@ -4,6 +4,28 @@
 which bytes a function may read or write, then prove it follows those rules.
 The proof lives in a `proof comptime` block and adds no runtime overhead.
 
+<details>
+<summary><strong>Copy an agent prompt for a one-off check without migrating to Zag</strong></summary>
+
+Paste this into your coding agent from your Zig project.
+
+```text
+Use Zag to prove that my Zig functions read and write only within
+their permitted buffer ranges. Check the functions I name, or start
+with public functions that have documented bounds.
+
+Clone https://github.com/roninjin10/zag.git into a temporary directory
+outside my project and follow docs/one-off.md there. Import my actual
+Zig source with --zig-root. Keep my files and build unchanged.
+
+Run the checks once. Report each claim, caller assumptions, evidence
+and anything left unchecked. Don't claim whole-program safety.
+```
+
+[How the check works and what it covers](docs/one-off.md)
+
+</details>
+
 ## Which bytes can this function touch?
 
 This [Zig function](examples/pixel/src/channels.zig) swaps red and blue in

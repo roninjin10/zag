@@ -210,6 +210,35 @@ const data = @embedFile("data file.bin");
             self.assertFalse(candidate.exists())
             self.assertNotEqual(child.returncode, 0)
 
+    def test_one_off_bounds_guide(self):
+        # The target contains only ordinary Zig sources and an embedded asset.
+        app = self.tmp / "original project"
+        shutil.copytree(self.root / "src", app / "src")
+
+        def inputs():
+            return {p.relative_to(app).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+                    for p in app.rglob("*") if p.is_file()}
+
+        original = inputs()
+        guide = (ROOT / "docs/one-off.md").read_text()
+        driver = self.tmp / "Check.zag"
+        driver.write_text(guide.split("```zig\n", 1)[1].split("```", 1)[0])
+        policy = self.tmp / "Frame.zag"
+        shutil.copyfile(ROOT / "examples/guillotine/Frame.zag", policy)
+        check = (ZAG, "check", driver, "--zig-root", app, "--json")
+        result = json.loads(command(*check))
+        self.assertEqual(result["status"], "accepted")
+        self.assertEqual(result["receipt"]["goals"], ["Zag.Spec.copyAndFrame Zag.Subject.copy"])
+        self.assertEqual(result["receipt"]["forwarding"], {"copy": ["src.detail.bytes.transfer"]})
+        self.assertEqual(result["receipt"]["zig_inputs"], original)
+        self.assertEqual(inputs(), original)
+
+        # Both permissions now cover only the first byte, regardless of n.
+        policy.write_text(policy.read_text().replace("i.lt(n)", "i.lt(z.num(1))"))
+        rejected = json.loads(command(*check, fails="copyAndFrame: proof not established"))
+        self.assertEqual(rejected["status"], "failed")
+        self.assertEqual(inputs(), original)
+
     def test_external_root(self):
         # Neither the driver nor the proof library needs to be inside the project.
         outside = self.tmp / "proof project"
