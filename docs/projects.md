@@ -1,5 +1,11 @@
 # Verify existing Zig source
 
+For an ordinary Zig file with function exports, run
+`zag check app.zig --policy ownership` or supply an external policy for
+pointer inputs. The [ownership guide](ownership.md) explains the checks
+across direct calls. Use the driver below to prove loop properties or
+reach a `pub fn` that has no export.
+
 Start with [main.zag](../examples/project/main.zag) and
 [Budget.zag](../examples/project/Budget.zag). These can live outside the
 application. The example's [public module](../examples/project/src/packet.zig)
@@ -42,7 +48,7 @@ order, and return value exactly match, with no extra instructions.
 The receipt's `forwarding` field names the traversed bodies. The modeled
 blocks and fuel describe the final body. Call overhead and ABI behavior
 are outside the model. Inline functions may instead expose their bodies
-directly. Other calls remain unsupported. The checked object also contains
+directly. Other calls remain unsupported in the block interpreter. The checked object also contains
 ordinary application code outside the selected exports. Its presence
 does not extend the scope of a theorem.
 

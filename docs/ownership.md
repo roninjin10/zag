@@ -6,7 +6,44 @@ check selected compiled paths under a contract. **This is a subset of
 ownership and lifetime checking. A successful check does not give arbitrary
 Zig code the safety guarantees of safe Rust.**
 
-From a checkout with the [pinned tools](install.md#prerequisites-and-diagnosis) run
+## Check an ordinary Zig program
+
+From the Zag checkout with the [pinned tools](install.md#prerequisites-and-diagnosis) run
+
+```sh
+out=$(mktemp -d)
+./zag check examples/ownership/app.zig --policy ownership
+./zag build examples/ownership/app.zig --policy ownership --checked -o "$out/app"
+"$out/app"
+./zag check examples/ownership/library.zig --policy examples/ownership/Rules.zag
+```
+
+With an installed copy, run `zag init loans --example ownership` in a
+working directory. Substitute `zag` for `./zag` and `loans` for
+`examples/ownership` in the commands.
+
+Each check should accept two claims. The program exits silently with
+status zero. The checker applies the selected policy to every ordinary
+function export in this compilation, including exports never called by
+`main`. It refuses missing exports, unknown public linkage and unsupported
+code. Ordinary `pub fn` declarations are checked only when reached through
+these exports. Zig build scripts and other compilation units are out of scope.
+
+The built-in `ownership` policy requires entries without pointer inputs.
+[app.zig](../examples/ownership/app.zig) has scalar inputs and uses local
+storage. It checks borrowing but declares no consuming parameters.
+Move semantics require an explicit contract. To check a library that takes pointers, supply your own
+[Rules.zag](../examples/ownership/Rules.zag) outside the application.
+The module's `entry(flow)` returns one claim per export. The sample
+declares the two contracts and rejects any new export until you add its
+contract. You can write a different policy with the same interface.
+Review the policy itself before relying on the result.
+
+Use `--json` to inspect the policy, roots, path counts, functions and file
+digests in the receipt. With `build --checked` the executable is linked
+from the captured object after fresh replay. Use a new output path each time.
+
+## Check one function
 
 ```sh
 ./zag check examples/ownership/main.zag
@@ -91,7 +128,7 @@ are abstracted away. This includes infeasible paths and can reject correct
 programs. It handles pointer spills, pointer phi nodes, constant offsets
 and byte traffic. The ownership library accepts single-byte stack locals.
 Loops, recursion, indirect calls, allocator APIs, dynamic offsets and
-concurrency are outside this profile. The [byte loop proof](../examples/guillotine/README.md)
+concurrency are outside this profile. The [byte loop proof](../examples/policies/README.md)
 handles a different fragment. Capture stops at 1024 paths or 262144 steps.
 
 The decoder and [loan end calculation](../compiler/flow_view.py) are
@@ -99,4 +136,4 @@ trusted. The kernel checks the generated policy over those paths. This
 does not prove the extraction, source-level validity, absence of undefined
 arithmetic, pointer provenance, or optimized machine behavior. Inlining can
 remove call boundaries. An absent named move target is rejected. Review
-[the evidence boundary](evidence.md) before relying on any claim.
+[the evidence boundary](learn.md#what-a-check-covers) before relying on any claim.

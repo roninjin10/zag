@@ -48,8 +48,10 @@ EXAMPLES = {
     "copy": ("examples/policies", ("copy.zag", "Meter.zag")),
     "rollback": ("examples/policies", ("rollback.zag", "Arena.zag")),
     "batch": ("examples/policies", ("batch.zag", "Gas.zag")),
+    "ownership": ("examples/ownership", ("app.zig", "library.zig", "Rules.zag", "main.zag",
+                                          "publish.zag", "Freeze.zag", "src/operations.zig")),
 }
-GUIDES = ("learn", "authoring", "projects", "pixel", "install")
+GUIDES = ("learn", "authoring", "projects", "pixel", "ownership", "install")
 
 
 def _init(root, target, example):
@@ -70,6 +72,10 @@ def _init(root, target, example):
     print(f"Created {target} with " + ", ".join(names))
     if example != "fee":
         print(f"  {cli} run {entry}")
+    if example == "ownership":
+        print(f"  {cli} check {entry} --policy ownership")
+        print(f"Read the tutorial with {cli} guide ownership.")
+        return
     print(f"  {cli} check {entry}")
     if example == "counter":
         print("Try changing +% to -% in advance. Which command notices? See the project README.")

@@ -21,6 +21,7 @@ See [setup and recovery](install.md) or run `zag guide install`.
 | `zag run counter/main.zag` | Build and run with proofs erased |
 | `zag reflect counter/main.zag` | Print typed blocks for the proof program |
 | `zag check counter/main.zag` | Capture the program and replay the claims |
+| `zag check app.zig --policy ownership` | Check every compiled function export under the [ownership policy](ownership.md) |
 | `zag watch counter/main.zag` | Recheck edits, including imports, until Ctrl-C |
 | `zag build counter/main.zag --checked -o app` | Publish a fresh executable only after proof replay |
 | `zag guide authoring` | Look up expressions, proof steps and diagnostics |
@@ -153,6 +154,7 @@ branches, private slots, byte loads and stores and byte offsets. The model
 uses logical regions and natural offsets. It omits physical address overflow,
 full pointer provenance and general memory validity. Supply the intended
 preconditions, including initialized and disjoint regions where required.
+The [flow policy](ownership.md) separately handles direct, acyclic calls.
 Only the selected bodies must decode. General calls, floating point, atomics,
 volatile access, inline assembly, arbitrary generic instantiations and package
 build graphs are outside this profile. The proof API supports a fragment of

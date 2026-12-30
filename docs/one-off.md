@@ -1,4 +1,4 @@
-# Check buffer bounds without changing a Zig project
+# Check memory safety properties without changing a Zig project
 
 Paste the [README prompt](../README.md) into your coding agent. For a
 specific check, add a sentence like this one.
@@ -6,8 +6,8 @@ specific check, add a sentence like this one.
 > Check `transfer` in `src/packet.zig`. It may read only `src[0..n]` and
 > write only `dst[0..n]`. Assume the buffers are disjoint.
 
-The agent writes a temporary proof. Your project needs no Zag files,
-dependencies or build changes.
+The agent runs an existing policy or writes a temporary proof. Your
+project needs no Zag files, dependencies or build changes.
 
 ## Instructions for the agent
 
@@ -17,14 +17,39 @@ dependencies or build changes.
    `git rev-parse HEAD` and run `./zag doctor` to check the
    [prerequisites](install.md#prerequisites-and-diagnosis). The doctor's
    sample is independent of the requested proof.
-3. List the target functions. For each buffer, state the allowed reads,
-   writes and caller obligations. Use the requested contract or documented
-   API. If the bounds are unclear, ask. Deriving permissions from whatever
-   the function happens to access would make the check meaningless.
-4. Import the original module and forward arguments unchanged. Write a
-   Zag proof that the function completes under those rules for every input
-   in scope. Never substitute a copied function, weaken the contract or
-   count a sample run as proof.
+3. List the target functions. Record the API's rules for ownership, moves,
+   permitted accesses, lifetimes and caller obligations. Ask if a required
+   contract is unclear. Deriving permissions from whatever the function
+   happens to access would make the check meaningless.
+4. Select the checks below that cover the requested properties. For a
+   driver, import the original module and forward arguments unchanged.
+   Never substitute a copied function, weaken the contract or count a
+   sample run as proof.
+
+## Check ownership on a Zig file
+
+Run from the Zag checkout. To rehearse on the sample, set
+`project="$PWD/examples/ownership"`. Substitute your actual file name.
+
+```sh
+./zag check "$project/app.zig" --policy ownership --json
+```
+
+This checks every compiled function export and the direct calls it reaches,
+including both sides of branches. The default contract takes no pointer
+inputs at export boundaries. For pointer inputs, write an external policy
+with the documented lengths, moves and result lifetimes. For example, the
+[sample policy](../examples/ownership/Rules.zag) applies to this library.
+
+```sh
+./zag check "$project/library.zig" --policy examples/ownership/Rules.zag --json
+```
+
+For a `pub fn` without an export, use an external driver like
+[main.zag](../examples/ownership/main.zag) with `--zig-root "$project"`.
+See [ownership contracts and limitations](ownership.md). The flow policy
+does not handle loops or dynamic offsets. A separate loop proof can cover
+buffer accesses but provides no general ownership guarantee.
 
 ## Example for a forward byte copy
 
@@ -71,8 +96,10 @@ and arbitrary package build graphs are outside the [supported subset](projects.m
 ## Report each function
 
 - **Proved** requires a zero exit code, JSON `status` of `accepted` and the
-  intended claim in `claims`. Match `receipt.zig_inputs` to the SHA-256
-  digests of the original imported files. Check the wrapper and
+  intended claim in `claims`. Match `receipt.source` and `receipt.zig_inputs`
+  to the SHA-256 digests of the entry and original imported files. For
+  ownership, inspect `receipt.flows`, `receipt.libraries` and, when set,
+  `receipt.export_policy`. For a driver, check the wrapper and
   `receipt.forwarding` where present. Here `copy` forwards to
   `src.detail.bytes.transfer`. An inlined function may have no such entry.
 - **Unproved** means the proof failed or timed out. Include the diagnostic.

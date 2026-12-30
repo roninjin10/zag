@@ -146,6 +146,58 @@ export fn entry(x: *u8) void { other(x); }
         self.program(program)
         self.reject("offset outside region")
 
+    def test_plain_zig_application(self):
+        app = self.root / "standalone.zig"
+        app.write_bytes((ROOT / "examples/ownership/app.zig").read_bytes())
+        policy = ("--policy", "ownership")
+        gate = (ZAG, "build", app, *policy, "--checked", "--json")
+        plain = self.root / "plain"
+        program = self.root / "program"
+        result = json.loads(command(*gate, "-o", program))
+        self.assertEqual(result["receipt"]["export_policy"], "zag/Ownership")
+        self.assertEqual(set(result["receipt"]["flows"]), {"main", "compute"})
+        self.assertEqual(len(result["claims"]), 2)
+        self.assertEqual(command(program), "")
+        command(ZAG, "build", app, "-o", plain)
+        self.assertEqual(program.read_bytes(), plain.read_bytes())
+        command(ZAG, "build", app, *policy, "-o", self.obj, fails="build --checked")
+        command(ZAG, "check", app, fails="requires --policy")
+        # Even a separate entry never called by main is part of the gate.
+        app.write_text(app.read_text() + """
+export fn another() void {
+    var x: u8 = 5;
+    assign(&x, &x);
+}
+""")
+        failed = command(*gate, "-o", self.obj, "--record", self.log, fails="flow_another")
+        self.assertIn("exclusive loan", json.loads(failed)["error"])
+        self.assertFalse(self.obj.exists() or self.log.exists())
+        app.write_text("pub fn nothing() void {}\n")
+        command(ZAG, "check", app, *policy, fails="no exported functions")
+
+    def test_consumer_policy(self):
+        sample = ROOT / "examples/ownership"
+        app = self.root / "project"
+        app.mkdir()
+        source = app / "library.zig"
+        source.write_bytes((sample / "library.zig").read_bytes())
+        shutil.copytree(sample / "src", app / "src")
+        rules = self.root / "Rules.zag"
+        rules.write_bytes((sample / "Rules.zag").read_bytes())
+        original = {p: p.read_bytes() for p in app.rglob("*") if p.is_file()}
+        opts = (source, "--policy", rules)
+        result = json.loads(command(ZAG, "check", *opts, "--json", "--record", self.log))
+        self.assertEqual(set(result["receipt"]["flows"]), {"update", "select"})
+        self.assertIn("Rules.zag", result["receipt"]["libraries"])
+        self.assertIn("flow_update", command(ZAG, "reflect", *opts))
+        rules.write_text(rules.read_text().replace(".returns = 0,", ""))
+        command(ZAG, "check", *opts, "--against", self.log, fails="stale receipt")
+        command(ZAG, "check", *opts, fails="matching returns parameter")
+        command(ZAG, "check", source, "--policy", "ownership", fails="missing or empty input region")
+        self.assertEqual({p: p.read_bytes() for p in app.rglob("*") if p.is_file()}, original)
+        source.write_text(source.read_text() + "\nexport fn extra() void {}\n")
+        command(ZAG, "check", *opts, fails="missing ownership contract for flow_extra")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

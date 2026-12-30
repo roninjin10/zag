@@ -83,3 +83,31 @@ def describe_flow(key, raw):
     for i, e in enumerate(events, 1):
         definition += f"\n-- event {key} {i} {e.fn} frame {e.frame} {e.tag} handle {e.src or e.dst} index {e.index}"
     return definition, f"pub const {key}: z.Flow = {binding};"
+
+
+def driver(ir, policy):
+    """Generate proof-only code for every exported entry in this compilation.
+
+    Restrict the entire public surface to ordinary Zig export aliases. Unknown
+    linkage must stop the gate instead of silently excluding an entry point.
+    """
+    roots = []
+    for line in ir.splitlines():
+        if line.startswith("define "):
+            require(line.startswith("define private "), "policy: unsupported public definition")
+        elif line.startswith("@"):
+            if re.match(r'^@[^ ]+ = private ', line):
+                continue
+            m = re.fullmatch(r"@([A-Za-z][A-Za-z0-9_]*) = alias [^,()]+ \(.*\), ptr @[A-Za-z0-9_.$-]+", line)
+            require(m, f"policy: unsupported export or global: {line[:100]}")
+            roots.append(m[1])
+    require(roots, "policy: no exported functions. Use a .zag driver for a pub fn.")
+    require(len(set(roots)) == len(roots), "policy: duplicate export")
+    require(re.fullmatch(r"zag/Ownership|[A-Za-z][A-Za-z0-9_]*\.zag", policy),
+            "policy: use a simple filename such as Rules.zag")
+    subjects = ", ".join(f"@flow({k})" for k in roots)
+    claims = ",\n".join(f"    rules.entry(code.flow_{k})" for k in roots)
+    text = (f'proof comptime ({subjects}) {{\n'
+            f'const rules = @import("{policy}");\n'
+            'return &.{\n' + claims + ',\n};\n}\n')
+    return text.encode().splitlines(keepends=True)

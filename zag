@@ -137,15 +137,23 @@ def verify(opts, work, source, original, proof, zig, started, root, files):
     ir = (work / "unit.ll").read_bytes()
     core = (LIB / "Core.lean").read_text() + (LIB / "Exec.lean").read_text()
     spans = []
+    library_root = source.parent
+    if opts.policy:
+        from compiler.flow_view import driver
+        library_root, module, snapshot = opts.policy
+        proof = driver(ir.decode(), module)
     if proof and proof[0].startswith(b"proof comptime"):
         api = (LIB / "proof.zig").read_bytes()
         libraries, goals, air, script, spans = translate(
-            zig, work, source, proof, ir.decode(), obj, core, api, getattr(opts, "timeout", 90), trace, flows)
+            zig, work, source, proof, ir.decode(), obj, core, api, getattr(opts, "timeout", 90),
+            trace, flows, library_root)
+        if opts.policy:
+            require(libraries.get(module) == snapshot, "stale: policy changed during compilation")
     else:
         libraries, subjects, goals, air = claims(proof, source.parent, ir.decode(), obj, work, trace)
         script = assemble(core, libraries, subjects, goals)
     if opts.command == "reflect":
-        project.validate(work, source, original, root, files, libraries)
+        project.validate(work, source, original, root, files, libraries, library_root)
         require((work / "runtime/unit.zig").read_bytes() == split_source(original)[0]
                 and (work / "unit.o").read_bytes() == obj and (work / "unit.ll").read_bytes() == ir,
                 "capture changed during reflection")
@@ -199,6 +207,8 @@ def verify(opts, work, source, original, proof, zig, started, root, files):
     }
     if flows:
         record["flows"] = flows
+        if opts.policy:
+            record["export_policy"] = module
         for name in ("flow.py", "flow_view.py"):
             record["decoder"][name] = sha((ROOT / "compiler" / name).read_bytes())
     if spans:
@@ -250,7 +260,7 @@ def verify(opts, work, source, original, proof, zig, started, root, files):
         require(api == (LIB / "proof.zig").read_bytes()
                 and all((work / k).read_bytes() == v for k, v in phase.items()),
                 "stale: comptime inputs or outputs changed")
-    project.validate(work, source, original, root, files, libraries)
+    project.validate(work, source, original, root, files, libraries, library_root)
     require((LIB / "Core.lean").read_text() + (LIB / "Exec.lean").read_text() == core
             and (LIB / "Replay.lean").read_bytes() == checker, "stale: proof runtime changed")
     require((work / "unit.o").read_bytes() == obj and (work / "unit.ll").read_bytes() == ir
@@ -343,7 +353,7 @@ def main():
                             ("watch", "recheck on edits and cancel stale checks"),
                             ("check", "capture, elaborate and replay all requested claims")]:
         p = sub.add_parser(name, help=help_text)
-        p.add_argument("file", type=Path, metavar="FILE.zag", nargs="+" if name == "check" else None)
+        p.add_argument("file", type=Path, metavar="FILE", nargs="+" if name == "check" else None)
         p.add_argument("--zig-root", type=Path, metavar="DIR",
                        help="resolve runtime imports relative to DIR (default: driver's folder)")
         if name == "reflect":
@@ -358,18 +368,37 @@ def main():
         if name == "check":
             p.add_argument("--emit-object", type=Path, metavar="NEW.o",
                            help="publish the captured object after successful replay only")
+        if name in ("check", "build", "reflect"):
+            p.add_argument("--policy", metavar="ownership|Rules.zag",
+                           help="select every compiled export of a .zig file for this flow policy")
         if name in ("check", "build"):
             p.add_argument("--json", action="store_true", help="emit machine-readable check results")
             p.add_argument("--record", type=Path, help="create a new JSON receipt after replay")
             p.add_argument("--against", type=Path, help="require a matching receipt and recheck")
             p.add_argument("--timeout", type=float, default=90, help="seconds per proof phase")
     opts = parser.parse_args()
+    opts.policy = getattr(opts, "policy", None)
     if opts.command == "check":
         if len(opts.file) > 1:
+            require(opts.policy is None, "--policy requires one .zig file")
             return check_many(opts, Path(__file__).resolve())
         opts.file = opts.file[0]
     source = opts.file.resolve()
-    require(source.suffix == ".zag", "expected a .zag file")
+    if opts.policy is not None:
+        require(source.suffix == ".zig" and opts.policy, "--policy expects a .zig input and a policy")
+        require(opts.command != "build" or opts.checked, "use build --checked with --policy")
+        require(not getattr(opts, "session", False), "policy checks require a fresh replay")
+        if opts.policy == "ownership":
+            opts.policy = (LIB, "zag/Ownership", project.BUNDLED["zag/Ownership"].read_bytes())
+        else:
+            path = Path(opts.policy).resolve()
+            require(path.suffix == ".zag" and path.is_file(), "expected a policy file such as Rules.zag")
+            opts.policy = (path.parent, path.name, path.read_bytes())
+    elif source.suffix == ".zig":
+        require(opts.command in ("run", "build") and not getattr(opts, "checked", False),
+                "checking plain Zig requires --policy ownership or --policy Rules.zag")
+    else:
+        require(source.suffix == ".zag", "expected a .zag file")
     root = project.source_root(source, opts.zig_root or os.environ.get("ZAG_WATCH_ZIG_ROOT"))
     if opts.command == "watch":
         if opts.zig_root:
@@ -396,9 +425,10 @@ def main():
         require(opts.timeout > 0, "timeout must be positive")
     original = source.read_bytes()
     runtime, proof = split_source(original)
+    require(source.suffix != ".zig" or not proof, "inline proofs require a .zag file")
     checking = gate or opts.command == "reflect"
     if checking:
-        require(proof, f"{source.name}: no proof declarations. Add a proof comptime block.")
+        require(proof or opts.policy, f"{source.name}: no proof declarations. Add a proof comptime block.")
     files = project.runtime_sources(source, runtime, root)
     zig = tool("zig")
     with tempfile.TemporaryDirectory(prefix="zag-") as tmp:

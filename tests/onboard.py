@@ -185,7 +185,7 @@ class Onboarding(unittest.TestCase):
         self.command(launcher, "init", "missing", "--example", "typo", fail="unknown example")
         self.assertFalse((self.work / "missing").exists())
         self.command(launcher, "guide", "typo", fail="usage:")
-        for topic in ("learn", "authoring", "projects", "pixel", "install"):
+        for topic in ("learn", "authoring", "projects", "pixel", "ownership", "install"):
             path = Path(self.command(launcher, "guide", topic, "--path").strip())
             self.assertTrue(path.is_relative_to(home / "tools"))
             self.assertEqual(self.command(launcher, "guide", topic), path.read_text())
@@ -194,6 +194,12 @@ class Onboarding(unittest.TestCase):
         blocks = re.findall(r"```sh\n(.*?)```", walkthrough, re.S)
         self.assertEqual(len(blocks), 5)
         env["PATH"] = str(launcher.parent) + os.pathsep + env["PATH"]
+        sample = self.command(launcher, "init", "loans", "--example", "ownership")
+        self.assertIn("check loans/app.zig --policy ownership", sample)
+        self.assertIn("kernel replay accepted 2",
+                      self.command(launcher, "check", "loans/app.zig", "--policy", "ownership"))
+        self.assertIn("kernel replay accepted 2",
+                      self.command(launcher, "check", "loans/library.zig", "--policy", "loans/Rules.zag"))
         results = [self.command("/bin/sh", "-ec", block, env=env) for block in blocks]
         self.assertIn(MESSAGE, results[0])
         self.assertIn("Packet copied.", results[1])

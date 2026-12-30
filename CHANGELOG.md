@@ -32,3 +32,8 @@ Added [cross-function ownership and lifetime checks](docs/ownership.md).
 The new `@flow` subject follows acyclic direct calls and branches.
 `zag/Ownership` and custom Zag policies run against all captured paths.
 Regenerate receipts after updating the proof library and checker.
+
+Run `zag check app.zig --policy ownership` or supply a separate Zag policy
+to check every compiled function export. The same policy gates
+`zag build --checked`. Try `zag init loans --example ownership` and
+`zag guide ownership`. Existing Zig projects need no changes.

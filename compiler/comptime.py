@@ -33,7 +33,9 @@ def plan_section(obj):
     return json.loads(found[0])
 
 
-def translate(zig, work, source, lines, ir, obj, core, api, timeout, trace=None, flows=None):
+def translate(zig, work, source, lines, ir, obj, core, api, timeout, trace=None, flows=None,
+              library_root=None):
+    library_root = library_root or source.parent
     header = HEADER.fullmatch(lines[0].decode().strip())
     require(header, f"{source.name}: expected proof comptime (exportName) {{")
     subjects, libraries, air, desc = {}, {}, {}, []
@@ -84,8 +86,8 @@ def translate(zig, work, source, lines, ir, obj, core, api, timeout, trace=None,
                 else:
                     require(ref.name.endswith(".zag"),
                             f"{ref.where}: expected a .zag library or @import(\"zag/ByteLoop\")")
-                    path = local(source.parent, parent, ref)
-                    lib = str(path.relative_to(source.parent))
+                    path = local(library_root, parent, ref)
+                    lib = str(path.relative_to(library_root))
                 file = modules.setdefault(lib, f"module_{len(modules)}.zig")
                 if lib not in libraries:
                     libraries[lib] = read(path, ref)
@@ -103,7 +105,7 @@ const plan = blk: { @setEvalBranchQuota(5000000); break :blk z.encode(goals()); 
 export const zag_plan: [plan.len]u8 linksection("__DATA,__zag") = plan[0..plan.len].*;
 """
     start = runtime.count(b"\n")
-    body = imports(b"".join(lines[1:]).decode(), source.parent, source.name, start + 1)
+    body = imports(b"".join(lines[1:]).decode(), library_root, source.name, start + 1)
     (work / "check.zig").write_text("\n"*start + prologue + body + suffix)
     proc = subprocess.run([zig,"build-obj","check.zig","-OReleaseFast","-fllvm","-fstrip"],
                           cwd=work, capture_output=True, text=True, timeout=timeout)

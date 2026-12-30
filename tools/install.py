@@ -17,7 +17,7 @@ REVISION = r"[0-9a-f]{40}"
 PAYLOAD = ("zag", ".zigversion", "lean-toolchain", "compiler", "lib", "templates",
            "tools/install.py", "docs/install.md", "docs/learn.md", "docs/authoring.md",
            "docs/projects.md", "docs/pixel.md", "examples/pixel", "examples/project", "examples/fee", "examples/policies",
-           "examples/start.zag")
+           "docs/ownership.md", "examples/ownership", "examples/start.zag")
 LAUNCHER = """#!/bin/sh
 set -eu
 here=$(/bin/realpath "$0")

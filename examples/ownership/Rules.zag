@@ -1,0 +1,25 @@
+const z = @import("zag");
+const Ownership = @import("zag/Ownership");
+const std = @import("std");
+
+pub fn entry(comptime flow: z.Flow) z.Claim {
+    if (std.mem.eql(u8, flow.name, "flow_update")) {
+        return Ownership.named(flow.name, flow, .{
+            .regions = &.{
+                .{ .index = 0, .bytes = 1, .owned = true },
+                .{ .index = 1, .bytes = 1 },
+            },
+            .moves = &.{
+                .{ .function = "src.operations.update", .index = 0 },
+                .{ .function = "src.operations.finish", .index = 0 },
+            },
+        });
+    }
+    if (std.mem.eql(u8, flow.name, "flow_select")) {
+        return Ownership.named(flow.name, flow, .{
+            .regions = &.{.{ .index = 0, .bytes = 1 }},
+            .returns = 0,
+        });
+    }
+    @compileError("missing ownership contract for " ++ flow.name);
+}

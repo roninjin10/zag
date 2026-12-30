@@ -99,7 +99,7 @@ def stage(work, runtime, files):
         path.write_bytes(data)
 
 
-def validate(work, source, original, root, files, libraries):
+def validate(work, source, original, root, files, libraries, library_root=None):
     require(source.read_bytes() == original, f"stale: input changed during verification: {source.name}")
     for key, data in files.items():
         path = root / key
@@ -107,7 +107,7 @@ def validate(work, source, original, root, files, libraries):
                 (work / "runtime" / key).read_bytes() == data,
                 f"stale: input changed during verification: {key}")
     for key, data in libraries.items():
-        path = BUNDLED.get(key, source.parent / key)
+        path = BUNDLED.get(key, (library_root or source.parent) / key)
         require(path.resolve() == path and path.is_file() and path.read_bytes() == data,
                 f"stale: input changed during verification: {key}")
 

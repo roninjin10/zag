@@ -207,3 +207,9 @@ pub fn named(comptime label: []const u8, comptime flow: z.Flow, comptime contrac
     const policy = Policy{ .flow = flow, .contract = contract };
     return z.claim(@src(), label, z.walk(flow, policy).eq(zero), z.walkProof(Fault));
 }
+
+/// An application entry with no pointer premises. For an exported library
+/// with buffer inputs, provide a policy file defining entry(flow) instead.
+pub fn entry(comptime flow: z.Flow) z.Claim {
+    return named(flow.name, flow, .{ .regions = &.{} });
+}
