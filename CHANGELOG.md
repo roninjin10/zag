@@ -25,3 +25,5 @@ Added `zag init PATH`, `zag doctor [--air]`, `zag version` and a private [offlin
 Added [offline guides](docs/learn.md), `zag guide`, five more `zag init --example` projects and reproducible preview ZIPs. Moved the worked fee proof to [examples/fee](examples/fee). The optional `doctor --air` probe now submits and checks an explicit claim about the captured addition.
 
 Human-readable `zag reflect` output now ends with a newline. Ordinary and checked builds use identical linker arguments to keep the executable UUID and ad hoc signature consistent on the tested Apple toolchain. The preview setup sheet includes prerequisite version checks. Regenerate old development receipts after upgrading.
+
+Added `zag init pixels --example pixel` and [the offline heap tutorial](docs/pixel.md). Two ordinary Zig functions share a model with configurable access rules, four-channel views and a proof about every address. Diagnostics now distinguish completion, observed results and direct heap equality.

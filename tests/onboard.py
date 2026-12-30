@@ -185,14 +185,14 @@ class Onboarding(unittest.TestCase):
         self.command(launcher, "init", "missing", "--example", "typo", fail="unknown example")
         self.assertFalse((self.work / "missing").exists())
         self.command(launcher, "guide", "typo", fail="usage:")
-        for topic in ("learn", "authoring", "projects", "install"):
+        for topic in ("learn", "authoring", "projects", "pixel", "install"):
             path = Path(self.command(launcher, "guide", topic, "--path").strip())
             self.assertTrue(path.is_relative_to(home / "tools"))
             self.assertEqual(self.command(launcher, "guide", topic), path.read_text())
         # Run the exact public example commands after removing all source trees.
         walkthrough = self.command(launcher, "guide")
         blocks = re.findall(r"```sh\n(.*?)```", walkthrough, re.S)
-        self.assertEqual(len(blocks), 4)
+        self.assertEqual(len(blocks), 5)
         env["PATH"] = str(launcher.parent) + os.pathsep + env["PATH"]
         results = [self.command("/bin/sh", "-ec", block, env=env) for block in blocks]
         self.assertIn(MESSAGE, results[0])
@@ -200,6 +200,8 @@ class Onboarding(unittest.TestCase):
         self.assertIn("kernel replay accepted 2", results[2])
         self.assertIn("3 drivers · accepted", results[3])
         self.assertIn("Same final arena.", results[3])
+        self.assertIn("2 drivers · accepted", results[4])
+        self.assertIn("Grey pixel preserved.", results[4])
         fee = self.work / "charges/Fee.zag"
         fee.write_text(fee.read_text().replace('z.use("double", .{rate})', "z.refl"))
         self.command(launcher, "check", "charges/touch.zag", fail="price: proof not established")

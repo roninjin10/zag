@@ -119,6 +119,13 @@ STAGES = {
 }
 
 
+REFL_HINTS = {
+    "completion": "z.refl could not establish successful completion. Check read.allow, write.allow, block fuel and the return kind. This observation ignores result data.",
+    "observed": "z.refl could not establish the observed result. Check that the run completes, then compare each selected value with the expected value from the original inputs.",
+    "heap": "z.refl compares the entire final state, including the heap. Even a redundant store can require a pointwise proof. Check access guards and fuel. If only selected outputs matter, use observeVoid to state that narrower claim.",
+}
+
+
 def diagnose(output, spans, script):
     """Map proof failures to the author-facing claim and induction phase."""
     errors = {}
@@ -134,7 +141,7 @@ def diagnose(output, spans, script):
         if stage in STAGES:
             hint = STAGES[stage]
         elif "rfl" in reason:
-            hint = "z.refl could not equate both sides. Check the captured operation and expected result, or rewrite with a lemma."
+            hint = REFL_HINTS.get(stage, "z.refl could not equate both sides. Check the captured operation and expected result, or rewrite with a lemma.")
         elif "omega" in reason:
             hint = "z.linear needs more arithmetic facts. Check the bounds and hypotheses introduced by z.intro."
         elif "unsolved goals" in reason:

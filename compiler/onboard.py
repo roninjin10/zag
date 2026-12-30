@@ -43,12 +43,13 @@ EXAMPLES = {
     "counter": ("templates/starter", ("main.zag", "Counter.zag", "README.md")),
     "packet": ("examples/project", ("main.zag", "Budget.zag", "src/packet.zig",
                                     "src/detail/bytes.zig", "src/label.txt")),
+    "pixel": ("examples/pixel", ("swap.zag", "rotate.zag", "Pixel.zag", "pixel.zig", "src/channels.zig")),
     "fee": ("examples/fee", ("touch.zag", "Fee.zag")),
     "copy": ("examples/policies", ("copy.zag", "Meter.zag")),
     "rollback": ("examples/policies", ("rollback.zag", "Arena.zag")),
     "batch": ("examples/policies", ("batch.zag", "Gas.zag")),
 }
-GUIDES = ("learn", "authoring", "projects", "install")
+GUIDES = ("learn", "authoring", "projects", "pixel", "install")
 
 
 def _init(root, target, example):
@@ -72,6 +73,9 @@ def _init(root, target, example):
     print(f"  {cli} check {entry}")
     if example == "counter":
         print("Try changing +% to -% in advance. Which command notices? See the project README.")
+    elif example == "pixel":
+        print(f"Check both drivers with {cli} check {entry} {shlex.quote(str(target / 'rotate.zag'))}")
+        print(f"Read the tutorial with {cli} guide pixel.")
     else:
         print(f"Read the walkthrough with {cli} guide.")
 

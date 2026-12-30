@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 REVISION = r"[0-9a-f]{40}"
 PAYLOAD = ("zag", ".zigversion", "lean-toolchain", "compiler", "lib", "templates",
            "tools/install.py", "docs/install.md", "docs/learn.md", "docs/authoring.md",
-           "docs/projects.md", "examples/project", "examples/fee", "examples/policies",
+           "docs/projects.md", "docs/pixel.md", "examples/pixel", "examples/project", "examples/fee", "examples/policies",
            "examples/start.zag")
 LAUNCHER = """#!/bin/sh
 set -eu

@@ -129,6 +129,17 @@ It can fail when a guard needs reasoning beyond rewriting. Quantified
 invariants are left for the author's proof. The rule does not discover
 loop invariants or handle arbitrary recursion.
 
+## Working with heaps
+
+The [pixel walkthrough](pixel.md) compares a four-channel view with a
+pointwise proof about every heap address. If `z.refl` fails on a heap,
+check successful completion separately using `observeVoid(.{})`. Compare
+specific values with a named struct of `z.Nat` fields. A struct literal
+with inferred comptime fields can accidentally require identical expressions
+when constructing the expected result. Use an explicit type as in
+[Pixel.zag](../examples/pixel/Pixel.zag). If preservation outside the
+observed cells matters, quantify over an arbitrary index.
+
 ## What can I reflect?
 
 * `proof comptime (f)` supplies `code.f: z.Code` with `params`, `result` and

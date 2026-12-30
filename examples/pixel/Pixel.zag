@@ -1,0 +1,81 @@
+const z = @import("zag");
+const Pixel = @This();
+const n = z.num;
+const mem = z.heap("mem");
+
+access: enum { pixel, red_blue },
+pub const Observation = enum { channels, whole_heap, every_cell };
+
+// Edit these independently. The rotation keeps its own policy.
+pub const swap = Pixel{ .access = .pixel };
+pub const swap_view: Observation = .channels;
+
+pub const State = struct { bytes: z.Heap };
+
+fn valid(self: Pixel, base: z.Nat, i: z.Nat) z.Prop {
+    const allowed = switch (self.access) {
+        .pixel => i.lt(n(4)),
+        .red_blue => i.eq(n(0)).either(i.eq(n(2))),
+    };
+    return base.eq(n(0)).both(allowed);
+}
+
+pub fn read(self: Pixel, s: State, base: z.Nat, i: z.Nat) z.Read(State) {
+    return .{ .allow = self.valid(base, i), .value = s.bytes.get(i), .state = s };
+}
+
+pub fn write(self: Pixel, s: State, base: z.Nat, i: z.Nat, v: z.Nat) z.Write(State) {
+    return .{ .allow = self.valid(base, i), .state = .{ .bytes = s.bytes.set(i, v) } };
+}
+
+fn run(comptime self: Pixel, comptime code: z.Code) z.Result(State) {
+    return z.run(code, self, n(1), .{z.buf(n(0), n(0))}, .{ .bytes = mem });
+}
+
+// Forget the result data. A denied request still faults and cannot finish.
+pub fn completes(comptime self: Pixel, comptime code: z.Code) z.Prop {
+    const completed = self.run(code).observeVoid(.{});
+    return z.all(.{mem}, completed.finishes(.{}));
+}
+
+const Channels = struct { first: z.Nat, second: z.Nat, third: z.Nat, fourth: z.Nat };
+fn channels(bytes: z.Heap) Channels {
+    return .{ .first = bytes.get(n(0)), .second = bytes.get(n(1)),
+              .third = bytes.get(n(2)), .fourth = bytes.get(n(3)) };
+}
+
+pub fn permuted(comptime self: Pixel, comptime code: z.Code,
+    comptime order: [4]u8, comptime view: Observation) z.Prop {
+    // Build the specification from the original, never partially updated, heap.
+    var expected = mem;
+    var used: [4]bool = @splat(false);
+    for (order, 0..) |from, to| {
+        if (from >= 4 or used[from]) @compileError("expected a permutation of channels 0 to 3");
+        used[from] = true;
+        if (to != from) expected = expected.set(n(to), mem.get(n(from)));
+    }
+    const result = self.run(code);
+    const post = switch (view) {
+        .every_cell => {
+            const i = z.nat("i");
+            const Cell = struct { value: z.Nat };
+            const cell = result.observeVoid(Cell{ .value = z.after(State).bytes.get(i) });
+            return z.all(.{ mem, i }, cell.finishes(.{ .value = expected.get(i) }));
+        },
+        .whole_heap => result.finishes(.{ .bytes = expected }),
+        .channels => result.observeVoid(channels(z.after(State).bytes)).finishes(channels(expected)),
+    };
+    return z.all(.{mem}, post);
+}
+
+pub fn prove() z.Proof {
+    return z.seq(.{ z.intro(.{"mem"}), z.refl });
+}
+
+pub fn proveSwap() z.Proof {
+    if (swap_view != .every_cell) return prove();
+    // Split off 0, 1, 2 and 3. The last branch keeps an arbitrary index k+4.
+    var cells = z.refl;
+    for (0..4) |_| cells = z.natCases("i", z.refl, cells);
+    return z.seq(.{ z.intro(.{ "mem", "i" }), cells });
+}

@@ -55,7 +55,7 @@ turns still land on zero, so the example passes. Run
 `zag check "$out/counter/main.zag"`. The claim about **every** pair of
 inputs now fails. Restore `+%` and check again.
 
-Run `zag guide` for the [offline walkthrough](docs/learn.md), `zag guide authoring` for the proof API or `zag guide projects` to attach a driver to a Zig tree. The installer keeps the guides and all six example projects with the selected revision. Try `zag init "$out/packet" --example packet` to work with nested Zig imports.
+Run `zag guide` for the [offline walkthrough](docs/learn.md), `zag guide authoring` for the proof API or `zag guide projects` to attach a driver to a Zig tree. The installer keeps the guides and all seven example projects with the selected revision. Try `zag init "$out/packet" --example packet` to work with nested Zig imports.
 
 The commands below use the checkout directly. For a quick first look,
 `./zag run examples/start.zag` prints `Hello, Zag!` and
@@ -83,6 +83,18 @@ The optional checked build compiles the runtime once, replays the proof,
 links that object privately and publishes only to a new path. Ordinary
 `build` and `run` erase proofs. See [the project guide](docs/projects.md)
 and [an attached driver for unmodified Guillotine source](examples/guillotine/README.md).
+
+## Check a transformation on every pixel
+
+```sh
+./zag init "$out/pixels" --example pixel
+./zag check "$out/pixels/swap.zag" "$out/pixels/rotate.zag"
+```
+
+The [pixel walkthrough](docs/pixel.md) shows how to prove a permutation
+on a symbolic heap. Check just four channels or prove the frame at every
+address. Tighten the access policy and see why writing alpha back unchanged
+can still be rejected. Read it offline with `zag guide pixel`.
 
 ## Write a policy
 
@@ -134,6 +146,7 @@ Stock Zag uses Zig's unoptimized LLVM output. The [optional instrumented compile
 ```sh
 python3 tests/onboard.py
 python3 tests/project.py
+python3 tests/pixel.py
 python3 tests/session.py
 python3 tests/comptime.py
 python3 tests/policies.py

@@ -124,6 +124,19 @@ orders restore the same graph. Only one keeps the root live throughout.
 [Gas](../examples/policies/Gas.zag) observes equal committed results, then
 distinguishes two discarded frames. [Explore the three policies](../examples/policies/README.md).
 
+## 5. Prove an in-place pixel conversion
+
+```sh
+zag init pixels --example pixel
+zag check pixels/swap.zag pixels/rotate.zag
+zag run pixels/swap.zag
+```
+
+Expect two claims for the swap, one for the rotation and `Grey pixel preserved.`.
+Read [the pixel tutorial](pixel.md) or run `zag guide pixel`. It shows how a
+wrong swap can pass this sample, how to forbid an unnecessary access, and how
+to prove that every address outside the four channels stays unchanged.
+
 ## What a check covers
 
 The checker verifies the requested statements about selected exports under

@@ -62,7 +62,8 @@ Checked builds require fresh output paths.
 Use `zag guide` or open [the walkthrough](zag/docs/learn.md). Start in a
 fresh working directory for its examples. Use the same shell so that
 `zag` stays on PATH. Try `zag init packet --example packet` followed by
-`zag check packet/main.zag`. The [projects guide](zag/docs/projects.md)
+`zag check packet/main.zag`. Try `zag guide pixel` for a [worked heap proof](zag/docs/pixel.md).
+The [projects guide](zag/docs/projects.md)
 shows how to attach proofs to ordinary Zig without changing the module.
 The [author guide](zag/docs/authoring.md) covers the API. The
 [installation guide](zag/docs/install.md) explains upgrade and removal.

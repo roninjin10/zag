@@ -34,6 +34,20 @@ def indent(s):
     return "\n".join("  " + part for part in s.splitlines())
 
 
+def completion_hint(term):
+    """Tag the observation for diagnostics without interpreting the program."""
+    while isinstance(term, list) and len(term) == 3 and term[0] == "all":
+        term = term[2]
+    match term:
+        case ["finish", ["observeVoid", _, []], []]:
+            return "completion"
+        case ["finish", ["observeVoid", _, _], _]:
+            return "observed"
+        case ["finish", ["run", _, [kinds, *_], *_], _] if "heap" in kinds:
+            return "heap"
+    return None
+
+
 class Lower:
     def __init__(self, subjects):
         self.subjects = subjects
@@ -304,6 +318,8 @@ apply _walk {n} 0 (Nat.zero_add _)
                 pf = self.proof(proof)
             except ValueError as exc:
                 raise ValueError(where + ": " + str(exc)) from exc
+            if hint := completion_hint(term):
+                pf = "-- zag." + hint + "\n" + pf
             theorem = "Zag.checked" + str(len(goals))
             spans.append((sum(part.count("\n")+1 for part in out)+1, where))
             out += [f"def {predicate} {args} : Prop := {statement}",

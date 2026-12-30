@@ -1,0 +1,13 @@
+const pixel = @import("pixel.zig");
+
+export fn moveAlpha(p: [*]u8) void {
+    pixel.argbToRgba(p);
+}
+
+proof comptime (moveAlpha) {
+    const Pixel = @import("Pixel.zag");
+    const model = Pixel{ .access = .pixel };
+    return &.{
+        z.claim(@src(), "MoveAlphaLast", model.permuted(code.moveAlpha, .{ 1, 2, 3, 0 }, .whole_heap), Pixel.prove()),
+    };
+}
