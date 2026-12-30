@@ -1,0 +1,24 @@
+// The native function. +% wraps instead of trapping on overflow.
+export fn advance(position: u32, distance: u32) u32 {
+    return position +% distance;
+}
+
+extern "c" fn puts(s: [*:0]const u8) c_int;
+export fn main() c_int {
+    // A half turn from the halfway mark wraps to the start.
+    const half: u32 = 1 << 31;
+    if (advance(half, half) != 0) return 1;
+    _ = puts("Two half turns landed on zero.");
+    return 0;
+}
+
+// This block runs only at check time. code.advance comes from the compilation
+// of the function above. The claim covers every pair of u32 inputs.
+proof comptime (advance) {
+    const Counter = @import("Counter.zag");
+    return &.{
+        z.claim(@src(), "WrapsForward", Counter.wraps(code.advance, 32),
+            // Introduce the two inputs and their bounds, then reduce both sides.
+            z.seq(.{ z.intro(.{ "x", "step", "hx", "hs" }), z.refl })),
+    };
+}

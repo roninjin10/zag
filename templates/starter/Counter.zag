@@ -1,0 +1,14 @@
+// A proof library. Import it from any proof block next to this file.
+const z = @import("zag");
+
+// Specify a wrapping counter using mathematical naturals. The captured
+// function must return the sum modulo 2^bits for all in-range inputs.
+pub fn wraps(counter: z.Code, comptime bits: u8) z.Prop {
+    const x = z.nat("x");
+    const step = z.nat("step");
+    const limit = z.num(1 << bits);
+    const result = z.pure(counter, .{ z.word(x), z.word(step) });
+    const expected = x.add(step).mod(limit);
+    return z.all(.{ x, step }, x.lt(limit).implies(step.lt(limit).implies(
+        result.returns(expected, .{}))));
+}
