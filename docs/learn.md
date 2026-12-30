@@ -160,6 +160,9 @@ logic, including natural arithmetic, heaps, quantifiers and induction.
 
 ## Private preview notices
 
+The source repository is public.
+The following notices concern the offline preview package.
+
 Keep this development preview within its approved audience. No public
 distribution license is granted here. The package includes Zag code,
 its checker, examples and instructions. Zig, Lean, Python and Apple tools

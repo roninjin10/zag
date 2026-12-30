@@ -6,12 +6,14 @@ Check with `python3 --version` and `cc --version`. Only build trusted code.
 The installer uses your chosen Python, writes under the selected prefix
 and leaves your profile, machine settings and projects alone. No sudo.
 
-## From a clean private checkout
+## From the public repository
 
-With Git access to this repository, select the commit you want. From the
-checkout root run
+Clone Zag over HTTPS without a GitHub account or SSH key. If you already
+have a clean checkout, start with the installer command in its root.
 
 ```sh
+git clone https://github.com/roninjin10/zag.git
+cd zag
 python3 tools/install.py
 "$HOME/.local/bin/zag" version
 "$HOME/.local/bin/zag" doctor
@@ -83,8 +85,8 @@ Run `zag guide` for [the walkthrough](learn.md), `zag guide authoring` for
 [proof combinators](authoring.md) and `zag guide projects` for [working
 with existing Zig](projects.md). Use `zag guide --path` to locate the
 installed Markdown and source links. Try `zag init packet --example packet`,
-then `zag check packet/main.zag`. All the example projects in the walkthrough
-work with stock Zig, without access to the private repository.
+then `zag check packet/main.zag`. Once installed, all the example projects
+in the walkthrough work offline with stock Zig.
 
 ## Private offline handoff
 

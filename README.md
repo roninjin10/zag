@@ -30,11 +30,12 @@ and Zig **0.17.1**. Proof checking also needs Lean **4.35.0** as a backend.
 The [installation guide](docs/install.md) covers tool selection, offline
 installation, upgrades and rollback. Only build trusted projects.
 
-Start in a clean private checkout. This installs into a temporary folder
-and creates an independent project. Keep the folder to continue editing.
+Clone the public repository over HTTPS without signing in to GitHub.
+These commands install Zag in a temporary folder and create an independent
+project there. Keep the folder to continue editing.
 
 ```sh
-git clone git@github.com:roninjin10/zag.git
+git clone https://github.com/roninjin10/zag.git
 cd zag
 out=$(mktemp -d)
 python3 tools/install.py --prefix "$out/tools"
