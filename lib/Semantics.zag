@@ -1,0 +1,288 @@
+//! Execution model of the closed sequential profile. This module describes
+//! what a program does. Safety.zag independently decides whether to admit it
+//! and proves safety for every input, allocation schedule and finite depth.
+const d = @import("zag/Derive");
+const fnType = d.implies;
+const def = d.define;
+const eq = d.eq;
+const both = d.both;
+const pair = d.pair;
+const choose = d.choose;
+const let = d.let;
+const any = d.hole;
+const Str = []const u8;
+
+const wordMap = fnType("Nat", "Word");
+const optBuffer = .{ "Option", "Buffer" };
+const state = .{ "s", "State" };
+const env = .{ "e", "Env" };
+const ref = .{ "r", "Ref" };
+const mode = .{ "k", "Kind" };
+const token = .{ "t", "Nat" };
+const buf = .{ "b", "Buffer" };
+const index = .{ "i", "Nat" };
+const size = .{ "n", "Nat" };
+const lower = .{ "lo", "Nat" };
+const upper = .{ "hi", "Nat" };
+const oracle = .{ "a", "Oracle" };
+const none = "Option.none";
+const owned = "Kind.owned";
+const shared = "Kind.shared";
+const mut = "Kind.mut";
+const range = both(.{ "LE.le", "lo", "hi" }, .{ "LE.le", "hi", "b.size" });
+
+fn allOf(comptime xs: anytype) d.Term {
+    var result = d.term(xs[0]);
+    for (1..xs.len) |i| result = d.term(.{ "Bool.and", result, xs[i] });
+    return result;
+}
+
+fn permits() d.Decl {
+    const right = .{ "BEq.beq", "item.snd", "requested" };
+    const owner = .{ "BEq.beq", "item.snd", owned };
+    const read = .{ "BEq.beq", "requested", shared };
+    const active = .{ "BEq.beq", "item.fst", "r.token" };
+    return def("permits", .{ env, ref, .{ "requested", "Kind" } }, "Bool",
+        d.match(.{ "e", "r.slot" }, .{
+            .{ .{none}, "false" },
+            .{ .{ "Option.some", "item" }, allOf(.{ active, .{ "Bool.or", .{ "Bool.or", owner, right }, read } }) },
+        }));
+}
+
+// Fin bounds every byte of a logical allocation. The proof that a relative
+// slice index is inside the parent is constructed here in Zag as well.
+const relative = .{ "HSub.hSub", "i.val", "lo" };
+const inWindow = both(.{ "LE.le", "lo", "i.val" },
+    both(.{ "LT.lt", "i.val", "hi" }, .{ "LT.lt", relative, "w.size" }));
+const parentIndex = pair(.{ "HAdd.hAdd", "lo", "i.val" },
+    d.by(d.seq(.{ d.obtain("small", "i.isLt"), d.arithmetic })));
+
+const memory = blk: {
+    @setEvalBranchQuota(100000);
+    break :blk .{
+        d.alias("Word", "UInt64"),
+        d.record("Buffer", .{ .{ "size", "Nat" }, .{ "byte", fnType(.{ "Fin", "size" }, "UInt8") } }),
+        def("blank", .{size}, "Buffer", pair("n", d.lambda(.{any}, 0))),
+        def("resize", .{ buf, size }, "Buffer", pair("n", d.lambda(.{"i"},
+            d.given("h", .{ "LT.lt", "i.val", "b.size" }, .{ "b.byte", pair("i.val", "h") }, 0)))),
+        def("slice", .{ buf, lower, upper, .{ "h", range } }, "Buffer",
+            pair(.{ "HSub.hSub", "hi", "lo" }, d.lambda(.{"i"}, .{ "b.byte", parentIndex }))),
+        def("putBack", .{ buf, .{ "w", "Buffer" }, lower, upper }, "Buffer",
+            pair("b.size", d.lambda(.{"i"}, d.given("h", inWindow,
+                .{ "w.byte", pair(relative, "h.2.2") }, .{ "b.byte", "i" })))),
+        d.record("Ref", .{ .{ "slot", "Nat" }, .{ "token", "Nat" } }),
+        d.data("Kind", .{ .{"owned"}, .{"mut"}, .{"shared"} }, true),
+        d.alias("Env", fnType("Nat", .{ "Option", .{ "Prod", "Nat", "Kind" } })),
+        def("empty", .{}, "Env", d.lambda(.{any}, none)),
+        def("bind", .{ env, ref, mode }, "Env", d.lambda(.{"i"}, choose(eq("i", "r.slot"),
+            .{ "Option.some", .{ "Prod.mk", "r.token", "k" } }, .{ "e", "i" }))),
+        permits(),
+        d.record("State", .{
+            .{ "vars", wordMap }, .{ "heap", fnType("Nat", optBuffer) }, .{ "calls", "Nat" },
+            .{ "input", fnType("Nat", "UInt8") },
+        }),
+        def("State.get", .{ state, index }, "Buffer", .{ "Option.getD", .{ "s.heap", "i" }, .{ "blank", 0 } }),
+        def("State.put", .{ state, index, .{ "b", optBuffer } }, "State",
+            d.update("s", "heap", d.lambda(.{"j"}, choose(eq("j", "i"), "b", .{ "s.heap", "j" })))),
+        def("State.set", .{ state, index, .{ "x", "Word" } }, "State",
+            d.update("s", "vars", d.lambda(.{"j"}, choose(eq("j", "i"), "x", .{ "s.vars", "j" })))),
+        def("State.tick", .{state}, "State", d.update("s", "calls", .{ "Nat.succ", "s.calls" })),
+    };
+};
+
+const arithmetic = d.match("op", .{
+    .{ .{"Bin.add"}, .{ "UInt64.add", "x", "y" } },
+    .{ .{"Bin.sub"}, .{ "UInt64.sub", "x", "y" } },
+    .{ .{"Bin.mul"}, .{ "UInt64.mul", "x", "y" } },
+    .{ .{"Bin.xor"}, .{ "HXor.hXor", "x", "y" } },
+    .{ .{"Bin.band"}, .{ "HAnd.hAnd", "x", "y" } },
+    .{ .{"Bin.bor"}, .{ "HOr.hOr", "x", "y" } },
+});
+const comparison = d.match("g.rel", .{
+    .{ .{"Rel.eq"}, .{ "BEq.beq", "x", "y" } },
+    .{ .{"Rel.ne"}, .{ "bne", "x", "y" } },
+    .{ .{"Rel.lt"}, .{ "decide", .{ "LT.lt", "x", "y" } } },
+    .{ .{"Rel.le"}, .{ "decide", .{ "LE.le", "x", "y" } } },
+    .{ .{"Rel.gt"}, .{ "decide", .{ "LT.lt", "y", "x" } } },
+    .{ .{"Rel.ge"}, .{ "decide", .{ "LE.le", "y", "x" } } },
+});
+const guard = .{ "g", "Guard" };
+const expressions = blk: {
+    @setEvalBranchQuota(100000);
+    break :blk .{
+        d.data("Bin", .{ .{"add"}, .{"sub"}, .{"mul"}, .{"xor"}, .{"band"}, .{"bor"} }, false),
+        d.data("Expr", .{
+            .{ "val", size }, .{ "reg", index }, .{ "inputByte", index }, .{ "len", ref },
+            .{ "bin", .{ "op", "Bin" }, .{ "a", "Expr" }, .{ "b", "Expr" } },
+        }, false),
+        d.definition("Expr.eval", .{state}, fnType("Expr", "Word"), .{
+            .{ .{ "Expr.val", "n" }, .{ "UInt64.ofNat", "n" } },
+            .{ .{ "Expr.reg", "i" }, .{ "s.vars", "i" } },
+            .{ .{ "Expr.inputByte", "i" }, .{ "UInt8.toUInt64", .{ "s.input", .{ "UInt64.toNat", .{ "s.vars", "i" } } } } },
+            .{ .{ "Expr.len", "r" }, .{ "UInt64.ofNat", d.field(.{ "s.get", "r.slot" }, "size") } },
+            .{ .{ "Expr.bin", "op", "a", "b" }, let("x", .{ "a.eval", "s" }, let("y", .{ "b.eval", "s" }, arithmetic)) },
+        }),
+        d.definition("Expr.ok", .{env}, fnType("Expr", "Bool"), .{
+            .{ .{ "Expr.len", "r" }, .{ "permits", "e", "r", shared } },
+            .{ .{ "Expr.bin", any, "a", "b" }, allOf(.{ .{ "a.ok", "e" }, .{ "b.ok", "e" } }) },
+            .{ any, "true" },
+        }),
+        d.data("Rel", .{ .{"eq"}, .{"ne"}, .{"lt"}, .{"le"}, .{"gt"}, .{"ge"} }, false),
+        d.record("Guard", .{ .{ "rel", "Rel" }, .{ "lhs", "Expr" }, .{ "rhs", "Expr" } }),
+        def("Guard.test", .{ state, guard }, "Bool",
+            let("x", .{ "g.lhs.eval", "s" }, let("y", .{ "g.rhs.eval", "s" }, comparison))),
+    };
+};
+
+const dst = .{ "dst", "Nat" };
+const value = .{ "v", "Expr" };
+const offset = .{ "index", "Expr" };
+const body = .{ "body", "Cmd" };
+const op = .{ "op", "Op" };
+const commands = blk: {
+    @setEvalBranchQuota(100000);
+    break :blk .{
+        d.data("Op", .{
+            .{ "set", dst, value }, .{ "load", dst, ref, offset },
+            .{ "store", ref, offset, value }, .{ "grow", ref, .{ "size", "Expr" } },
+        }, false),
+        d.data("Cmd", .{
+            .{"skip"}, .{ "atom", op }, .{ "seq", .{ "a", "Cmd" }, .{ "b", "Cmd" } },
+            .{ "branch", guard, .{ "a", "Cmd" }, .{ "b", "Cmd" } }, .{ "loop", guard, body },
+            .{ "localBuf", ref, .{ "size", "Expr" }, body },
+            .{ "loan", ref, token, .{ "rw", "Bool" }, .{ "lo", "Expr" }, .{ "hi", "Expr" }, body },
+            .{ "move", ref, token, body },
+        }, false),
+        def("rebind", .{ env, ref, token, mode }, "Env", .{ "bind", "e", pair("r.slot", "t"), "k" }),
+        def("access", .{.{ "rw", "Bool" }}, "Kind", choose("rw", mut, shared)),
+        d.definition("Op.ok", .{env}, fnType("Op", "Bool"), .{
+            .{ .{ "Op.set", any, "x" }, .{ "x.ok", "e" } },
+            .{ .{ "Op.load", any, "r", "i" }, allOf(.{ .{ "permits", "e", "r", shared }, .{ "i.ok", "e" } }) },
+            .{ .{ "Op.store", "r", "i", "v" }, allOf(.{ .{ "permits", "e", "r", mut }, .{ "i.ok", "e" }, .{ "v.ok", "e" } }) },
+            .{ .{ "Op.grow", "r", "n" }, allOf(.{ .{ "permits", "e", "r", owned }, .{ "n.ok", "e" } }) },
+        }),
+        d.data("Code", .{ .{"ok"}, .{"oom"}, .{"bounds"}, .{"pause"}, .{"fault"} }, true),
+        d.record("Out", .{ .{ "code", "Code" }, .{ "state", "State" } }),
+        d.alias("Oracle", fnType("Nat", "Bool")),
+    };
+};
+
+// Allocation outcomes form a stream of independent answers. Count successful
+// requests. Failure returns immediately, so no later reply is consulted.
+const request = .{ "a", "s.calls" };
+const oom = pair("Code.oom", "s");
+const fault = pair("Code.fault", "s");
+const bounds = pair("Code.bounds", "s");
+const ok = pair("Code.ok", "s");
+const current = .{ "s.get", "r.slot" };
+
+fn asNat(comptime x: Str) d.Term {
+    return d.term(.{ "UInt64.toNat", .{ "Expr.eval", "s", x } });
+}
+
+fn allocate(comptime b: anytype) d.Term {
+    return d.term(.{ "s.tick.put", "r.slot", .{ "Option.some", b } });
+}
+
+fn indexed(comptime read: bool, comptime operation: d.Term) d.Term {
+    const valid = .{ "LT.lt", "i", "b.size" };
+    return let("b", current, let("i", asNat("index"),
+        if (read) d.given("h", valid, operation, bounds) else choose(valid, operation, bounds)));
+}
+
+fn primitive() d.Decl {
+    const load = .{ "UInt8.toUInt64", .{ "b.byte", pair("i", "h") } };
+    const stored = .{ "UInt64.toUInt8", .{ "v.eval", "s" } };
+    const write = .{ "Buffer.mk", "b.size", d.lambda(.{"j"},
+        choose(eq("j.val", "i"), stored, .{ "b.byte", "j" })) };
+    const perform = d.match("op", .{
+        .{ .{ "Op.set", "dst", "v" }, pair("Code.ok", .{ "s.set", "dst", .{ "v.eval", "s" } }) },
+        .{ .{ "Op.grow", "r", "n" }, .{ "grow", "a", "s", "r", asNat("n") } },
+        .{ .{ "Op.load", "dst", "r", "index" }, indexed(true, pair("Code.ok", .{ "s.set", "dst", load })) },
+        .{ .{ "Op.store", "r", "index", "v" }, indexed(false, pair("Code.ok",
+            .{ "s.put", "r.slot", .{ "Option.some", write } })) },
+    });
+    return def("primitive", .{ oracle, env, state, op }, "Out", choose(.{ "op.ok", "e" }, perform, fault));
+}
+
+// A body executes at strictly smaller depth. A checked error or a cutoff
+// bypasses the continuation but still crosses the enclosing scope boundary.
+fn run(comptime e: anytype, comptime s: anytype, comptime c: anytype) d.Term {
+    return d.term(.{ "run", "a", "n", e, s, c });
+}
+fn thenRun(comptime next: anytype) d.Term {
+    return let("o", run("e", "s", "x"), choose(eq("o.code", "Code.ok"),
+        run("e", "o.state", next), "o"));
+}
+fn guarded(comptime condition: anytype, comptime yes: anytype) d.Term {
+    return choose(condition, yes, fault);
+}
+
+fn local() d.Term {
+    const fresh = .{ "Option.isNone", .{ "e", "r.slot" } };
+    const child = allocate(.{ "blank", asNat("size") });
+    const result = run(.{ "bind", "e", "r", owned }, child, "x");
+    const release = pair("o.code", .{ "o.state.put", "r.slot", none });
+    return guarded(allOf(.{ fresh, .{ "size.ok", "e" } }), choose(request, let("o", result, release), oom));
+}
+
+const loanKind = .{ "access", "rw" };
+const changed = .{ "bne", "t", "r.token" };
+fn loan() d.Term {
+    const auth = allOf(.{ .{ "permits", "e", "r", loanKind }, .{ "lo.ok", "e" }, .{ "hi.ok", "e" }, changed });
+    const valid = both(.{ "LE.le", "l", "h" }, .{ "LE.le", "h", "b.size" });
+    const view = .{ "slice", "b", "l", "h", "valid" };
+    const child = .{ "s.put", "r.slot", .{ "Option.some", view } };
+    const result = run(.{ "rebind", "e", "r", "t", loanKind }, child, "x");
+    const merged = .{ "putBack", "b", .{ "o.state.get", "r.slot" }, "l", "h" };
+    const restore = pair("o.code", .{ "o.state.put", "r.slot", .{ "Option.some", merged } });
+    return guarded(auth, let("b", current, let("l", asNat("lo"), let("h", asNat("hi"),
+        d.given("valid", valid, let("o", result, restore), bounds)))));
+}
+
+fn evaluator() d.Decl {
+    const evaluated = allOf(.{ .{ "g.lhs.ok", "e" }, .{ "g.rhs.ok", "e" } });
+    const testGuard = .{ "g.test", "s" };
+    const transfer = allOf(.{ .{ "permits", "e", "r", owned }, changed });
+    const execute = d.match("c", .{
+        .{ .{"Cmd.skip"}, ok },
+        .{ .{ "Cmd.atom", "op" }, .{ "primitive", "a", "e", "s", "op" } },
+        .{ .{ "Cmd.seq", "x", "y" }, thenRun("y") },
+        .{ .{ "Cmd.branch", "g", "x", "y" }, guarded(evaluated, run("e", "s", choose(testGuard, "x", "y"))) },
+        .{ .{ "Cmd.loop", "g", "x" }, guarded(evaluated, choose(testGuard, thenRun(.{ "Cmd.loop", "g", "x" }), ok)) },
+        .{ .{ "Cmd.localBuf", "r", "size", "x" }, local() },
+        .{ .{ "Cmd.loan", "r", "t", "rw", "lo", "hi", "x" }, loan() },
+        .{ .{ "Cmd.move", "r", "t", "x" }, guarded(transfer, run(.{ "rebind", "e", "r", "t", owned }, "s", "x")) },
+    });
+    const ty = fnType("Nat", fnType("Env", fnType("State", fnType("Cmd", "Out"))));
+    return d.definition("run", .{oracle}, ty, .{
+        .{ d.patterns(.{ .{"Nat.zero"}, any, "s", any }), pair("Code.pause", "s") },
+        .{ d.patterns(.{ .{ "Nat.succ", "n" }, "e", "s", "c" }), execute },
+    });
+}
+
+const noFault = .{ "Ne", "o.code", "Code.fault" };
+const noHeap = d.all(.{index}, eq(.{ "o.state.heap", "i" }, none));
+const inputs = .{ "inputs", wordMap };
+const stream = d.lambda(.{"i"}, .{ "UInt64.toUInt8", .{ "inputs", .{ "HAdd.hAdd", "i", 2 } } });
+const observe = .{ "run", "a", "fuel", "empty", .{ "initial", "inputs" }, "p" };
+
+// The mandatory goal quantifies over all scalar words, input bytes, allocator
+// responses and finite prefixes. It is independent of the typing strategy.
+const execution = blk: {
+    @setEvalBranchQuota(100000);
+    break :blk .{
+        def("grow", .{ oracle, state, ref, size }, "Out",
+            choose(request, pair("Code.ok", allocate(.{ "resize", current, "n" })), oom)),
+        primitive(),
+        evaluator(),
+        def("Live", .{ env, state }, "Prop", d.all(.{index},
+            eq(.{ "Option.isSome", .{ "s.heap", "i" } }, .{ "Option.isSome", .{ "e", "i" } }))),
+        def("Good", .{ env, .{ "o", "Out" } }, "Prop", both(noFault, .{ "Live", "e", "o.state" })),
+        def("initial", .{inputs}, "State", d.tuple(.{ "inputs", d.lambda(.{any}, none), 0, stream })),
+        def("Safe", .{.{ "p", "Cmd" }}, "Prop", d.all(.{ oracle, .{ "fuel", "Nat" }, inputs },
+            let("o", observe, both(noFault, noHeap)))),
+    };
+};
+
+pub const definitions = memory ++ expressions ++ commands ++ execution;

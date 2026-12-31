@@ -84,9 +84,11 @@ error propagation, closes the entry's allocations. A truncated evaluation
 unwinds scopes for observation. This does not imply termination or that a
 running loop releases its working storage before it finishes.
 
-The [semantics](../lib/Safe.lean) uses byte alignment, wrapping 64-bit
-arithmetic and logical slices with writeback. The kernel checks this
-model. The strict Zig reader, elaboration and agreement with Zig evaluation,
+The [execution model](../lib/Semantics.zag) uses byte alignment, wrapping
+64-bit arithmetic and logical slices with writeback. The execution rules,
+safety statement and proofs are Zag comptime declarations. Lean elaborates
+and checks the generated module. The strict Zig reader, elaboration and
+agreement with Zig evaluation,
 the runtime's implementation of the primitives, the entry adapter,
 allocator, compiler, linker, kernel and host remain trusted. There is no
 machine-code refinement proof. Unsupported operations are rejected.

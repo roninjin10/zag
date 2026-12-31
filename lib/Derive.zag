@@ -168,3 +168,36 @@ pub const simpAll = step("simpAll", .{});
 pub fn define(comptime key: Str, comptime params: anytype, comptime ty: anytype, comptime value: anytype) Decl {
     return .{ .ir = "[\"define\"," ++ name(key) ++ "," ++ expr(params) ++ "," ++ expr(ty) ++ "," ++ expr(value) ++ "]" };
 }
+
+// Data types and eliminators for executable models.
+pub fn alias(comptime key: Str, comptime ty: anytype) Decl {
+    return .{ .ir = "[\"alias\"," ++ name(key) ++ "," ++ expr(ty) ++ "]" };
+}
+pub fn record(comptime key: Str, comptime fields: anytype) Decl {
+    return .{ .ir = "[\"record\"," ++ name(key) ++ "," ++ expr(fields) ++ "]" };
+}
+pub fn data(comptime key: Str, comptime constructors: anytype, comptime equality: bool) Decl {
+    const flag = if (equality) "true" else "false";
+    return .{ .ir = "[\"data\"," ++ name(key) ++ "," ++ expr(constructors) ++ "," ++ flag ++ "]" };
+}
+pub fn patterns(comptime xs: anytype) Term {
+    return node("patterns", xs);
+}
+pub fn match(comptime value: anytype, comptime clauses: anytype) Term {
+    return node("match", .{ value, clauses });
+}
+pub fn tuple(comptime values: anytype) Term {
+    return node("tuple", values);
+}
+pub fn update(comptime value: anytype, comptime key: Str, comptime x: anytype) Term {
+    return node("update", .{ value, key, x });
+}
+pub fn let(comptime key: Str, comptime value: anytype, comptime body: anytype) Term {
+    return node("let", .{ key, value, body });
+}
+pub fn choose(comptime condition: anytype, comptime yes: anytype, comptime no: anytype) Term {
+    return node("if", .{ condition, yes, no });
+}
+pub fn given(comptime label: Str, comptime condition: anytype, comptime yes: anytype, comptime no: anytype) Term {
+    return node("given", .{ label, condition, yes, no });
+}

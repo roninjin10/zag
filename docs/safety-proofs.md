@@ -25,10 +25,14 @@ assumption about the results of later requests. Change `Code.oom` to
 neither the executable nor a receipt.
 
 A policy is a Zag module with a `pub fn prove(comptime entry: safety.Entry)
-d.Claim`. It can import other local Zag modules and two built-in libraries.
+d.Claim`. It can import other local Zag modules and these bundled libraries.
 
 - [zag/Safety](../lib/Safety.zag) exposes the entry name and its typed
   command tree, including guards, loops, scopes, transfers and expressions.
+- [zag/Semantics](../lib/Semantics.zag) provides the execution model.
+  The compiler always includes its definitions in the mandatory theory.
+  A policy can refer directly to `State`, `run`, `Safe` and the other
+  declarations without having to import or repeat them.
 - [zag/Derive](../lib/Derive.zag) constructs propositions and derivations.
   Use strings for identifiers, tuples for function applications and
   `d.subject` for the exact program bound by the checker. `d.all` binds
@@ -36,18 +40,34 @@ d.Claim`. It can import other local Zag modules and two built-in libraries.
   `d.seq` composes proof steps. `d.claim` pairs a statement with its proof.
 
 The optional `pub fn theory() []const u8` returns `d.theory` applied to
-a tuple of declarations. Use `d.define` for an expression, `d.definition`
-for constructor equations and `d.theorem` for a reusable lemma. These
+a tuple of declarations. Use `d.alias` for type abbreviations, `d.data`
+for inductive types and `d.record` for records. Use `d.define` for an
+expression, `d.definition` for constructor equations, `d.match` for
+case analysis and `d.theorem` for a reusable lemma. These
 declarations are elaborated in a separate namespace after the mandatory
 proofs. A project policy can add obligations without replacing the safety
 requirement. The proof object contains structured data. A string of
 backend code is not a proof step.
 
+For an example with new types, [Audit.zag](../examples/safety-proofs/Audit.zag)
+defines an audit result and classifies an outcome by matching on its code.
+It reuses the safety derivation to prove that its classifier accepts every
+finite observation, including checked errors. Run it on the byte-slice entry.
+
+```sh
+./zag check --safe examples/safe/bytes.zig --policy examples/safety-proofs/Audit.zag
+```
+
 ## How the mandatory proof works
 
-The [model](../lib/Safe.lean) defines execution, permissions, checked
-errors, the live-storage invariant and the required statement. The
-[Zag library](../lib/Safety.zag) walks the program at comptime for early
+The [Zag model](../lib/Semantics.zag) defines execution, permissions,
+checked errors, the live-storage invariant and the required statement.
+It models a buffer as a length and a function from bounded indices to
+bytes. A slice access needs a proof that its index plus the slice offset
+falls inside the parent. The `parentIndex` term constructs this proof
+from the index bound and the range checks using `d.arithmetic`.
+
+The [Zag library](../lib/Safety.zag) walks the program at comptime for early
 diagnostics. It separately constructs a recursive typing judgment and
 proves the following facts in the kernel.
 
@@ -66,7 +86,10 @@ proves the following facts in the kernel.
    leaves the heap empty after scope cleanup. A depth cutoff is an
    observation with cleanup, without a termination guarantee.
 
-The compiler fixes the mandatory goal for every public entry. Fresh
+The compiler fixes the mandatory goal for every public entry. The
+[lowerer](../compiler/safe_policy.py) translates the structured declarations
+and proof steps mechanically. Lean supplies general elaboration, tactics
+and kernel checking. The generated module imports only `Init`. Fresh
 kernel replay checks its exact application and all requested extra claims
 before publication. The [trust boundary](safe.md#admission-and-evidence)
 includes source translation, runtime implementation and native tools.
