@@ -1,0 +1,551 @@
+"""Generate path conditions directly from Guillotine's unmodified Zig frame.
+
+A modular verification-condition generator. Every pointer-bearing procedure
+gets its own body check. At calls we check the entry predicate before using
+the callee's frame condition. Integer payloads read from memory can be
+arbitrary on every read. No decoding, evaluation, or exploration of bytecode.
+"""
+from dataclasses import dataclass, field
+from itertools import count
+import re
+
+from .capture import require
+from .frame_syntax import Reader, module, SHARED, Node
+
+CORE = ("verified_evm.zig", "verified_evm_mem.zig", "verified_evm_ops.zig", "verified_ops.zig")
+REGS = ("pc", "sp", "gas", "mem_len", "mem_cap", "code_len", "calldata_len",
+        "returndata_len", "out_offset", "out_size")
+WIDTH = {"u8": 8, "u32": 32, "u64": 64, "usize": 64, "u256": 256}
+LIMIT = 0xffffff
+MAX = 2**64 - 1
+BYTE = "[*]u8"
+CONST = "[*]const u8"
+REG = "[*]u64"
+STACK = "[*]u256"
+FRAME = (REG, STACK, BYTE, CONST, CONST, CONST, CONST)
+STEP = ("stepArithBasic", "stepArithExt", "stepCmpBitwise", "stepStack",
+        "stepControlFlow", "stepMcopy", "stepMemory", "stepDataOps")
+# Summaries are positional. A rename or reorder cannot change the reference
+# to a formal parameter in a path predicate.
+ABI = {
+    "evmStep": ("regs stack mem code valid_jd calldata returndata", FRAME),
+    "evmRun": ("regs stack mem code valid_jd calldata returndata", FRAME),
+    "markJumpDests": ("code code_len valid_jd", (CONST, "u64", BYTE)),
+    "stepStack": ("op regs stack code", ("u8", REG, STACK, CONST)),
+    "stepControlFlow": ("op regs stack valid_jd", ("u8", REG, STACK, CONST)),
+    "stepMemory": ("op regs stack mem", ("u8", REG, STACK, BYTE)),
+    "stepMcopy": ("regs stack mem", (REG, STACK, BYTE)),
+    "stepDataOps": ("op regs stack mem code calldata returndata", ("u8", REG, STACK, BYTE, CONST, CONST, CONST)),
+    "haltError": ("regs status", (REG, "u8")),
+    "chargeGas": ("regs cost", (REG, "u64")),
+    "chargeGasAndGrowMem": ("regs mem base_cost offset size", (REG, BYTE, "u64", "u256", "u256")),
+    "loadBeWord": ("buf buf_len start n", (CONST, "u64", "u64", "u64")),
+    "storeBeWord": ("mem offset value", (BYTE, "u64", "u256")),
+    "memmoveBytes": ("mem dst_off src_off size", (BYTE, "u64", "u64", "u64")),
+    "copyFromBufZeroPadded": ("dst dst_off src src_len src_off size",
+                              (BYTE, "u64", CONST, "u64", "u256", "u64")),
+    **{name: ("op regs stack", ("u8", REG, STACK)) for name in STEP[:3]},
+}
+RESULTS = {"chargeGas": "bool", "loadBeWord": "u256",
+           **{k: "void" for k in ("markJumpDests", "storeBeWord", "memmoveBytes", "copyFromBufZeroPadded")}}
+NEG = {"<": ">=", "<=": ">", ">": "<=", ">=": "<", "==": "!=", "!=": "=="}
+
+
+def load(files):
+    funcs, modules = {}, {}
+    for path in CORE:
+        fs, modules[path] = module(files[path], path, path != CORE[-1])
+        require(not funcs.keys() & fs.keys(), "ambiguous function in frame")
+        funcs.update(fs)
+    # Resolve the actual register layout, imported aliases and status codes.
+    base, mem, ops, shared = (modules[p] for p in CORE)
+    for scope, key, path in ((base, "mem_ops", CORE[1]), (base, "evm_ops", CORE[2]),
+                             (mem, "verified_ops", CORE[3]), (mem, "evm_ops", CORE[2]),
+                             (ops, "verified_ops", CORE[3])):
+        require(scope[key] == f'@import("{path}")', f"unexpected import {key}")
+    constants = {"true": "1", "false": "0", "stack_limit": "1024"}
+    for i, key in enumerate(REGS + ("count",)):
+        name = "reg_" + key
+        require(mem[name] == str(i), f"frame register layout changed at {name}")
+        constants[name] = str(i)
+    require(mem["stack_limit"] == "1024", "stack limit differs from caller")
+    for key in ["stack_limit", "Status", "haltError", "chargeGas", "loadBeWord",
+                *("reg_" + r for r in REGS + ("count",))]:
+        require(base[key] == "mem_ops." + key, f"unresolved alias {key}")
+    status = mem["Status"]
+    require(re.fullmatch(r"struct\{(?:pubconst\w+:u8=\d+;)+\}", status), "unsupported status layout")
+    constants.update({"Status." + k: v for k, v in re.findall(r"pubconst(\w+):u8=(\d+);", status)})
+    require(constants["Status.running"] == "0", "expected zero running status")
+    for name, (keys, types) in ABI.items():
+        f = funcs[name]
+        require(f.params == tuple(zip(keys.split(), types, strict=True))
+                and f.result == RESULTS.get(name, "u8"), f"changed call interface: {name}")
+    require({k for k, f in funcs.items() if any("[*]" in t for _, t in f.params)} == set(ABI),
+            "all pointer functions must have a verified frame rule")
+    require(SHARED <= funcs.keys(), "incomplete shared support module")
+    return funcs, constants
+
+
+def scalar_calls(f, name):
+    """Establish the empty pointer footprint of transitive scalar leaves.
+
+    The result of any such call is abstracted, never used as an address
+    without a separate bound. Reject memory operations and indirect calls.
+    """
+    require(f.result in (*WIDTH, "bool") and all(t in WIDTH for _, t in f.params),
+            f"{name}: expected scalar arguments")
+    ts = [t for t, _ in f.body]
+    require(not set(ts).intersection(("[", "]", ".*", "asm", "undefined", "unreachable",
+                                      "defer", "try", "catch", "threadlocal")),
+            f"{name}: expected an effect-free scalar body")
+    calls = set()
+    for i, t in enumerate(ts):
+        if t.startswith("@"):
+            require(t in ("@as", "@bitCast", "@intCast", "@min", "@max"), f"{name}: unsupported {t}")
+        if t in ("&", "*"):
+            require(i and (re.fullmatch(r"\w+", ts[i-1]) or ts[i-1] == ")")
+                    and ts[i-1] not in ("return", "else"), f"{name}: expected a binary operator")
+        if t == ".":
+            require(ts[i-1] in ("verified_ops", "evm_ops", "std", "math") and ts[i+1] != "*",
+                    f"{name}: unrecognized projection")
+        if t == "(" and i and re.fullmatch(r'[a-zA-Z_]\w*', ts[i-1]):
+            target = ts[i-1]
+            if target not in ("if", "while", "switch", "return", "else", "maxInt"):
+                calls.add(target)
+    return calls
+
+
+@dataclass(frozen=True)
+class Region:
+    name: str
+    length: str
+    ty: str
+
+
+@dataclass
+class State:
+    env: dict
+    regs: dict
+    facts: tuple = ()
+    widths: dict = field(default_factory=dict)
+
+    def fork(self, *facts):
+        return State(self.env.copy(), self.regs.copy(), self.facts + tuple(facts), self.widths.copy())
+
+
+def add(a, b):
+    return f"({a} + {b})"
+
+
+def relation(a, op, b):
+    return f"{a} {op} {b}"
+
+
+class Checker:
+    def __init__(self, files, emit):
+        self.fs, self.const = load(files)
+        self.emit = emit
+        self.calls = {}
+        self.symbols = count()
+        self.trees = {}
+        self.locations = {}
+        self.returns = {}
+
+    def need(self, s, line, kind, goal, *extra):
+        self.emit(self.fn, line, kind, list(s.facts + extra), goal)
+
+    def fresh(self, s, bits):
+        key = f"v{next(self.symbols)}"
+        s.facts += (f"{key} <= {2**bits-1}",)
+        return key
+
+    def start(self, name):
+        f = self.fs[name]
+        regs = {r: f"r{i}" for i, r in enumerate(REGS)}
+        s = State({}, regs)
+        lengths = {"regs": "10", "stack": "1024", "mem": "r4", "code": "r5",
+                   "valid_jd": "r5", "calldata": "r6", "returndata": "r7",
+                   "buf": "buf_len", "src": "src_len", "dst": "dst_len"}
+        if name == "markJumpDests":
+            lengths.update(code="code_len", valid_jd="code_len")
+        for key, ty in f.params:
+            if ty.startswith("["):
+                s.env[key] = Region(key, lengths[key], ty)
+            else:
+                s.env[key] = key
+                s.widths[key] = WIDTH[ty]
+                s.facts += (f"{key} <= {2**WIDTH[ty] - 1}",)
+        # The same predicates are obligations at calls. r4..r7 are immutable.
+        if "regs" in s.env:
+            s.facts += ("r1 <= 1024", "r3 <= r4", f"r4 <= {LIMIT}", f"r5 <= {LIMIT}",
+                        "r6 <= 4294967295", "r7 <= 4294967295", f"r2 <= {MAX}")
+            s.facts += (("r0 < r5",) if name in STEP else ("r0 <= r5 + 33",))
+        if name == "memmoveBytes":
+            s.facts += ("src_off + size <= r4", "dst_off + size <= r4", f"r4 <= {LIMIT}")
+        if name == "storeBeWord":
+            s.facts += ("offset + 32 <= r4", f"r4 <= {LIMIT}")
+        if name == "copyFromBufZeroPadded":
+            s.facts += ("dst_off + size <= dst_len", f"dst_len <= {LIMIT}")
+        if name == "loadBeWord":
+            s.facts += ("n <= 32",)
+        if name == "stepStack":
+            return [s.fork("op == 80"), s.fork("op >= 95", "op <= 159")]
+        return [s]
+
+    def frame(self, s, line, kind):
+        r = s.regs
+        for goal in (f"{r['sp']} <= 1024", f"{r['mem_len']} <= r4"):
+            self.need(s, line, kind, goal)
+
+    def finish(self, s, line, result):
+        self.returns[self.fn] += 1
+        if "regs" not in s.env:
+            return
+        self.frame(s, line, "exit invariant")
+        if self.fn == "chargeGasAndGrowMem":
+            self.need(s, line, "growth postcondition", f"offset + size <= {s.regs['mem_len']}",
+                      f"{result} == 0", "size != 0")
+        if self.fn in STEP or self.fn == "evmStep":
+            self.need(s, line, "running pc invariant", f"{s.regs['pc']} <= r5 + 33", f"{result} == 0")
+
+    def access(self, s, line, name, idx, writing=False):
+        region = s.env[name]
+        require(isinstance(region, Region), f"{self.fn}:{line}: expected a buffer")
+        require(not writing or region.ty != CONST, f"{self.fn}:{line}: read-only region")
+        self.need(s, line, ("write " if writing else "read ") + region.name, f"{idx} < {region.length}")
+        if region.ty == REG:
+            require(idx.isdigit() and int(idx) < 10, "nonconstant register")
+            key = REGS[int(idx)]
+            if writing:
+                allowed = {"gas"}
+                if self.fn == "chargeGasAndGrowMem":
+                    allowed.add("mem_len")
+                if self.fn in STEP or self.fn == "evmStep":
+                    allowed.update(("sp", "pc", "out_offset", "out_size"))
+                require(key in allowed, f"{self.fn}:{line}: register effect outside contract")
+            return s.regs[key]
+        return None if writing else self.fresh(s, 256 if region.ty == STACK else 8)
+
+    def invoke(self, s, line, target, args):
+        name = target.split(".")[-1]
+        f = self.fs[name]
+        require(target == name or target == ("mem_ops." if f.file == CORE[1] else
+                "evm_ops." if f.file == CORE[2] else "verified_ops.") + name,
+                f"{self.fn}:{line}: unresolved call")
+        self.calls[self.fn].add(name)
+        a = {}
+        for (key, ty), v in zip(f.params, args, strict=True):
+            if ty.startswith("["):
+                require(isinstance(v, Region) and
+                        (v.ty == ty or (v.ty == BYTE and ty == CONST)),
+                        f"{self.fn}:{line}: pointer type mismatch")
+                if key not in ("src", "dst", "buf"):
+                    require(v.name == key, f"{self.fn}:{line}: wrong region for {key}")
+            else:
+                require(isinstance(v, str), "unexpected pointer argument")
+            a[key] = v
+
+        def need(goal, *facts):
+            self.need(s, line, "call " + name, goal, *facts)
+
+        if name not in ABI:
+            # The two idioms whose numeric results are used for addressing or
+            # size calculations have exact definitions checked before use.
+            if name == "opExpByteLen":
+                # On defined scalar executions (263 - clz) >> 3 <= 32.
+                return [(s, f"((263 - {self.fresh(s, 64)}) // 8)")]
+            if name == "alignUp32":
+                need(f"{args[0]} <= {2**32-32}")
+                return [(s, f"((({args[0]} + 31) // 32) * 32)")]
+            if name == "memoryWordCountFast":
+                need(f"{args[0]} <= {2**32-1}")
+                return [(s, f"(({args[0]} + 31) // 32)")]
+            return [(s, self.fresh(s, WIDTH.get(f.result, 1)))]
+        if "regs" in a:
+            self.frame(s, line, "entry " + name)
+            need(f"{s.regs['pc']} <= r5 + 33")
+        if name in STEP:
+            need(f"{s.regs['pc']} < r5")
+            if name == "stepStack":
+                need(f"{a['op']} >= 95", f"{a['op']} != 80")
+                need(f"{a['op']} <= 159", f"{a['op']} != 80")
+        if name in (*STEP, "evmStep"):
+            require(self.fn in ("evmRun", "evmStep", "stepMemory"),
+                    "unexpected call to a frame transition")
+            status = self.fresh(s, 8)
+            for key in ("pc", "gas", "sp", "mem_len", "out_offset", "out_size"):
+                s.regs[key] = self.fresh(s, 64)
+            s.facts += (f"{s.regs['sp']} <= 1024", f"{s.regs['mem_len']} <= r4")
+            return [(s.fork(f"{status} == 0", f"{s.regs['pc']} <= r5 + 33"), "0"),
+                    (s.fork(f"{status} != 0"), status)]
+        if name == "chargeGasAndGrowMem":
+            require(self.fn in STEP, "unexpected growth call")
+            s.regs["gas"] = self.fresh(s, 64)
+            length = s.regs["mem_len"] = self.fresh(s, 64)
+            s.facts += (f"{length} <= r4",)
+            size, offset = a["size"], a["offset"]
+            status = self.fresh(s, 8)
+            return [(s.fork(f"{status} != 0"), status),
+                    (s.fork(f"{size} == 0"), "0"),
+                    (s.fork(f"{size} != 0", f"{offset} + {size} <= {length}"), "0")]
+        if name in ("chargeGas", "haltError"):
+            s.regs["gas"] = self.fresh(s, 64)
+            if name == "haltError":
+                return [(s, a["status"])]
+            return [(s, self.fresh(s, 1))]
+        if name == "loadBeWord":
+            need(f"{a['buf_len']} <= {a['buf'].length}")
+            need(f"{a['n']} <= 32")
+            return [(s, self.fresh(s, 256))]
+        if name == "storeBeWord":
+            need(f"{a['offset']} + 32 <= {a['mem'].length}")
+        elif name == "memmoveBytes":
+            for key in ("src_off", "dst_off"):
+                need(f"{a[key]} + {a['size']} <= {a['mem'].length}")
+        elif name == "copyFromBufZeroPadded":
+            require(a['src'].name != a['dst'].name, "padded copy requires disjoint regions")
+            need(f"{a['dst_off']} + {a['size']} <= {a['dst'].length}")
+            need(f"{a['dst'].length} <= {LIMIT}")
+            need(f"{a['src_len']} <= {a['src'].length}")
+        else:
+            raise ValueError(f"no summary for {name}")
+        return [(s, None)]
+
+    def guard(self, s, e, positive):
+        op, args = e.tag, e.args
+        if op == "!":
+            return self.guard(s, args[0], not positive)
+        if op in ("and", "or"):
+            lhs, rhs = args
+            # Right operands (including actual loads) are evaluated only if
+            # demanded by Zig short circuit semantics.
+            take = op == "and"
+            paths = [] if take == positive else self.guard(s.fork(), lhs, positive)
+            for p in self.guard(s, lhs, take):
+                paths.extend(self.guard(p, rhs, positive))
+            return paths
+        if op in NEG:
+            op = op if positive else NEG[op]
+            return [q.fork(relation(x, op, y)) for p, x in self.expr(s, args[0])
+                    for q, y in self.expr(p, args[1])]
+        return [p.fork(f"{x} == {int(positive)}") for p, x in self.expr(s, e)]
+
+    def expr(self, s, e):
+        tag, line, args = e.tag, e.line, e.args
+        x = args[0]
+        if tag == "name":
+            return [(s, self.const[x] if x in self.const else s.env[x])]
+        if tag == "number":
+            return [(s, str(x))]
+        if tag == "index":
+            return [(p, self.access(p, line, x, i)) for p, i in self.expr(s, args[1])]
+        if tag == "exit":
+            for p, v in self.expr(s, x):
+                self.finish(p, line, v)
+            return []
+        if tag == "choose":
+            return [pair for test, branch in ((True, args[1]), (False, args[2]))
+                    for p in self.guard(s.fork(), x, test) for pair in self.expr(p, branch)]
+        if tag == "switch":
+            require(args[1][-1][0] == 'else', "missing default")
+            out = []
+            for p, _ in self.expr(s, x):
+                # Overapproximate scalar switch results by all possible arms.
+                for label, arm in args[1]:
+                    require(label == "else" or label.startswith("0x"), "unexpected switch case")
+                    out.extend(self.expr(p.fork(), arm))
+            return out
+        if tag == "call":
+            if x == "@intCast":
+                require(len(args) == 2, "cast arity")
+                return self.expr(s, args[1])
+            if x == "@as":
+                require(len(args) == 3 and args[1].tag == "name" and args[1].args[0] in WIDTH,
+                        "non-numeric coercion")
+                ty = args[1].args[0]
+                vals = self.expr(s, args[2])
+                for p, value in vals:
+                    self.need(p, line, "coercion " + ty, f"{value} < {2**WIDTH[ty]}")
+                return vals
+            paths = [(s, ())]
+            for arg in args[1:]:
+                paths = [(q, vs + (v,)) for p, vs in paths for q, v in self.expr(p, arg)]
+            return [pair for p, vs in paths for pair in self.invoke(p, line, x, vs)]
+        require(tag in ("+", "-", "*", "<<", ">>", "&", "|"), f"{self.fn}:{line}: expression {tag}")
+        out = []
+        for p, a in self.expr(s, x):
+            for q, b in self.expr(p, args[1]):
+                if tag == "-":
+                    self.need(q, line, "subtraction", f"{b} <= {a}")
+                if tag in ("+", "-", "*"):
+                    require(tag != "*" or a.isdigit() or b.isdigit(), "non-linear address")
+                    value = f"({a} {tag} {b})"
+                elif tag == "&" and b == "255":
+                    value = self.fresh(q, 8)
+                else:
+                    value = self.fresh(q, 256)
+                out.append((q, value))
+        return out
+
+    def store(self, s, line, lhs, op, rhs):
+        key = lhs.args[0]
+        out = []
+        for p, v in self.expr(s, rhs):
+            if lhs.tag == "name":
+                old, bits = p.env[key], p.widths[key]
+                require(isinstance(old, str), "cannot reassign a buffer")
+            else:
+                require(lhs.tag == "index", "expected indexed destination")
+                ((p, idx),) = self.expr(p, lhs.args[1])
+                old = self.access(p, line, key, idx, True)
+                bits = {BYTE: 8, REG: 64, STACK: 256}[p.env[key].ty]
+            if op != "=":
+                require(op in ("+=", "-=") and old is not None, f"unsupported compound update {op}")
+                if op == "-=":
+                    self.need(p, line, "decrement", f"{v} <= {old}")
+                v = f"({old} {op[0]} {v})"
+            self.need(p, line, "assignment width", f"{v} < {2**bits}")
+            if lhs.tag == "name":
+                p.env[key] = v
+            elif p.env[key].ty == REG:
+                p.regs[REGS[int(idx)]] = v
+            out.append(p)
+        return out
+
+    def loop(self, s, stmt):
+        guard, body, step = stmt.args
+        line = stmt.line
+        if self.fn == "evmRun":
+            require(guard == Node("name", guard.line, ("true",)), "expected unbounded dispatch")
+            self.frame(s, line, "initial frame invariant")
+            for p in self.block([s], body + step):
+                self.frame(p, line, "dispatch invariant")
+                self.need(p, line, "dispatch pc invariant", f"{p.regs['pc']} <= r5 + 33")
+            return []
+        # Induction at a fresh iteration. The only carried locals are scalar
+        # variables. Pointers/lengths from the frame contract stay fixed.
+        written = set()
+
+        def visit(block):
+            for st in block:
+                if st.tag == "store":
+                    lhs = st.args[0]
+                    if lhs.tag == "name":
+                        written.add(lhs.args[0])
+                    else:
+                        require(s.env[lhs.args[0]].ty != REG, "loop mutates frame shape")
+                if st.tag == "branch":
+                    visit(st.args[1])
+                    visit(st.args[2])
+                require(st.tag != "loop", "nested local loop needs an invariant")
+        visit(body + step)
+        p = s.fork()
+        for key in sorted(written & s.env.keys()):
+            p.env[key] = self.fresh(p, p.widths[key])
+        # Countdown copies need the upper bound on the cursor as well as the
+        # positive guard. Derive it from the actual initializer.
+        backwards = guard.tag == ">" and guard.args[0].tag == "name"
+        if backwards:
+            key = guard.args[0].args[0]
+            bound = s.env[key]
+            self.need(s, line, "loop base", f"{s.env[key]} <= {bound}")
+            p.facts += (f"{p.env[key]} <= {bound}",)
+        for end in self.block(self.guard(p.fork(), guard, True), body + step):
+            require(end.regs == s.regs, "unmodeled register changes in loop")
+            if backwards:
+                self.need(end, line, "loop induction", f"{end.env[key]} <= {bound}")
+        # Havoc the carried locals on exit, including break.
+        return [p]
+
+    def block(self, states, block):
+        for stmt in block:
+            tag, line, args = stmt.tag, stmt.line, stmt.args
+            out = []
+            for s in states:
+                if tag == "branch":
+                    for test, arm in ((True, args[1]), (False, args[2])):
+                        out.extend(self.block(self.guard(s.fork(), args[0], test), arm))
+                elif tag == "loop":
+                    out.extend(self.loop(s, stmt))
+                elif tag == "exit":
+                    for p, v in (self.expr(s, args[0]) if args[0] else [(s, None)]):
+                        self.finish(p, line, v)
+                elif tag == "bind":
+                    key, ty, e = args
+                    require(key not in s.env and key not in self.const, f"{self.fn}:{line}: shadowed {key}")
+                    for p, v in self.expr(s, e):
+                        p.env[key] = v
+                        if ty:
+                            p.widths[key] = WIDTH[ty]
+                            self.need(p, line, "binding width", f"{v} < {2**WIDTH[ty]}")
+                        out.append(p)
+                elif tag == "store":
+                    out.extend(self.store(s, line, *args))
+                elif tag == "eval":
+                    out.extend(p for p, v in self.expr(s, args[0]))
+                elif tag != "break":
+                    raise ValueError(f"unsupported {tag}")
+            states = out
+        return states
+
+
+    def check(self):
+        for name, f in sorted(self.fs.items()):
+            self.fn = name
+            self.calls[name] = set()
+            self.returns[name] = 0
+            if name not in ABI:
+                self.calls[name] = scalar_calls(f, name)
+                continue
+            self.locations[name] = f.file
+            tree = Reader(f.body, f.file).program()
+            end = self.block(self.start(name), tree)
+            for state in end:
+                require(f.result == "void", f"{name}: missing return")
+                self.finish(state, f.body[-1][1], None)
+        for key, spec in {
+            "alignUp32": "{return(n+31)&~@as(u32,31);}",
+            "memoryWordCountFast": "{return(@as(u64,byte_size)+31)>>5;}",
+            "opExpByteLen": "{returnevm_ops.evmExpByteLen(exponent);}",
+            "evmExpByteLen": "{constclz_val:u64=@intCast(evmClz(exponent));return(263-clz_val)>>3;}",
+            "haltError": "{regs[reg_gas]=0;returnstatus;}",
+        }.items():
+            require("".join(t for t, _ in self.fs[key].body) == spec, f"{key}: formula changed")
+        active, done = set(), set()
+
+        def visit(name):
+            if name in done:
+                return
+            require(name in self.calls and name not in active, "unresolved or recursive call " + name)
+            active.add(name)
+            for child in self.calls[name]:
+                visit(child)
+            active.remove(name)
+            done.add(name)
+        roots = sorted(n for n, f in self.fs.items() if f.file == CORE[0] and f.public)
+        require(roots == ["evmRun", "evmStep", "markJumpDests"], "public frame roots changed")
+        for name in roots:
+            visit(name)
+        require(ABI.keys() <= done, "missing call edges for pointer helpers")
+        return {
+            "entries": roots, "methods": sorted(ABI),
+            "scalar_dependencies": sorted(done - ABI.keys()),
+            "sources": {n: self.fs[n].file for n in sorted(done)},
+            "calls": {n: sorted(self.calls[n]) for n in sorted(done)},
+            "external_preconditions": [
+                "Live, disjoint, aligned, initialized regions for the duration of the call. No concurrent mutation.",
+                "10 u64 registers, 1024 u256 stack slots, sp <= 1024. pc <= code_len + 33.",
+                "mem_len <= mem_cap <= 0xffffff, code_len <= 0xffffff, calldata and returndata lengths <= 0xffffffff.",
+                "Byte buffers cover the declared capacities and lengths, jump bitmap covers code_len.",
+                "For markJumpDests, readable code and writable bitmap covering code_len bytes.",
+            ],
+            "limits": ["Memory access conditions only. Scalar implementation correctness and defined behavior are assumed.",
+                       "The proofs rely on source interpretation, modular summaries and VC generation."],
+        }
+
+
+def analyze(files, emit):
+    try:
+        return Checker(files, emit).check()
+    except (KeyError, IndexError, TypeError, AttributeError) as exc:
+        raise ValueError(f"unsupported Zig frame construct: {exc}") from exc

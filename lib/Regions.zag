@@ -1,0 +1,44 @@
+//! Arithmetic verification conditions for existing Zig buffers.
+//! Terminals are Nat literals and quantified scalars. Every premise is the
+//! incoming frame, a branch guard or a previously established postcondition.
+//! Non-wrapping subtractions need a separate right <= left obligation.
+const d = @import("zag/Derive");
+
+pub const Op = enum { add, sub, mul, div, eq, ne, lt, le, gt, ge };
+
+fn operator(comptime op: Op) []const u8 {
+    return switch (op) {
+        .add => "HAdd.hAdd",
+        .sub => "HSub.hSub",
+        .mul => "HMul.hMul",
+        .div => "HDiv.hDiv",
+        .eq => "Eq",
+        .ne => "Ne",
+        .lt => "LT.lt",
+        .le => "LE.le",
+        .gt => "GT.gt",
+        .ge => "GE.ge",
+    };
+}
+
+fn denote(comptime node: anytype) d.Term {
+    return switch (@typeInfo(@TypeOf(node))) {
+        .@"struct" => d.term(.{ operator(node[0]), denote(node[1]), denote(node[2]) }),
+        .comptime_int, .int, .pointer => d.term(node),
+        else => @compileError("expected a region expression"),
+    };
+}
+
+pub fn prove(comptime names: anytype, comptime guards: anytype, comptime goal: anytype) d.Claim {
+    var statement = denote(goal);
+    for (0..guards.len) |i| {
+        statement = d.implies(denote(guards[guards.len - i - 1]), statement);
+    }
+    var proof = d.arithmetic;
+    for (0..names.len) |i| {
+        const name = names[names.len - i - 1];
+        statement = d.all(.{.{ name, "Nat" }}, statement);
+        proof = d.seq(.{ d.intro(.{name}), proof });
+    }
+    return d.claim(statement, proof);
+}

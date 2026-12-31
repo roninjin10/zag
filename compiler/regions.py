@@ -1,0 +1,313 @@
+"""Conditional memory verification for existing Zig projects.
+
+Capture is trusted. Each address, guard, call and induction step is a
+universally quantified arithmetic implication. The proof compiler checks
+that the Zag-generated statements match the complete list it requested.
+"""
+import ast
+from collections import Counter
+from dataclasses import dataclass
+from functools import lru_cache
+import hashlib
+import json
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+from . import frame_regions, search_regions, stack_regions, word_regions
+from .capture import require
+from .comptime import plan_section
+from .safe_policy import Lower
+
+CORE = "src/core/"
+MEMORY = "src/memory/memory.zig"
+STACK = "src/stack/stack.zig"
+FILES = (*(CORE + n for n in frame_regions.CORE), MEMORY, STACK)
+OPS = {ast.Add: "add", ast.Sub: "sub", ast.Mult: "mul", ast.FloorDiv: "div",
+       ast.Eq: "eq", ast.NotEq: "ne", ast.Lt: "lt", ast.LtE: "le",
+       ast.Gt: "gt", ast.GtE: "ge"}
+SYMBOL = dict(zip(OPS.values(), ("HAdd.hAdd", "HSub.hSub", "HMul.hMul", "HDiv.hDiv", "Eq", "Ne",
+                                 "LT.lt", "LE.le", "GT.gt", "GE.ge"), strict=True))
+IDENT = re.compile(r"[a-z][a-z0-9_]*")
+
+
+def term(node):
+    if isinstance(node, ast.Name) and IDENT.fullmatch(node.id):
+        return node.id
+    if isinstance(node, ast.Constant) and type(node.value) is int and node.value >= 0:
+        return node.value
+    if isinstance(node, ast.BinOp) and type(node.op) in OPS:
+        a, b = term(node.left), term(node.right)
+        if isinstance(node.op, ast.FloorDiv):
+            require(type(b) is int and b > 0, "expected positive literal divisor")
+        if isinstance(node.op, ast.Mult):
+            require(type(a) is int or type(b) is int, "expected linear arithmetic")
+        return OPS[type(node.op)], a, b
+    raise ValueError(f"unexpected region arithmetic: {ast.dump(node)}")
+
+
+@lru_cache(maxsize=65536)
+def comparison(text):
+    e = ast.parse(text.strip(), mode="eval").body
+    require(isinstance(e, ast.Compare) and len(e.ops) == 1 and type(e.ops[0]) in OPS,
+            "expected one arithmetic comparison")
+    return OPS[type(e.ops[0])], term(e.left), term(e.comparators[0])
+
+
+def variables(node):
+    if isinstance(node, str):
+        return {node}
+    if isinstance(node, int):
+        return set()
+    return variables(node[1]) | variables(node[2])
+
+
+def simplify(facts, goal):
+    """Weakening only. Dropping hypotheses makes a goal harder to prove."""
+    if goal in facts:
+        return (goal,)
+    # Mutually exclusive status and selector cases are kept together even
+    # if the status variable does not occur in the address.
+    opposite = {"lt":"ge","gt":"le","le":"gt","ge":"lt","eq":"ne","ne":"eq"}
+    seen = set()
+    equal = {}
+    for fact in facts:
+        op, a, b = fact
+        other = (opposite[op], a, b)
+        if other in seen:
+            return other, fact
+        if op == "eq" and isinstance(b, int):
+            if a in equal and b != equal[a][2]:
+                return equal[a], fact
+            equal[a] = fact
+        seen.add(fact)
+    live = variables(goal)
+    selected = set()
+    # Keep a connected component including the goal. Keep closed false
+    # guards too: e.g. a constant status excluding a success postcondition.
+    more = True
+    while more:
+        more = False
+        for fact in facts:
+            if fact in selected:
+                continue
+            used = variables(fact)
+            if not used or live & used:
+                selected.add(fact)
+                more |= bool(used - live)
+                live.update(used)
+    return tuple(dict.fromkeys(f for f in facts if f in selected))
+
+
+@dataclass(frozen=True)
+class Obligation:
+    variables: tuple
+    assumptions: tuple
+    conclusion: tuple
+
+    @staticmethod
+    def make(facts, goal, *, prune=True):
+        goal = comparison(goal)
+        facts = tuple(map(comparison, facts))
+        if prune:
+            facts = simplify(facts, goal)
+        names = {}
+
+        def rename(t):
+            if isinstance(t, tuple):
+                return t[0], rename(t[1]), rename(t[2])
+            if isinstance(t, str):
+                return names.setdefault(t, f"x{len(names)}")
+            return t
+        result = rename(goal)
+        hyps = tuple(rename(f) for f in facts)
+        return Obligation(tuple(names.values()), hyps, result)
+
+
+def capture(files):
+    obligations, sites, reports = {}, {}, {}
+    core = {p: files[CORE + p] for p in frame_regions.CORE}
+    shared = core["verified_ops.zig"]
+    for profile, reader, raw, default, rest in (
+        ("frame", frame_regions, core, None, ()),
+        ("memory", word_regions, files[MEMORY], MEMORY, ()),
+        ("stack", stack_regions, files[STACK], STACK, (shared,)),
+        ("kernels", search_regions, shared, CORE + "verified_ops.zig", ()),
+    ):
+        pending = []
+
+        def emit(name, line, kind, facts, goal):
+            vc = Obligation.make(facts, goal)
+            n = obligations.setdefault(vc, len(obligations))
+            pending.append((name, line, kind, n))
+
+        report = reader.analyze(raw, emit, *rest)
+        require(pending, f"{profile}: no region obligations")
+        reports[profile] = report
+        for name, line, kind, n in pending:
+            file = report.get("sources", {}).get(name, default)
+            if profile == "frame":
+                file = CORE + file
+            require(file in files and line > 0, f"{name}: missing source span {file}:{line}")
+            site = (file, name, line, kind)
+            sites.setdefault(site, set()).add(n)
+    return reports, list(obligations), [
+        dict(file=file, method=name, line=line, kind=kind, goals=sorted(indices))
+        for (file, name, line, kind), indices in sorted(sites.items())
+    ]
+
+
+
+def zag_term(t):
+    if isinstance(t, tuple):
+        return ".{." + t[0] + "," + zag_term(t[1]) + "," + zag_term(t[2]) + "}"
+    return json.dumps(t)
+
+
+def zig_plan(vcs):
+    program = ['const r = @import("Regions.zig");', 'const d = @import("Derive.zig");']
+    names = []
+    for i, vc in enumerate(vcs):
+        vs = ".{" + ",".join(map(json.dumps, vc.variables)) + "}"
+        hyps = ".{" + ",".join(map(zag_term, vc.assumptions)) + "}"
+        program.append(f"const c{i} = blk: {{ @setEvalBranchQuota(500000); "
+                       f"break :blk d.encode(r.prove({vs}, {hyps}, {zag_term(vc.conclusion)})); }};")
+        names.append(f"c{i}")
+    # A balanced concatenation avoids quadratic compiler allocations.
+    while len(names) > 1:
+        names = ['(' + ' ++ "," ++ '.join(names[i:i+2]) + ')' for i in range(0, len(names), 2)]
+    program += ['const plan = "[" ++ ' + names[0] + ' ++ "]";',
+                'export const zag_plan: [plan.len]u8 linksection("__DATA,__zag") = plan[0..plan.len].*;']
+    return "\n".join(program)
+
+
+def expected(vc):
+    def expr(t):
+        if not isinstance(t, tuple):
+            return t
+        return ["app", [SYMBOL[t[0]], expr(t[1]), expr(t[2])]]
+    result = expr(vc.conclusion)
+    for h in reversed(vc.assumptions):
+        result = ["implies", [expr(h), result]]
+    for name in reversed(vc.variables):
+        result = ["all", [["app", [["app", [name, "Nat"]]]], result]]
+    return result
+
+
+def script(vcs, plan):
+    require(len(plan) == len(vcs) > 0, "missing arithmetic claims")
+    lower = Lower("program")
+    lines, goals = ["import Init", "set_option maxHeartbeats 2000000"], []
+    for i, (vc, (statement, proof)) in enumerate(zip(vcs, plan, strict=True)):
+        require(statement == expected(vc), f"obligation {i}: region policy changed the required goal")
+        goal = f"Zag.Region.obligation{i}"
+        goals.append(goal)
+        lines.append(f"def {goal} : Prop := {lower.term(statement)}")
+        lines.append(f"theorem Zag.checked{i} : {goal} := by")
+        lines.append(f"  unfold {goal}")
+        lines.append("  " + lower.proof(proof).replace("\n", "\n  "))
+    return "\n".join(lines) + "\n", goals
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def snapshot(project):
+    root = project.resolve(strict=True)
+    files = {}
+    for name in FILES:
+        path = root / name
+        require(path.resolve() == path and path.is_file(), f"expected a regular file: {path}")
+        files[name] = path.read_bytes()
+    return files
+
+
+def verify(work, files, vcs, tools, libraries, timeout, zig_pin, lean_pin, sites):
+    zig, lean = tools("zig"), tools("lean")
+
+    def run(argv, label):
+        p = subprocess.run(argv, cwd=work, capture_output=True, timeout=timeout, text=True)
+        if p.returncode:
+            msg = p.stderr + p.stdout
+            match = re.search(r'Proof\.lean:(\d+):', msg)
+            if match:
+                i = int(match[1])
+                matches = re.findall(r'theorem Zag.checked([0-9]+)', '\n'.join(proof.splitlines()[:i]))
+                if matches:
+                    n = int(matches[-1])
+                    where = next(s for s in sites if n in s["goals"])
+                    label += f": {where['file']}:{where['line']} {where['method']} {where['kind']}"
+            raise ValueError(label + "\n" + msg[:2800])
+        return p.stdout.strip()
+
+    require(run([zig, "version"], "missing Zig") == zig_pin, "expected Zig " + zig_pin)
+    require(run([lean, "--version"], "missing Lean").startswith(
+        "Lean (version " + lean_pin.split(":v")[1] + ","), "expected " + lean_pin)
+    for name, data in files.items():
+        path = work / name
+        path.parent.mkdir(exist_ok=True, parents=True)
+        path.write_bytes(data)
+        run([zig, "ast-check", name], f"Zig parser rejected {name}")
+    (work / "Derive.zig").write_bytes(libraries["Derive.zag"])
+    (work / "Regions.zig").write_bytes(libraries["Regions.zag"].replace(b'"zag/Derive"', b'"Derive.zig"'))
+    (work / "Replay.lean").write_bytes(libraries["Replay.lean"])
+    (work / "claims.zig").write_text(zig_plan(vcs))
+    proof = ""
+    run([zig, "build-obj", "claims.zig", "-OReleaseFast", "-fllvm", "-fstrip"],
+        "Zag region proof construction failed")
+    plan = plan_section((work / "claims.o").read_bytes())
+    proof, goals = script(vcs, plan)
+    (work / "Proof.lean").write_text(proof)
+    run([lean, "-j2", "-DwarningAsError=true", "-o", "Proof.olean", "Proof.lean"],
+        "region proof not established")
+    replay = run([lean, "-j2", "--run", "Replay.lean", *goals], "kernel replay failed")
+    require(replay == f"kernel replay accepted {len(goals)}", "incomplete kernel replay")
+    return digest(proof.encode()), replay
+
+
+def run(opts, root, zig_pin, lean_pin, tools, publish):
+    require(opts.timeout > 0, "timeout must be positive")
+    require(not (opts.plan and (opts.record or opts.against)), "--plan cannot produce or validate receipts")
+    files = snapshot(opts.checkout)
+    libraries = {n: (root / "lib" / n).read_bytes() for n in ("Regions.zag", "Derive.zag", "Replay.lean")}
+    modules = (Path(__file__), *(Path(m.__file__) for m in
+               (frame_regions, stack_regions, word_regions, search_regions)),
+               *(root / "compiler" / f for f in ("frame_syntax.py", "safe_policy.py", "comptime.py", "capture.py")),
+               root / "zag")
+    drivers = {str(p.relative_to(root)): digest(p.read_bytes()) for p in modules}
+    profiles, vcs, sites = capture(files)
+    index = sorted(p.relative_to(opts.checkout).as_posix() for p in (opts.checkout / "src").rglob("*.zig") if p.is_file())
+    report = {
+        "format": "zag.regions.1", "profile": "guillotine", "whole_project": False,
+        "zig_inputs": {k: digest(v) for k, v in files.items()},
+        "libraries": {k: digest(v) for k, v in libraries.items()}, "checker": drivers,
+        "profiles": profiles, "sites": sites, "obligations": [vars(v) for v in vcs],
+        "other_src_zig_files": [f for f in index if f not in files],
+        "trusted": ["source readers, effect summaries and verification-condition generation",
+                    "scope-specific caller contracts, initialized live storage, target ABI",
+                    "defined scalar operations, Zig semantics, compiler, allocator and Lean kernel"],
+    }
+    if not opts.plan:
+        with tempfile.TemporaryDirectory(prefix="zag-regions-") as temp:
+            proof, replay = verify(Path(temp), files, vcs, tools, libraries, opts.timeout, zig_pin, lean_pin, sites)
+        report.update(proof=proof, replay=replay, zig=zig_pin, lean=lean_pin)
+        require(files == snapshot(opts.checkout), "source changed during region verification")
+        require(all((root / "lib" / k).read_bytes() == v for k, v in libraries.items()),
+                "proof library changed during verification")
+        require(all(digest((root / k).read_bytes()) == v for k,v in drivers.items()),
+                "checker changed during verification")
+        if opts.against:
+            require(json.loads(opts.against.read_text()) == json.loads(json.dumps(report)), "stale region receipt")
+        if opts.record:
+            publish([(opts.record, (json.dumps(report, indent=2) + "\n").encode(), False)])
+    if opts.json:
+        print(json.dumps({"status": "plan" if opts.plan else "proved-conditional", "report": report}))
+        return
+    print(f"Guillotine · {len(files)} source files with selected functions · {len(index)} src Zig files present")
+    for key, profile in profiles.items():
+        print(f"  {key}: {len(profile['methods'])} declarations")
+    print("Analysis only · no proofs checked" if opts.plan else report["replay"])
+    print(f"{len(vcs)} arithmetic obligations · conditional on caller frames and trusted source extraction")
+    print("Partial coverage · use --json to inspect exact methods, assumptions and omitted files")

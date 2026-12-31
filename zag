@@ -358,6 +358,13 @@ def main():
         epilog="Start with 'zag doctor' and 'zag init counter'. Run 'zag COMMAND --help' for details.")
     parser.add_argument("--version", action="store_true", help="show revision and toolchain pins")
     sub = parser.add_subparsers(dest="command", required=True)
+    regions = sub.add_parser("check-regions", help="prove memory-region obligations in an existing Guillotine checkout")
+    regions.add_argument("checkout", type=Path, help="root of the unchanged Guillotine source tree")
+    regions.add_argument("--plan", action="store_true", help="show coverage without running a prover")
+    regions.add_argument("--json", action="store_true", help="show every condition, scope, and source location")
+    regions.add_argument("--record", type=Path, help="write a new receipt after kernel replay")
+    regions.add_argument("--against", type=Path, help="replay and require agreement with an existing receipt")
+    regions.add_argument("--timeout", type=float, default=240, help="seconds per proof phase")
     sub.add_parser("init", help="create a starter or named example in a new or empty PATH")
     sub.add_parser("guide", help="read the offline tutorial, API reference or project guide")
     sub.add_parser("doctor", help="check tools, run the starter and replay its proof (--air for patched Zig)")
@@ -402,6 +409,9 @@ def main():
             p.add_argument("--against", type=Path, help="require a matching receipt and recheck")
             p.add_argument("--timeout", type=float, default=90, help="seconds per proof phase")
     opts = parser.parse_args()
+    if opts.command == "check-regions":
+        from compiler import regions
+        return regions.run(opts, ROOT, ZIG, LEAN, tool, publish)
     opts.policy = getattr(opts, "policy", None)
     opts.function = getattr(opts, "function", None)
     if getattr(opts, "safe", False):
@@ -510,7 +520,7 @@ def main():
 
 
 def fail(message, status="failed"):
-    if "--json" in sys.argv and len(sys.argv) > 1 and sys.argv[1] in ("build", "check"):
+    if "--json" in sys.argv and len(sys.argv) > 1 and sys.argv[1] in ("build", "check", "check-regions"):
         print(json.dumps({"status": status, "error": str(message)}))
     else:
         print(f"zag: {message}", file=sys.stderr)
