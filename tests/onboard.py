@@ -185,7 +185,7 @@ class Onboarding(unittest.TestCase):
         self.command(launcher, "init", "missing", "--example", "typo", fail="unknown example")
         self.assertFalse((self.work / "missing").exists())
         self.command(launcher, "guide", "typo", fail="usage:")
-        for topic in ("learn", "authoring", "projects", "pixel", "ownership", "install"):
+        for topic in ("learn", "authoring", "projects", "pixel", "ownership", "safe", "safety-proofs", "install"):
             path = Path(self.command(launcher, "guide", topic, "--path").strip())
             self.assertTrue(path.is_relative_to(home / "tools"))
             self.assertEqual(self.command(launcher, "guide", topic), path.read_text())
@@ -194,6 +194,14 @@ class Onboarding(unittest.TestCase):
         blocks = re.findall(r"```sh\n(.*?)```", walkthrough, re.S)
         self.assertEqual(len(blocks), 5)
         env["PATH"] = str(launcher.parent) + os.pathsep + env["PATH"]
+        creation = self.command(launcher, "init", "ramp", "--example", "safe")
+        self.assertIn("run --safe ramp/main.zig --entry checksum --arg 4", creation)
+        self.assertEqual((self.work / "ramp/safe.zig").read_bytes(), (ROOT / "lib/safe.zig").read_bytes())
+        self.assertTrue(self.command(launcher, "run", "--safe", "ramp/main.zig",
+                                     "--entry", "checksum", "--arg", "4").endswith("20\n"))
+        self.assertTrue(self.command(launcher, "run", "--safe", "ramp/bytes.zig", "--text", "abc").endswith("294\n"))
+        self.assertIn("kernel replay accepted 4", self.command(launcher, "check", "--safe",
+                      "ramp/main.zig", "--policy", "ramp/FirstFailure.zag"))
         sample = self.command(launcher, "init", "loans", "--example", "ownership")
         self.assertIn("check loans/app.zig --policy ownership", sample)
         self.assertIn("kernel replay accepted 2",

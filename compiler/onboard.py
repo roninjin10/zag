@@ -51,8 +51,9 @@ EXAMPLES = {
     "batch": ("examples/policies", ("batch.zag", "Gas.zag")),
     "ownership": ("examples/ownership", ("app.zig", "library.zig", "Rules.zag", "main.zag",
                                           "publish.zag", "Freeze.zag", "words.zag", "src/operations.zig")),
+    "safe": ("examples/safe", ("main.zig", "pixels.zig", "bytes.zig")),
 }
-GUIDES = ("learn", "authoring", "projects", "pixel", "ownership", "install")
+GUIDES = ("learn", "safe", "safety-proofs", "authoring", "projects", "pixel", "ownership", "install")
 
 
 def _init(root, target, example):
@@ -62,6 +63,9 @@ def _init(root, target, example):
         raise ValueError(f"{target} already exists. Choose a new path or an empty directory.")
     folder, names = EXAMPLES[example]
     files = {name: (root / folder / name).read_bytes() for name in names}
+    if example == "safe":
+        files["safe.zig"] = (root / "lib/safe.zig").read_bytes()
+        files["FirstFailure.zag"] = (root / "examples/safety-proofs/FirstFailure.zag").read_bytes()
     target.mkdir(parents=True, exist_ok=True)
     for name, data in files.items():
         path = target / name
@@ -70,7 +74,12 @@ def _init(root, target, example):
             out.write(data)
     cli = _cli()
     entry = shlex.quote(str(target / names[0]))
-    print(f"Created {target} with " + ", ".join(names))
+    print(f"Created {target} with " + ", ".join(files))
+    if example == "safe":
+        print(f"  {cli} run --safe {entry} --entry checksum --arg 4")
+        print(f"  {cli} check --safe {entry} --policy {shlex.quote(str(target / 'FirstFailure.zag'))}")
+        print(f"Read the safety contract with {cli} guide safe.")
+        return
     if example != "fee":
         print(f"  {cli} run {entry}")
     if example == "ownership":
@@ -238,7 +247,7 @@ def dispatch(argv, root):
              "doctor": "doctor [--air]", "version": "version", "--version": "--version"}
     if cmd not in usage:
         if cmd in {"run", "build", "reflect", "check", "watch"} and not {"-h", "--help"}.intersection(args):
-            checking = cmd in {"check", "watch"} or (cmd == "build" and "--checked" in args)
+            checking = cmd in {"check", "watch"} or (cmd == "build" and "--checked" in args) or "--safe" in args
             _discover(root, ("zig", "lean") if checking else ("zig",))
         return None
     if args in (["-h"], ["--help"]):

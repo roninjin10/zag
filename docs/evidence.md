@@ -1,5 +1,9 @@
 # What an accepted claim means
 
+The [Safe Zag gate](safe.md) uses a separate closed source profile and
+mandatory safety theorems for every public root. The optional proof
+drivers and LLVM flow policies described here do not enforce that profile.
+
 ## Language and phase boundary
 
 The [author guide](authoring.md) describes the proof phase. A UTF-8 runtime unit ends at the first column-zero line beginning with `proof `. The driver writes the prefix to a private `unit.zig`. The native linker uses C ABI exports and expects `export fn main() c_int` for executables. A [project](projects.md) can import local Zig modules, data and Zig's installed libraries. The driver snapshots the transitive graph of literal runtime imports, embeds and local proof libraries. Arbitrary external comptime inputs, build scripts and user package maps are outside this profile.

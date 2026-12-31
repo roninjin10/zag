@@ -21,6 +21,8 @@ See [setup and recovery](install.md) or run `zag guide install`.
 | `zag run counter/main.zag` | Build and run with proofs erased |
 | `zag reflect counter/main.zag` | Print typed blocks for the proof program |
 | `zag check counter/main.zag` | Capture the program and replay the claims |
+| `zag init ramp --example safe` | Create a [Safe Zag](safe.md) program using fallible allocation and slice borrows |
+| `zag run --safe ramp/main.zig --entry checksum --arg 4` | Verify all entries and run the checksum |
 | `zag check app.zig --policy ownership` | Check every compiled function export under the [ownership policy](ownership.md) |
 | `zag watch counter/main.zag` | Recheck edits, including imports, until Ctrl-C |
 | `zag build counter/main.zag --checked -o app` | Publish a fresh executable only after proof replay |

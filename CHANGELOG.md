@@ -47,3 +47,10 @@ without extending its storage lifetime. Custom flow policies should inspect
 without a manual wrapper, including a function imported from another file.
 Supply a [separate contract](examples/pixel/Bounds.zag) for pointer inputs.
 This analysis mode cannot publish an object.
+
+Added [Safe Zag](docs/safe.md) for a sequential subset of Zig. Every
+public entry requires an independently replayed safety derivation.
+Programs can use dynamic buffers, scoped loans, returned views, transfers,
+loops and recoverable allocation failure. Try `zag init ramp --example safe`
+and `zag guide safe`. Earlier modes still accept ordinary Zig under their
+own contracts. Regenerate development receipts after upgrading.

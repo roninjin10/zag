@@ -26,6 +26,15 @@ project needs no Zag files, dependencies or build changes.
    Never substitute a copied function, weaken the contract or count a
    sample run as proof.
 
+## Try the mandatory safety check first
+
+For a root that fits [the sequential Safe Zag subset](safe.md), run
+`./zag check --safe "$project/main.zig" --json`. This checks every public
+root and its helpers. Report exactly which file, entries and policy were
+checked. Keep existing code unchanged. If the root is unsupported, say so
+and identify narrower claims separately. A successful selected-function
+claim cannot stand in for this check.
+
 ## Check one function directly
 
 Use `./zag check "$project/file.zig" --function next --json` for a
