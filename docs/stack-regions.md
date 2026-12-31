@@ -90,7 +90,9 @@ python3 tests/stack_regions.py "$GUILLOTINE"
 
 This tests the translation and source locations. The integrated Zag check
 performs kernel replay separately. At the linked revision the reader consumes
-55 stack methods and eight imported functions and emits 98 obligations.
+55 stack methods and eight imported functions and emits 101 obligations.
+Push, pop and a binary reduction must move the stack pointer by exactly
+one slot. This is also the postcondition used by memory handlers.
 Of these, 32 check the literal `u8` arguments of the numbered DUP and SWAP
 forwarders. The `init` and `size` forwarders, `stack_limit` and the assertion
 helper have no independent arithmetic obligations.

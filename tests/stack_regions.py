@@ -87,6 +87,13 @@ class StackRegions(unittest.TestCase):
                 self.assertIn("words >= 1", facts)
                 self.assertEqual(goal, "top + 32 * (0 + 1) <= 18446744073709551616")
 
+    def test_handler_stack_effects(self):
+        effects = {name: goal for name, _, k, _, goal in self.vcs if k == "one_slot_effect"}
+        self.assertEqual(effects, dict.fromkeys(("push_unsafe", "pop_unsafe", "binary_op_unsafe"), "1 == 1"))
+        altered = self.stack.replace(b"self.stack_ptr += 1;", b"self.stack_ptr += 0;", 1)
+        _, vcs = read(altered, self.ops)
+        self.assertIn(("pop_unsafe", "0 == 1"), [(m, g) for m, _, k, _, g in vcs if k == "one_slot_effect"])
+
     def test_changed_operands_drive_obligations(self):
         # Check the emitted formulas, independent of kernel acceptance.
         for path, old, new, method, kind, expected in [

@@ -46,6 +46,16 @@ class Regions(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing arithmetic"):
             r.script([a], (([], claims), []))
 
+    def test_same_name_cannot_weaken_the_trace(self):
+        model = r.required_trace_model()
+        r.validate_trace(model)
+        for i in (1, 2, 3, 4):
+            with self.subTest(key=model[i][1]):
+                candidate = r.required_trace_model()
+                candidate[i][-1] = "True"
+                with self.assertRaisesRegex(ValueError, "trace policy"):
+                    r.validate_trace(candidate)
+
     def test_cli_scope(self):
         def cli(*args):
             p = subprocess.run([ROOT / "zag", "check-regions", project, "--json", "--plan", *args],

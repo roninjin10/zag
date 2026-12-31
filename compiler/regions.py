@@ -278,6 +278,57 @@ def expected(vc):
 TRACE = ("Forward", "Backward", "ZeroFill")
 
 
+def required_trace_model():
+    """Independently fix the effect and postcondition of each accepted schedule.
+
+    The author supplies the theory and all tactics in Zag. Check the logical
+    declarations separately from their proofs before submitting either.
+    """
+    def node(tag, *xs):
+        return [tag, list(xs)]
+
+    def app(*xs):
+        return node("app", *xs)
+
+    def forall(names, goal):
+        return node("all", app(*(app(n, "Bytes" if n == "m" else "Nat") for n in names)), goal)
+
+    def lam(names, body):
+        return node("lambda", app(*names), body)
+
+    heap = node("implies", "Nat", "Nat")
+    args = app(app("m", "Bytes"), app("w", "Bytes"), app("v", node("implies", "Bytes", "Bytes")))
+    write = node("if", node("eq", "p", app("w", "n")), app("v", "prev", "n"), app("prev", "p"))
+    step = node("let", "prev", app("stores", "m", "w", "v", "n"), lam(["p"], write))
+    clauses = app(app(app("Nat.zero"), "m"), app(app("Nat.succ", "n"), step))
+    result = [["alias", "Bytes", heap], ["definition", "stores", args, node("implies", "Nat", "Bytes"), clauses]]
+    for key in TRACE:
+        reverse, fill = key == "Backward", key == "ZeroFill"
+        base = "lo" if fill else "dst"
+        k = app("HSub.hSub", "n", app("Nat.succ", "k")) if reverse else "k"
+        dest = lam(["k"], app("HAdd.hAdd", base, k))
+        source = app("HAdd.hAdd", "src", k)
+        value = lam([["hole"], ["hole"]], 0) if fill else lam(["heap", "k"], app("heap", source))
+        after = app("stores", "m", dest, value, "n")
+        expected_value = 0 if fill else app("m", app(lam(["k"], source), "i"))
+        inside = forall(["i"], node("implies", app("LT.lt", "i", "n"),
+                                   node("eq", app(after, app(dest, "i")), expected_value)))
+        other = app("Or", app("LT.lt", "p", base), app("LE.le", app("HAdd.hAdd", base, "n"), "p"))
+        outside = forall(["p"], node("implies", other, node("eq", app(after, "p"), app("m", "p"))))
+        goal = node("both", inside, outside)
+        if not fill:
+            order = app("GT.gt" if reverse else "LT.lt", "dst", "src")
+            goal = node("implies", order, goal)
+        args = ["m", "lo", "n"] if fill else ["m", "dst", "src", "n"]
+        result.append(["define", key, app(), "Prop", forall(args, goal)])
+    return result
+
+
+def validate_trace(model):
+    require([x for x in model if x[0] != "theorem"] == required_trace_model(),
+            "trace policy changed a required operation or postcondition")
+
+
 def script(vcs, bundle):
     (model, claims), plan = bundle
     require([c[0] for c in claims] == list(TRACE), "missing region trace claim")
@@ -292,6 +343,7 @@ def script(vcs, bundle):
         lines.append(f"theorem Zag.checked{i} : {goal} := by")
         lines.append(f"  unfold {goal}")
         lines.append("  " + lower.proof(proof).replace("\n", "\n  "))
+    validate_trace(model)
     lines += [lower.declaration(decl) for decl in model]
     for key, proof in claims:
         lines.append(f"theorem Zag.checked{len(goals)} : {key} := by")

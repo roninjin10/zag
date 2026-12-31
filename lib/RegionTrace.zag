@@ -97,7 +97,10 @@ fn transferProof(comptime backward: bool) d.Claim {
     const key = if (backward) "Backward" else "Forward";
     const w = writer(backward);
     const v = reader(backward);
-    const addr = .{ d.lambda(.{"k"}, address("src", backward)), "i" };
+    // Instantiate the source before arithmetic normalization. An applied
+    // lambda may otherwise be treated as an independent numeric atom.
+    const delta = if (backward) d.term(.{ "HSub.hSub", "n", .{ "Nat.succ", "i" } }) else d.term("i");
+    const addr = .{ "HAdd.hAdd", "src", delta };
     return d.claim(key, seq(.{
         d.unfold(key),
         intro(.{ "m", "dst", "src", "n", "order" }),

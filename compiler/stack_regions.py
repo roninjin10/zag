@@ -154,6 +154,7 @@ class Proof:
 
     def advance(self):
         step, = self.s.take("self.stack_ptr += $num;")
+        self.prove("one_slot_effect", f"{step} == 1")
         new = f"sp + {step}"
         self.prove("pointer", f"{new} <= cap")
         self.prove("initialized_suffix", "slot >= sp", [f"slot >= {new}", "slot <= cap"])
@@ -291,6 +292,7 @@ def primitives(p):
             s.take("@branchHint(.likely);")
             s.take("self.assert(@intFromPtr(self.stack_ptr) > @intFromPtr(self.stack_limit()), $str);")
             step, = s.take("self.stack_ptr -= $num;")
+            p.prove("one_slot_effect", f"{step} == 1")
             p.prove("pointer_subtraction", f"sp >= {step}")
             new = f"(sp - {step})"
             offset, = s.take("self.stack_ptr[$num] = value;")
