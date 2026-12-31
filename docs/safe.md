@@ -80,9 +80,21 @@ and step, ownership transfer, cleanup nesting, return and branch order.
 It requires the same entry signatures and exact command trees, including
 the text launcher's copy loop. Any mismatch blocks publication. Remove
 `// zig fmt: off` in files submitted to this mode. No formatter writes
-to the source files. Both readers and Zig's interpretation of the source
-remain trusted. Agreement is a check on translation, not a formal proof
-that Zig generates equivalent machine code.
+to the source files.
+
+The second reader also retains a tree of resolved operations for each
+public entry. In this tree a byte loop is one operation and an input
+adapter is one operation. [Zag](../lib/Source.zag) defines how to expand
+both into assignments, tests, indexed memory operations and loans. It
+also defines the expansion of each ownership scope and checked primitive.
+The kernel checks that the expansion equals the exact command tree used
+in the proof. This includes the nesting of cleanup on failure and the
+intermediate steps observed at every execution depth. Use `reflect --safe`
+with `--backend` to inspect `Zag.Input`, `Zag.Subject` and the equality
+`agrees`. Receipts bind both `resolved` and `entries`.
+
+This equality starts after parsing, name resolution and call expansion.
+Both readers and Zig's interpretation of the source remain trusted.
 
 The [Zag library](../lib/Safety.zag) constructs a derivation by induction
 on execution depth. The mandatory statement for each entry is
@@ -101,8 +113,8 @@ The [execution model](../lib/Semantics.zag) uses byte alignment, wrapping
 64-bit arithmetic and logical slices with writeback. The execution rules,
 safety statement and proofs are Zag comptime declarations. Lean elaborates
 and checks the generated module. The strict Zig reader, elaboration and
-agreement with Zig evaluation,
-the runtime's implementation of the primitives, the entry adapter,
+agreement with Zig evaluation, the runtime's implementation of the
+primitives, the entry adapter,
 allocator, compiler, linker, kernel and host remain trusted. There is no
 machine-code refinement proof. Unsupported operations are rejected.
 Arbitrary Zig, raw pointers, user foreign calls, pointer-valued entries,

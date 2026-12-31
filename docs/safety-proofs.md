@@ -81,7 +81,13 @@ proves the following facts in the kernel.
 3. Induction over evaluation depth extends the primitive result to all
    commands, including loops. It covers all inputs and all allocation
    oracles. The checker elaborates this argument once for the module.
-4. Each entry separately proves that it satisfies the typing judgment.
+4. For each entry, [zag/Source](../lib/Source.zag) expands the independently
+   resolved operations into commands. In the generated proof, `agrees`
+   identifies the exact command tree with that expansion. The proof of
+   `typed` transports the computed typing result along this equality.
+   Replacing even a scalar return by a different well-typed return fails
+   the equality check.
+5. Each entry separately proves that it satisfies the safety statement.
    Starting with an empty heap, every observed outcome has no fault and
    leaves the heap empty after scope cleanup. A depth cutoff is an
    observation with cleanup, without a termination guarantee.

@@ -263,7 +263,7 @@ def generate(zig, work, entries, timeout, policy=None):
     folder = work / "derivation"
     folder.mkdir()
     libraries, files = {}, {}
-    bundled = {"zag/" + k: LIB / (k + ".zag") for k in ("Safety", "Derive", "Semantics")}
+    bundled = {"zag/" + k: LIB / (k + ".zag") for k in ("Safety", "Derive", "Semantics", "Source")}
 
     def stage(path, root):
         if path in files:

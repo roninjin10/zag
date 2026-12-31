@@ -152,15 +152,20 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def make_proof(entries, derivations):
+def make_proof(entries, resolved, derivations):
     from textwrap import indent
+    from .safe_correspondence import quote
+    from .safe_policy import Lower
     bodies = derivations.bodies
     require(len(bodies) == len(entries) > 0, "missing safety derivations")
+    require(resolved.keys() == entries.keys(), "missing resolved source operations")
     parts = ["import Init", "set_option maxHeartbeats 5000000",
              "set_option maxRecDepth 4096", "namespace Zag.Safe",
              derivations.shared, "end Zag.Safe", "open Zag.Safe"]
     goals = []
     for i, ((name, c), body) in enumerate(zip(entries.items(), bodies)):
+        source = Lower("program").term(quote(resolved[name]))
+        parts.append(f"def Zag.Input.{name} : Source := {source}")
         parts.append(f"def Zag.Subject.{name} : Cmd := {command(c)}")
         goal = f"Zag.Safe.Safe Zag.Subject.{name}"
         goals.append(goal)
@@ -250,7 +255,7 @@ def run(opts, root, flags, zig_pin, lean_pin, tool, publish):
 
         version = execute([zig,"version"],"Zig version check failed")
         require(version == zig_pin, f"need Zig {zig_pin}, got {version}")
-        validate_native(zig,work,timeout,original,source_modules,runtime,entries,funcs)
+        resolved = validate_native(zig,work,timeout,original,source_modules,runtime,entries,funcs)
         for name, raw in native.items():
             p = work / name
             p.parent.mkdir(exist_ok=True, parents=True)
@@ -260,7 +265,7 @@ def run(opts, root, flags, zig_pin, lean_pin, tool, publish):
                 "Safe Zig compilation failed")
         obj = (work/"unit.o").read_bytes()
         derivations, libraries = generate(zig,work,entries,timeout,opts.policy)
-        script, goals = make_proof(entries,derivations)
+        script, goals = make_proof(entries,resolved,derivations)
         inputs = {**native, "unit.o":obj, "Proof.lean":script,
                   "Replay.lean":base[lib/"Replay.lean"], "lean-toolchain":base[root/"lean-toolchain"]}
         for key in ("Proof.lean","Replay.lean","lean-toolchain"):
@@ -298,6 +303,7 @@ def run(opts, root, flags, zig_pin, lean_pin, tool, publish):
             "wrapper":digest(native["entry.zig"]), "launcher":launcher, "object":digest(obj),
             "proof":digest(script), "goals":goals,
             "entries":{k:digest(command(v).encode()) for k,v in entries.items()},
+            "resolved":{k:digest(json.dumps(v,separators=(",",":")).encode()) for k,v in resolved.items()},
             "trusted":{str(k.relative_to(root)):digest(v) for k,v in base.items()},
             "libraries":{library_name(k):digest(v) for k,v in libraries.items()},
         }

@@ -1,0 +1,85 @@
+//! Expansion of the resolved operations produced by the independent source
+//! reader. Names and calls have already been resolved. Keep byte traversal,
+//! input copying and ownership scopes intact until this expansion is checked.
+const d = @import("zag/Derive");
+
+const ref = .{ "r", "Ref" };
+const token = .{ "t", "Nat" };
+const index = .{ "i", "Nat" };
+const rw = .{ "rw", "Bool" };
+const size = .{ "n", "Expr" };
+const dst = .{ "dst", "Nat" };
+const offset = .{ "offset", "Expr" };
+const value = .{ "v", "Expr" };
+const begin = .{ "lo", "Expr" };
+const end = .{ "hi", "Expr" };
+const testExpr = .{ "g", "Guard" };
+const body = .{ "body", "Source" };
+const other = .{ "other", "Source" };
+
+const source = blk: {
+    @setEvalBranchQuota(100000);
+    break :blk d.data("Source", .{
+        .{"skip"}, .{ "assign", dst, value }, .{ "read", dst, ref, offset },
+        .{ "write", ref, offset, value }, .{ "resize", ref, size },
+        .{ "seq", body, other }, .{ "conditional", testExpr, body, other },
+        .{ "repeatWhile", testExpr, body },
+        .{ "allocDefer", ref, size, body }, .{ "takeDefer", ref, token, body },
+        .{ "view", ref, token, begin, end, body },
+        .{ "window", ref, token, begin, end, body },
+        .{ "forBytes", ref, token, index, dst, body },
+        .{ "byteEntry", ref, token, rw, index, size, body },
+    }, false);
+};
+
+const zero = .{ "Expr.val", 0 };
+const i = .{ "Expr.reg", "i" };
+const next = .{ "Expr.bin", "Bin.add", i, .{ "Expr.val", 1 } };
+const start = .{ "Cmd.atom", .{ "Op.set", "i", zero } };
+const step = .{ "Cmd.atom", .{ "Op.set", "i", next } };
+const inner = .{ "expand", "x" };
+const that = .{ "expand", "y" };
+
+// The sequence shape matters. Preserve balanced blocks and erase empty
+// statements in exactly the same order as the command semantics observes.
+fn traversal() d.Term {
+    const child = .{ "Ref.mk", "r.slot", "t" };
+    const read = .{ "Cmd.atom", .{ "Op.load", "dst", child, i } };
+    const first = d.match(inner, .{
+        .{ .{"Cmd.skip"}, read },
+        .{ "c", .{ "Cmd.seq", read, "c" } },
+    });
+    const cond = .{ "Guard.mk", "Rel.lt", i, .{ "Expr.len", child } };
+    const loop = .{ "Cmd.loop", cond, .{ "Cmd.seq", first, step } };
+    return d.term(.{ "Cmd.loan", "r", "t", "false", zero, .{ "Expr.len", "r" },
+        .{ "Cmd.seq", start, loop } });
+}
+
+fn copyInput() d.Term {
+    const write = .{ "Cmd.atom", .{ "Op.store", "r", i, .{ "Expr.inputByte", "i" } } };
+    const loop = .{ "Cmd.loop", .{ "Guard.mk", "Rel.lt", i, "n" }, .{ "Cmd.seq", write, step } };
+    const call = .{ "Cmd.loan", "r", "t", "rw", zero, "n", inner };
+    return d.term(.{ "Cmd.localBuf", "r", "n", .{ "Cmd.seq", .{ "Cmd.seq", start, loop }, call } });
+}
+
+const expand = blk: {
+    @setEvalBranchQuota(100000);
+    break :blk d.definition("expand", .{}, d.implies("Source", "Cmd"), .{
+        .{ .{"Source.skip"}, "Cmd.skip" },
+        .{ .{ "Source.assign", "dst", "v" }, .{ "Cmd.atom", .{ "Op.set", "dst", "v" } } },
+        .{ .{ "Source.read", "dst", "r", "offset" }, .{ "Cmd.atom", .{ "Op.load", "dst", "r", "offset" } } },
+        .{ .{ "Source.write", "r", "offset", "v" }, .{ "Cmd.atom", .{ "Op.store", "r", "offset", "v" } } },
+        .{ .{ "Source.resize", "r", "n" }, .{ "Cmd.atom", .{ "Op.grow", "r", "n" } } },
+        .{ .{ "Source.seq", "x", "y" }, .{ "Cmd.seq", inner, that } },
+        .{ .{ "Source.conditional", "g", "x", "y" }, .{ "Cmd.branch", "g", inner, that } },
+        .{ .{ "Source.repeatWhile", "g", "x" }, .{ "Cmd.loop", "g", inner } },
+        .{ .{ "Source.allocDefer", "r", "n", "x" }, .{ "Cmd.localBuf", "r", "n", inner } },
+        .{ .{ "Source.takeDefer", "r", "t", "x" }, .{ "Cmd.move", "r", "t", inner } },
+        .{ .{ "Source.view", "r", "t", "lo", "hi", "x" }, .{ "Cmd.loan", "r", "t", "false", "lo", "hi", inner } },
+        .{ .{ "Source.window", "r", "t", "lo", "hi", "x" }, .{ "Cmd.loan", "r", "t", "true", "lo", "hi", inner } },
+        .{ .{ "Source.forBytes", "r", "t", "i", "dst", "x" }, traversal() },
+        .{ .{ "Source.byteEntry", "r", "t", "rw", "i", "n", "x" }, copyInput() },
+    });
+};
+
+pub const definitions = .{ source, expand };

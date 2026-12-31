@@ -214,8 +214,14 @@ fn preservation() d.Claim {
 
 pub fn prove(comptime entry: Entry) d.Proof {
     check(&.{}, entry.body);
+    // The independent reading retains source operations such as a for
+    // loop. Reduce their expansion and use the checked equality to transport
+    // the typing proof to the precise command tree selected by the compiler.
+    const source = "Zag.Input." ++ entry.name;
     return seq(.{
-        d.lemma("typed", d.claim(d.eq(.{ "check", "empty", d.subject }, "true"), d.refl)),
+        d.lemma("agrees", d.claim(d.eq(d.subject, .{ "expand", source }), d.refl)),
+        d.lemma("typed", d.claim(d.eq(.{ "check", "empty", d.subject }, "true"),
+            exact(.{ "Eq.trans", .{ "congrArg", .{ "check", "empty" }, "agrees" }, "rfl" }))),
         d.intro(.{ "a", "fuel", "inputs" }),
         d.obtain("result", .{ "preserve", "a", "fuel", "empty", .{ "initial", "inputs" },
             d.subject, d.lambda(.{"i"}, "rfl"), "typed" }),
@@ -299,7 +305,7 @@ pub fn theory() Str {
     const small = .{ "small", .{ "LT.lt", "i", "n" } };
     const inOld = .{ "LT.lt", "i", "b.size" };
     const resized = .{ d.field(.{ "resize", "b", "n" }, "byte"), d.pair("i", "small") };
-    return d.theory(@import("zag/Semantics").definitions ++ .{
+    return d.theory(@import("zag/Semantics").definitions ++ @import("zag/Source").definitions ++ .{
         typing(),
         theorem("prefixKept", .{ buf, n, i, small, .{ "old", inOld } },
             d.eq(resized, .{ "b.byte", d.pair("i", "old") }), d.simplify(.{ "resize", "old" }, null)),

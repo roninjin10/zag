@@ -6,6 +6,7 @@ import tempfile
 import unittest
 
 from check import ROOT, ZAG, command
+from compiler.safe import make_proof
 from compiler.safe_policy import Lower, generate
 
 POLICY = ROOT / "examples/safety-proofs/FirstFailure.zag"
@@ -29,7 +30,7 @@ class SafetyLibrary(unittest.TestCase):
         program = ("localBuf", OWNER, SIZE, ("seq", loan, ("atom", ("grow", OWNER, SIZE))))
         proofs, files = self.derive(program, POLICY)
         self.assertEqual(set(files), {ROOT / "lib/Safety.zag", ROOT / "lib/Derive.zag",
-                                      ROOT / "lib/Semantics.zag", POLICY})
+                                      ROOT / "lib/Semantics.zag", ROOT / "lib/Source.zag", POLICY})
         self.assertEqual(files[POLICY], POLICY.read_bytes())
         self.assertEqual(len(proofs.bodies), 1)
         self.assertIn("Zag.Subject.sum", proofs.bodies[0])
@@ -48,6 +49,9 @@ class SafetyLibrary(unittest.TestCase):
         self.assertIn("have small := i.isLt", backend)
         self.assertIn("def run ", backend)
         self.assertIn("def Safe ", backend)
+        self.assertIn("def Zag.Input.checksum : Source := (Source.allocDefer", backend)
+        self.assertIn("Source.forBytes", backend)
+        self.assertIn("have agrees : (Zag.Subject.checksum = (expand Zag.Input.checksum))", backend)
         plain = command(ZAG, "reflect", sample, "--safe", "--backend")
         self.assertEqual(backend.split("namespace Zag.Extra")[0].strip(), plain.strip())
         receipt = json.loads(command(ZAG, "check", *args, "--json"))["receipt"]
@@ -58,13 +62,29 @@ class SafetyLibrary(unittest.TestCase):
         ])
         self.assertIn("external/FirstFailure.zag", receipt["libraries"])
         self.assertIn("zag/Semantics.zag", receipt["libraries"])
+        self.assertIn("zag/Source.zag", receipt["libraries"])
+        self.assertEqual(set(receipt["resolved"]), {"checksum", "lookup"})
         self.assertEqual([x for x in receipt["trusted"] if x.endswith(".lean")], ["lib/Replay.lean"])
+
+    def test_expansion_proof_binds_the_exact_entry(self):
+        # Both scalar returns are well typed. The kernel must still require
+        # that the independent operation tree specifies the same literal.
+        subject = {"sum": ("atom", ("set", 0, ("val", 3)))}
+        other = {"sum": ("atom", ("set", 0, ("val", 4)))}
+        proofs, _ = self.derive(subject["sum"])
+        script = self.root / "Expansion.lean"
+        script.write_bytes(make_proof(subject, subject, proofs)[0])
+        command("lean", "-j1", "-DwarningAsError=true", script)
+        script.write_bytes(make_proof(subject, other, proofs)[0])
+        command("lean", "-j1", "-DwarningAsError=true", script, fails="rfl")
 
     def test_policy_can_define_a_new_model(self):
         # An application library can use the same type and equation
         # constructors as the mandatory semantics, including in a new proof.
         policy = ROOT / "examples/safety-proofs/Audit.zag"
         sample = ROOT / "examples/safe/bytes.zig"
+        backend = command(ZAG, "reflect", sample, "--safe", "--backend")
+        self.assertIn("def Zag.Input.sum : Source := (Source.byteEntry", backend)
         receipt = json.loads(command(ZAG, "check", sample, "--safe", "--policy", policy, "--json"))["receipt"]
         self.assertEqual(len(receipt["goals"]), 2)
         self.assertTrue(receipt["goals"][0].startswith("Zag.Safe.Safe "))

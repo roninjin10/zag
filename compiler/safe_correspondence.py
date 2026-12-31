@@ -186,8 +186,11 @@ def counted(index, length, commands):
 
 class Translation:
     """Read each reachable function anew with the arguments at its call site."""
-    def __init__(self, functions, imports):
+    def __init__(self, functions, imports, *, preserve=False):
         self.functions, self.imports = functions, imports
+        # Keep the resolved source operations for the separate Zag
+        # expansion proof. The other pass still checks every command here.
+        self.preserve = preserve
         self.used = set()
         self.active = set()
         self.remaining = 16000
@@ -207,6 +210,8 @@ class Translation:
             copy = ("atom", ("store",owner,("reg",i),("inputByte",i)))
             formal, kind = args[0]
             body = self.call(("app.zig",name),{formal:Slice(slot,token)},0)
+            if self.preserve:
+                return "byteEntry",owner,token,kind == "mut",i,length,body
             loan = ("loan",owner,token,kind == "mut",ZERO,length,body)
             return "localBuf",owner,length,join([*counted(i,length,[copy]),loan])
         check(all(ty == "u64" for x,ty in args), "entry signature")
@@ -299,6 +304,9 @@ class Translation:
                     scope[item] = ("reg",byte)
                     load = ("atom", ("load",byte,view.ref,("reg",i)))
                     body = self.block(f,inner,scope,ret)
+                    if self.preserve:
+                        work.append(("forBytes",owner.ref,view.token,i,byte,body))
+                        continue
                     run = join(counted(i,("len",view.ref),[load,body]))
                     work.append(("loan",owner.ref,view.token,False,ZERO,("len",owner.ref),run))
                     continue
@@ -393,6 +401,8 @@ def validate(original, files, runtime, entries, signatures):
             expected = translation.entry(name,f)
             check(expected == entries[name], f"proof commands differ from Zig entry {name}")
         check(translation.used == set(functions), "call graph")
+        source = Translation(functions,aliases,preserve=True)
+        return {name:source.entry(name,f) for name,f in roots.items()}
     except Unsupported:
         raise
     except (KeyError, IndexError, StopIteration, TypeError, AttributeError, ValueError) as exc:
@@ -402,7 +412,7 @@ def validate(original, files, runtime, entries, signatures):
 def validate_native(zig, work, timeout, original, files, runtime, entries, signatures):
     """Ask the pinned Zig parser to render each user module without editing it."""
     import subprocess
-    validate(original,files,runtime,entries,signatures)
+    resolved = validate(original,files,runtime,entries,signatures)
 
     def render(path, source):
         if PurePosixPath(path).name == "safe.zig" and source == runtime:
@@ -417,4 +427,62 @@ def validate_native(zig, work, timeout, original, files, runtime, entries, signa
     rendered = render("app.zig",original)
     modules = {name:render(name,data) for name,data in files.items()}
     if rendered != original or modules != files:
-        validate(rendered,modules,runtime,entries,signatures)
+        parsed = validate(rendered,modules,runtime,entries,signatures)
+        check(parsed == resolved, "Zig renderer changed the resolved source operations")
+    return resolved
+
+
+def quote(source):
+    """Reify resolved operations as constructors of the Zag Source type.
+
+    Keep this independent of the command printer, including the operands.
+    All names are fixed by the grammar. No source text enters the proof.
+    """
+    def app(name, *args):
+        return ["app", [name, *args]]
+
+    def ref(r):
+        return app("Ref.mk", *r)
+
+    def expr(x):
+        match x:
+            case ("reg" | "val" as tag, n):
+                return app("Expr." + tag, n)
+            case ("len", r):
+                return app("Expr.len", ref(r))
+            case ("bin", op, a, b):
+                return app("Expr.bin", "Bin." + op, expr(a), expr(b))
+        raise Unsupported("expected a resolved expression")
+
+    def guard(g):
+        rel, a, b = g
+        return app("Guard.mk", "Rel." + rel, expr(a), expr(b))
+
+    match source:
+        case ("skip",):
+            return "Source.skip"
+        case ("atom", ("set", dst, v)):
+            return app("Source.assign", dst, expr(v))
+        case ("atom", ("load", dst, r, i)):
+            return app("Source.read", dst, ref(r), expr(i))
+        case ("atom", ("store", r, i, x)):
+            return app("Source.write", ref(r), expr(i), expr(x))
+        case ("atom", ("grow", r, n)):
+            return app("Source.resize", ref(r), expr(n))
+        case ("seq", x, y):
+            return app("Source.seq", quote(x), quote(y))
+        case ("branch", g, x, y):
+            return app("Source.conditional", guard(g), quote(x), quote(y))
+        case ("loop", g, x):
+            return app("Source.repeatWhile", guard(g), quote(x))
+        case ("localBuf", r, n, body):
+            return app("Source.allocDefer", ref(r), expr(n), quote(body))
+        case ("move", r, token, body):
+            return app("Source.takeDefer", ref(r), token, quote(body))
+        case ("loan", r, token, rw, lo, hi, body):
+            return app("Source.window" if rw else "Source.view", ref(r), token, expr(lo), expr(hi), quote(body))
+        case ("forBytes", r, token, i, byte, body):
+            return app("Source.forBytes", ref(r), token, i, byte, quote(body))
+        case ("byteEntry", r, token, rw, i, n, body):
+            return app("Source.byteEntry", ref(r), token, str(rw).lower(), i, expr(n), quote(body))
+    raise Unsupported("expected a resolved operation")
