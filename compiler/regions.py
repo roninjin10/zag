@@ -16,8 +16,9 @@ import re
 import subprocess
 import tempfile
 
-from . import (bytecode_regions, depth_regions, frame_regions, handler_regions, pool_regions,
-               reservation_regions, search_regions, stack_regions, word_regions)
+from . import (baseline_regions, bounds_regions, bytecode_regions, depth_regions, frame_regions, guard_regions,
+               handler_regions, pool_regions, reservation_regions, search_regions, stack_regions,
+               word_regions)
 from .capture import require
 from .frame_syntax import tokenize
 from .comptime import plan_section
@@ -31,7 +32,9 @@ RESERVATION = "src/memory/reservation.zig"
 HANDLER = "src/instructions/handlers_memory.zig"
 EVM = "src/evm.zig"
 BYTECODE = "src/bytecode/bytecode.zig"
-FILES = (*(CORE + n for n in frame_regions.CORE), MEMORY, STACK, POOL, RESERVATION, HANDLER, EVM, BYTECODE)
+BASELINE = "src/frame/baseline_interpreter.zig"
+FILES = (*(CORE + n for n in frame_regions.CORE), MEMORY, STACK, POOL, RESERVATION, HANDLER, EVM,
+         BYTECODE, BASELINE)
 OPS = {ast.Add: "add", ast.Sub: "sub", ast.Mult: "mul", ast.FloorDiv: "div",
        ast.Eq: "eq", ast.NotEq: "ne", ast.Lt: "lt", ast.LtE: "le",
        ast.Gt: "gt", ast.GtE: "ge"}
@@ -166,8 +169,11 @@ def capture(files):
         ("pool", pool_regions, files[POOL], POOL, ()),
         ("reservation", reservation_regions, files[RESERVATION], RESERVATION, ()),
         ("handlers", handler_regions, files[HANDLER], HANDLER, ()),
+        ("baseline", baseline_regions, files[BASELINE], BASELINE, ()),
         ("depth", depth_regions, files[EVM], EVM, ()),
         ("bytecode", bytecode_regions, files[BYTECODE], BYTECODE, (shared,)),
+        ("bounds", bounds_regions, shared, CORE + "verified_ops.zig", ()),
+        ("guards", guard_regions, shared, CORE + "verified_ops.zig", ()),
         ("kernels", search_regions, shared, CORE + "verified_ops.zig", ()),
     ):
         pending = []
@@ -422,7 +428,8 @@ def run(opts, root, zig_pin, lean_pin, tools, publish):
     libraries = {n: (root / "lib" / n).read_bytes() for n in ("Regions.zag", "RegionTrace.zag", "Derive.zag", "Replay.lean")}
     modules = (Path(__file__), *(Path(m.__file__) for m in
                (frame_regions, stack_regions, word_regions, search_regions, pool_regions, reservation_regions,
-                handler_regions, depth_regions, bytecode_regions)),
+                handler_regions, depth_regions, bytecode_regions, guard_regions, bounds_regions,
+                baseline_regions)),
                *(root / "compiler" / f for f in ("frame_syntax.py", "safe_policy.py", "comptime.py", "capture.py")),
                root / "zag")
     drivers = {str(p.relative_to(root)): digest(p.read_bytes()) for p in modules}

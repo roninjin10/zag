@@ -168,7 +168,7 @@ def growth(r, op):
     r.stack(r.take("const offset = s.peek_unsafe();"), "peek_unsafe")
     r.take("if (!verified_ops.checkMemoryBoundsFast(offset, word_size, MEMORY_LIMIT)) break :grown;")
     line = r.take("const end: usize = @as(usize, @truncate(offset)) + word_size;")
-    # External helper success: size <= limit and offset <= limit - size.
+    # Discharged by bounds_regions on the same snapshot. Success implies size <= limit and offset <= limit - size.
     guard = LIMIT + [f"{r.word} <= limit", f"offset <= limit - {r.word}"]
     r.goal(line, "lossless truncate", guard, f"offset <= {USIZE}")
     r.goal(line, "growth end", guard, f"offset + {r.word} <= limit")
@@ -491,7 +491,6 @@ def analyze(raw: bytes, emit) -> dict:
             "operands and backing. Tail calls, dispatch and errors obey the handler ABI.",
             "Memory growth returns a synchronized initialized view or a valid failure state. "
             "The skipped word on fast store growth is writable and immediately overwritten.",
-            "checkMemoryBoundsFast succeeds only when width <= limit and offset <= limit - width. "
             "CopyGas is 3. Scalar gas helpers, ABI and instrumentation calls are memory safe.",
             "Copy buffers cover count bytes with initialized source and writable destination. "
             "Overlaps are allowed. Vector loads and stores support unaligned byte arrays.",

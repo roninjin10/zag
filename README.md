@@ -30,6 +30,19 @@ Add `--fail-at 2` to make growth fail. Expect `OutOfMemory` and exit code 1.
 
 ## Check existing Zig without migrating
 
+For [Guillotine](docs/regions.md), point Zag at an unchanged checkout.
+It reads production code including raw pointers, stack and memory pools,
+the interpreter dispatch loop and overlapping copies.
+
+```sh
+./zag check-regions "$GUILLOTINE" --plan
+./zag check-regions "$GUILLOTINE" --record regions.json
+```
+
+The first command shows coverage. The second proves the generated claims
+under the [caller contracts](docs/regions.md#one-interpreter-frame).
+Coverage is partial. Add `--require-complete` to reject it in CI.
+
 Try a [plain Zig function](examples/safe/bytes.zig) that takes a byte
 slice. `./zag run --safe examples/safe/bytes.zig --text abc` prints `294`.
 

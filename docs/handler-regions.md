@@ -77,8 +77,9 @@ The memory and stack results apply under their respective caller contracts.
 The handlers use their summaries. A successful in-place growth must expose
 the requested bytes. The fast full-word store may leave its destination
 uninitialized until the immediate overwrite. On failure the backing must
-remain valid. The external `checkMemoryBoundsFast` success contract requires
-the width to fit the limit and the offset to be at most the remaining room.
+remain valid. The [bounds reader](../compiler/bounds_regions.py) verifies
+the `checkMemoryBoundsFast` success contract against the same snapshot.
+The width fits the limit and the offset is at most the remaining room.
 Copy gas uses the constant 3. Byte-array vector accesses and overlapping
 `@memmove` rely on Zig’s specified operation semantics.
 

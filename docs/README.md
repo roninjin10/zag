@@ -5,6 +5,7 @@
 | Set up Zag | [Install and check the toolchain](install.md) or [upgrade and roll back](install.md#upgrade-roll-back-or-remove) |
 | Try a first project | [Run, inspect and prove a program](learn.md) |
 | Require memory safety for every entry | [Safe Zag, allocation failure and the trusted boundary](safe.md) |
+| Verify production code in Guillotine | [Check unchanged Zig, inspect caller obligations and replay a receipt](regions.md) |
 | Ask my agent for a one-off check | [Check ownership and buffer bounds without changing the project](one-off.md) |
 | Check ownership across calls | [Track loans, moves and returned references](ownership.md) |
 | Check my own Zig code | [Import existing modules and gate a build](projects.md) |

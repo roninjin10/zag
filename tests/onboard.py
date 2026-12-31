@@ -185,7 +185,7 @@ class Onboarding(unittest.TestCase):
         self.command(launcher, "init", "missing", "--example", "typo", fail="unknown example")
         self.assertFalse((self.work / "missing").exists())
         self.command(launcher, "guide", "typo", fail="usage:")
-        for topic in ("learn", "authoring", "projects", "pixel", "ownership", "safe", "safety-proofs", "install"):
+        for topic in ("learn", "authoring", "projects", "pixel", "ownership", "safe", "safety-proofs", "regions", "install"):
             path = Path(self.command(launcher, "guide", topic, "--path").strip())
             self.assertTrue(path.is_relative_to(home / "tools"))
             self.assertEqual(self.command(launcher, "guide", topic), path.read_text())

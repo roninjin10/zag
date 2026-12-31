@@ -1,4 +1,13 @@
-# Two Guillotine contracts
+# Guillotine
+
+Start with [the unmodified-project check](../../docs/regions.md). It runs
+directly on the real source tree and needs no wrapper. [FrameRunner.zig](FrameRunner.zig)
+is a separate executable test caller for the flat interpreter. [ModuleTests.zig](ModuleTests.zig)
+imports the production stack, memory and pool test blocks. The
+[workflow](../../.github/workflows/guillotine.yml) stages and runs both in
+temporary directories.
+
+The two individual contracts below are smaller worked examples.
 
 ## Use an existing checkout
 

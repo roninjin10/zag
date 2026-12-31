@@ -1,5 +1,10 @@
 # Unreleased
 
+[Guillotine region checks](docs/regions.md) read unchanged upstream sources.
+Use `zag check-regions PATH --plan` to see scope or omit `--plan` to run
+the proofs. The command checks conditional memory obligations, overlapping
+copies and initialization. It reports incomplete project coverage.
+
 Safe builds now cross-check the resolved commands with an independent
 source reader and the Zig parser's rendered source. The [safe starter](docs/safe.md)
 includes an additional Zag proof of failure propagation and cleanup on
