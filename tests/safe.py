@@ -10,6 +10,7 @@ import unittest
 from check import ROOT, ZAG, command
 from compiler.capture import Unsupported
 from compiler.safe_source import admit
+from compiler.safe_correspondence import validate
 
 DEMO = ROOT / "examples/safe"
 RUNTIME = ROOT / "lib/safe.zig"
@@ -83,6 +84,69 @@ int main(void) {
 """
 
 
+class SourceAgreement(unittest.TestCase):
+    """Independent of kernel acceptance and of the source elaborator's decisions."""
+
+    def setUp(self):
+        self.source = DEMO / "main.zig"
+        self.original = self.source.read_bytes()
+        self.runtime = RUNTIME.read_bytes()
+        self.entries, self.signatures, self.files = admit(self.source,self.runtime)
+        validate(self.original,self.files,self.runtime,self.entries,self.signatures)
+
+    def reject(self, entries, original=None, files=None):
+        with self.assertRaisesRegex(Unsupported, "source correspondence"):
+            validate(original or self.original,files or self.files,self.runtime,entries,self.signatures)
+
+    def test_alternate_program_is_still_safe_but_not_this_source(self):
+        # Same signature, same admission result, different indexing and bounds.
+        for old,new in [(b"fill(image, 1)",b"fill(image, 10)"),
+                        (b"frame, n, frame.len",b"frame, 0, frame.len"),
+                        (b"frame, frame.len",b"frame, n"),
+                        (b"image, index",b"image, n"),
+                        (b"n +% 1",b"n +% 2")]:
+            with self.subTest(old=old):
+                other = self.original.replace(old,new)
+                entries, signatures, files = admit(self.source,self.runtime,other)
+                validate(other,files,self.runtime,entries,signatures)
+                self.reject(entries)
+
+    def test_cleanup_and_import_agreement(self):
+        self.reject(self.entries, self.original.replace(b"defer safe.free(frame);",b""))
+        self.reject(self.entries, self.original.replace(b"safe.take(&image)",b"safe.take(&frame)"))
+        self.reject({"lookup":self.entries["lookup"]})
+        self.reject(self.entries, files={**self.files,"Entry.zig":b""})
+        for path,old,new in [("pixels.zig", b"i < bytes.len", b"i <= bytes.len"),
+                             ("pixels.zig", b"bytes, 0, n", b"bytes, 1, n"),
+                             ("pixels.zig", b"if (x != 0)", b"if (x == 0)"),
+                             ("bytes.zig", b"total +%=", b"total -%=")]:
+            with self.subTest(path=path,old=old):
+                files = {**self.files,path:self.files[path].replace(old,new)}
+                self.reject(self.entries,files=files)
+
+    def test_no_omitted_transition(self):
+        def omissions(c):
+            if c[0] == "skip":
+                return
+            yield c[0], ("skip",)
+            for pos in {"seq":(1,2),"branch":(2,3),"atom":()}.get(c[0],(len(c)-1,)):
+                for tag,child in omissions(c[pos]):
+                    yield tag, c[:pos] + (child,) + c[pos+1:]
+        kinds = set()
+        for kind, body in omissions(self.entries["checksum"]):
+            kinds.add(kind)
+            self.reject({**self.entries,"checksum":body})
+        self.assertEqual(kinds,{"localBuf","move","loan","seq","branch","loop","atom"})
+
+    def test_launcher_stream_is_bound(self):
+        source = DEMO / "bytes.zig"
+        entries, signatures, files = admit(source,self.runtime)
+        body = entries["sum"]
+        validate(source.read_bytes(),files,self.runtime,entries,signatures)
+        with self.assertRaisesRegex(Unsupported,"proof commands differ"):
+            validate(source.read_bytes(),files,self.runtime,{"sum":body[-1][-1][-1]},signatures)
+
+
 class Safe(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix="safe test ")
@@ -104,6 +168,7 @@ class Safe(unittest.TestCase):
         for name in receipt["entries"]:
             self.assertIn("Zag.Safe.Safe Zag.Subject."+name, receipt["goals"])
         self.assertEqual(receipt["source"],hashlib.sha256(self.source.read_bytes()).hexdigest())
+        self.assertIn("compiler/safe_correspondence.py", receipt["trusted"])
         self.assertEqual(set(receipt["zig_inputs"]),{"safe.zig","pixels.zig","bytes.zig"})
         self.assertEqual(receipt["object"],hashlib.sha256(self.target.read_bytes()).hexdigest())
         obj = self.root / "object.o"
@@ -269,6 +334,11 @@ pub fn entry() safe.Error!u64 {
     def test_untrusted_runtime(self):
         (self.app/"safe.zig").write_text("// local replacement\n")
         self.reject("match the installed runtime")
+
+    def test_native_translation_is_mandatory(self):
+        p = self.app/"bytes.zig"
+        p.write_text("// zig fmt: off\n" + p.read_text())
+        self.reject("bytes.zig disables Zig AST rendering","--entry","checksum")
 
     def test_analysis(self):
         data = json.loads(command(ZAG,"reflect",self.source,"--safe"))

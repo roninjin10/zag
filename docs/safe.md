@@ -71,6 +71,19 @@ a pinned runtime and a generated entry wrapper. Proof inputs and
 native inputs are hashed in `--json` and `--record` receipts. An
 `--against` check still performs fresh replay.
 
+A [second reader](../compiler/safe_correspondence.py) independently
+groups the frozen source by delimiters and follows bindings across the
+module graph. It checks both the source bytes and the pinned Zig parser's
+rendering (`zig fmt --stdin`) against the proof commands. It checks
+each call's evaluated arguments, projected bounds, loan kind, loop guard
+and step, ownership transfer, cleanup nesting, return and branch order.
+It requires the same entry signatures and exact command trees, including
+the text launcher's copy loop. Any mismatch blocks publication. Remove
+`// zig fmt: off` in files submitted to this mode. No formatter writes
+to the source files. Both readers and Zig's interpretation of the source
+remain trusted. Agreement is a check on translation, not a formal proof
+that Zig generates equivalent machine code.
+
 The [Zag library](../lib/Safety.zag) constructs a derivation by induction
 on execution depth. The mandatory statement for each entry is
 `Zag.Safe.Safe` applied to its exact command tree. For every input register

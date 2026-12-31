@@ -182,6 +182,7 @@ def make_proof(core, entries, derivations):
 def run(opts, root, flags, zig_pin, lean_pin, tool, publish):
     """No dependency on the ordinary user-selected claims or object cache."""
     from .safe_policy import generate
+    from .safe_correspondence import validate_native
     started = time.monotonic()
     if opts.command == "check":
         require(len(opts.file) == 1, "--safe checks one module graph at a time")
@@ -206,13 +207,14 @@ def run(opts, root, flags, zig_pin, lean_pin, tool, publish):
     failure = getattr(opts,"fail_at",None)
     require(failure is None or 0 < failure < 2**64, "--fail-at expects a positive request number")
     lib = root / "lib"
-    trusted = [root / "zag", *(root / "compiler" / file for file in
+    trusted = [root / "zag", root / "compiler/safe_correspondence.py", *(root / "compiler" / file for file in
                ("safe.py","safe_source.py","safe_policy.py","comptime.py","project.py","capture.py")),
                lib/"safe.zig",lib/"Safe.lean",lib/"Replay.lean",root/".zigversion",root/"lean-toolchain"]
     base = {path:path.read_bytes() for path in trusted}
     runtime = base[lib/"safe.zig"]
     original = source.read_bytes()
     entries, funcs, files = admit(source,runtime,original)
+    source_modules = files.copy()
     text_input = any(f.text_entry for f in funcs.values())
     if text_input:
         require(emit or output is None, "byte-slice inputs require an executable, no raw pointer ABI")
@@ -248,6 +250,7 @@ def run(opts, root, flags, zig_pin, lean_pin, tool, publish):
 
         version = execute([zig,"version"],"Zig version check failed")
         require(version == zig_pin, f"need Zig {zig_pin}, got {version}")
+        validate_native(zig,work,timeout,original,source_modules,runtime,entries,funcs)
         for name, raw in native.items():
             p = work / name
             p.parent.mkdir(exist_ok=True, parents=True)
