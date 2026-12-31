@@ -68,6 +68,16 @@ jobs:
           cd "$dir"
           for f in verified*.zig; do cmp "$f" "$GUILLOTINE/src/core/$f"; done
           zig test FrameRunner.zig -O ReleaseSafe
+      - name: Exercise upstream stack, memory and pool tests
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/upstream"
+          mkdir "$dir"
+          cp -R "$GUILLOTINE/src" "$dir/src"
+          cp examples/guillotine/ModuleTests.zig "$dir/"
+          cd "$dir"
+          zig test ModuleTests.zig -O ReleaseSafe
+          diff -qr "$GUILLOTINE/src" src
       - name: Prove the generated obligations and replay the kernel
         if: "${{ !cancelled() && env.GUILLOTINE != '' }}"
         run: |

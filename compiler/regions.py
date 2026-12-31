@@ -5,25 +5,29 @@ universally quantified arithmetic implication. The proof compiler checks
 that the Zag-generated statements match the complete list it requested.
 """
 import ast
-from collections import Counter
+from collections import defaultdict
 from dataclasses import dataclass
 from functools import lru_cache
 import hashlib
 import json
+import operator
 from pathlib import Path
 import re
 import subprocess
 import tempfile
 
-from . import frame_regions, search_regions, stack_regions, word_regions
+from . import frame_regions, pool_regions, reservation_regions, search_regions, stack_regions, word_regions
 from .capture import require
+from .frame_syntax import tokenize
 from .comptime import plan_section
 from .safe_policy import Lower
 
 CORE = "src/core/"
 MEMORY = "src/memory/memory.zig"
 STACK = "src/stack/stack.zig"
-FILES = (*(CORE + n for n in frame_regions.CORE), MEMORY, STACK)
+POOL = "src/memory/frame_memory_pool.zig"
+RESERVATION = "src/memory/reservation.zig"
+FILES = (*(CORE + n for n in frame_regions.CORE), MEMORY, STACK, POOL, RESERVATION)
 OPS = {ast.Add: "add", ast.Sub: "sub", ast.Mult: "mul", ast.FloorDiv: "div",
        ast.Eq: "eq", ast.NotEq: "ne", ast.Lt: "lt", ast.LtE: "le",
        ast.Gt: "gt", ast.GtE: "ge"}
@@ -63,16 +67,38 @@ def variables(node):
     return variables(node[1]) | variables(node[2])
 
 
+PREDICATES = {k: getattr(operator, k) for k in ("eq", "ne", "le", "lt", "ge", "gt")}
+
+
+def closed(fact):
+    op, a, b = fact
+    if type(a) is int and type(b) is int:
+        return PREDICATES[op](a, b)
+    return None
+
+
 def simplify(facts, goal):
     """Weakening only. Dropping hypotheses makes a goal harder to prove."""
+    if closed(goal):
+        return ()
     if goal in facts:
         return (goal,)
     # Mutually exclusive status and selector cases are kept together even
     # if the status variable does not occur in the address.
     opposite = {"lt":"ge","gt":"le","le":"gt","ge":"lt","eq":"ne","ne":"eq"}
+    # For a known-width argument it usually suffices to retain a single
+    # declared type bound. The kernel still proves the resulting sequent.
+    rel, left, right = goal
+    if rel in ("le", "lt") and type(right) is int:
+        for f in facts:
+            if f[0] in ("le", "lt", "eq") and f[1] == left and type(f[2]) is int:
+                if f[2] - (f[0] == "lt") <= right - (rel == "lt"):
+                    return (f,)
     seen = set()
     equal = {}
     for fact in facts:
+        if closed(fact) is False:
+            return (fact,)
         op, a, b = fact
         other = (opposite[op], a, b)
         if other in seen:
@@ -133,6 +159,8 @@ def capture(files):
         ("frame", frame_regions, core, None, ()),
         ("memory", word_regions, files[MEMORY], MEMORY, ()),
         ("stack", stack_regions, files[STACK], STACK, (shared,)),
+        ("pool", pool_regions, files[POOL], POOL, ()),
+        ("reservation", reservation_regions, files[RESERVATION], RESERVATION, ()),
         ("kernels", search_regions, shared, CORE + "verified_ops.zig", ()),
     ):
         pending = []
@@ -144,11 +172,13 @@ def capture(files):
 
         report = reader.analyze(raw, emit, *rest)
         require(pending, f"{profile}: no region obligations")
-        reports[profile] = report
+        paths = {n: report.get("sources", {}).get(n, default)
+                 for n in report["methods"] + report.get("scalar_dependencies", [])}
+        if profile == "frame":
+            paths = {k: CORE + v for k, v in paths.items()}
+        reports[profile] = dict(report, sources=paths)
         for name, line, kind, n in pending:
-            file = report.get("sources", {}).get(name, default)
-            if profile == "frame":
-                file = CORE + file
+            file = paths.get(name)
             require(file in files and line > 0, f"{name}: missing source span {file}:{line}")
             site = (file, name, line, kind)
             sites.setdefault(site, set()).add(n)
@@ -157,6 +187,36 @@ def capture(files):
         for (file, name, line, kind), indices in sorted(sites.items())
     ]
 
+
+def inventory(files, profiles, sites):
+    """An inventory of ordinary named declarations, including named test helpers."""
+    checked = defaultdict(set)
+    for key, profile in profiles.items():
+        for name in profile["methods"]:
+            checked[profile["sources"][name], name].add(key)
+    scalar = {(p["sources"][n], n) for p in profiles.values() for n in p.get("scalar_dependencies", [])}
+    goals = defaultdict(set)
+    for site in sites:
+        goals[site["file"], site["method"]].update(site["goals"])
+    coverage, found = {}, set()
+    for path, raw in files.items():
+        tokens = tokenize(raw)
+        decls = []
+        for i, (token, line) in enumerate(tokens[:-2]):
+            name = tokens[i + 1][0]
+            if token != "fn" or name == "(" or tokens[i + 2][0] != "(":
+                continue
+            key = path, name
+            if key in checked or key in scalar:
+                require(key not in found, f"ambiguous declaration: {path}:{line} {name}")
+                found.add(key)
+            mode = ("obligations" if key in goals else "structural" if key in checked
+                    else "scalar-footprint" if key in scalar else "uncovered")
+            decls.append(dict(name=name, line=line, mode=mode, profiles=sorted(checked.get(key, ())),
+                              goals=sorted(goals.get(key, ()))))
+        coverage[path] = decls
+    require(found == set(checked) | scalar, "missing source declaration in region inventory")
+    return coverage
 
 
 def zag_term(t):
@@ -273,7 +333,7 @@ def run(opts, root, zig_pin, lean_pin, tools, publish):
     files = snapshot(opts.checkout)
     libraries = {n: (root / "lib" / n).read_bytes() for n in ("Regions.zag", "Derive.zag", "Replay.lean")}
     modules = (Path(__file__), *(Path(m.__file__) for m in
-               (frame_regions, stack_regions, word_regions, search_regions)),
+               (frame_regions, stack_regions, word_regions, search_regions, pool_regions, reservation_regions)),
                *(root / "compiler" / f for f in ("frame_syntax.py", "safe_policy.py", "comptime.py", "capture.py")),
                root / "zag")
     drivers = {str(p.relative_to(root)): digest(p.read_bytes()) for p in modules}
@@ -283,12 +343,16 @@ def run(opts, root, zig_pin, lean_pin, tools, publish):
         "format": "zag.regions.1", "profile": "guillotine", "whole_project": False,
         "zig_inputs": {k: digest(v) for k, v in files.items()},
         "libraries": {k: digest(v) for k, v in libraries.items()}, "checker": drivers,
+        "declarations": inventory(files, profiles, sites),
         "profiles": profiles, "sites": sites, "obligations": [vars(v) for v in vcs],
         "other_src_zig_files": [f for f in index if f not in files],
         "trusted": ["source readers, effect summaries and verification-condition generation",
                     "scope-specific caller contracts, initialized live storage, target ABI",
                     "defined scalar operations, Zig semantics, compiler, allocator and Lean kernel"],
     }
+    if opts.require_complete and not report["whole_project"]:
+        raise ValueError("whole-project proof unavailable: conditional contracts remain and "
+                         f"{len(report['other_src_zig_files'])} other src Zig files are outside this profile")
     if not opts.plan:
         with tempfile.TemporaryDirectory(prefix="zag-regions-") as temp:
             proof, replay = verify(Path(temp), files, vcs, tools, libraries, opts.timeout, zig_pin, lean_pin, sites)
@@ -308,6 +372,10 @@ def run(opts, root, zig_pin, lean_pin, tools, publish):
     print(f"Guillotine · {len(files)} source files with selected functions · {len(index)} src Zig files present")
     for key, profile in profiles.items():
         print(f"  {key}: {len(profile['methods'])} declarations")
+    ds = [d for group in report["declarations"].values() for d in group]
+    print("Selected files · " + " · ".join(f"{sum(d['mode'] == k for d in ds)} {k}"
+          for k in ("obligations", "structural", "scalar-footprint", "uncovered")))
     print("Analysis only · no proofs checked" if opts.plan else report["replay"])
     print(f"{len(vcs)} arithmetic obligations · conditional on caller frames and trusted source extraction")
-    print("Partial coverage · use --json to inspect exact methods, assumptions and omitted files")
+    print(f"Partial coverage · {len(report['other_src_zig_files'])} other src Zig files outside the profile")
+    print("Use --json for contracts and coverage, --require-complete to reject partial coverage")

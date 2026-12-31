@@ -1,4 +1,4 @@
-"""Source-directed byte range obligations for Guillotine's Memory type.
+"""Source-directed byte range and cleanup obligations for Guillotine's Memory type.
 
 The reader recognizes complete methods, including their signatures and error
 exits. Each rule consumes the Zig it models. A checked addition contributes a
@@ -17,6 +17,9 @@ HEADER = ["checkpoint <= " + str(U32), "total <= capacity", f"capacity <= {USIZE
 VIEW = HEADER + ["checkpoint <= total"]
 LIMIT = [f"limit <= {U32}"]
 ALLOCATOR = "allocator: std.mem.Allocator"
+# Boolean fields are natural numbers. A valid header has at most one of
+# the owned, reservation and inline modes. A borrowed header can have none.
+MODES = ["enabled <= 1", "owns <= enabled", "owns + reserved + small <= 1"]
 
 # Reject unrecognized lexical forms. In particular a quote, comment or
 # delimiter cannot turn part of a different declaration into a checked body.
@@ -69,6 +72,9 @@ class Reader:
             elif expected == "ORDER":
                 ok = word in ("<", "<=", ">", ">=")
                 captures.append(word)
+            elif expected == "FLAG":
+                ok = word in ("true", "false")
+                captures.append(int(word == "true"))
             else:
                 ok = word == expected
             require(ok, f"memory.zig:{line}: expected {expected!r}, found {word!r}")
@@ -202,6 +208,8 @@ class Regions:
 
     def finish(self, emit):
         # No partial stream escapes if a later declaration fails admission.
+        missing = sorted(self.functions.keys() - self.checked.keys())
+        require(not missing, f"memory.zig: unexpected methods {missing}")
         for f in self.checked.values():
             f.take("}")
             require(not f.peek() and f.claims, f"memory.zig: incomplete analysis of {f.name}")
@@ -210,10 +218,217 @@ class Regions:
                 emit(*claim)
         return {
             "methods": list(self.checked),
-            "uncovered": sorted(self.functions.keys() - self.checked.keys()),
+            "uncovered": missing,
             "external_preconditions": PRECONDITIONS,
             "limits": LIMITS,
         }
+
+
+class Duties:
+    """Count outstanding releases for one allocation path, in acquisition order.
+
+    For an owned ArrayList the header must stay live through list.deinit.
+    Mapping and pool acquisitions each have one duty. A successful handoff
+    cancels errdefers, while an error runs all registered handlers in reverse.
+    """
+
+    def __init__(self, method, *resources):
+        self.f = method
+        self.resources = resources
+        self.handlers = []
+
+    def errdefer(self, resource, call):
+        # Absence and duplication both change the counts checked on error.
+        while self.f.peek() == "errdefer":
+            self.handlers.append((resource, self.f.take("errdefer " + call)))
+
+    def failure(self, line, label):
+        self.finish(line, label, [], 1, 0, reversed(self.handlers))
+
+    def finish(self, line, label, facts, acquired, transferred, releases=()):
+        used = dict.fromkeys(self.resources, 0)
+        for name, at in releases:
+            self.f.prove(at, f"{label}-{name}-live", facts, f"{used[name]} < {acquired}")
+            # A release of the outer resource requires its inner resources
+            # already closed. An inner release still needs a live parent.
+            pos = self.resources.index(name)
+            for parent in self.resources[:pos]:
+                self.f.prove(at, f"{label}-{parent}-retained", facts, f"{used[parent]} < {acquired}")
+            for child in self.resources[pos + 1:]:
+                self.f.prove(at, f"{label}-{child}-closed", facts, f"{used[child]} == {acquired}")
+            used[name] += 1
+        for name, count in used.items():
+            self.f.prove(line, f"{label}-{name}-balance", facts, f"{count} + {transferred} == {acquired}")
+
+
+def ownership(regions):
+    f = regions.method("ownsBuffer", "pub inline fn ownsBuffer(self: *const Self) bool")
+    line = f.take("if (comptime !is_owned) return false;")
+    f.prove(line, "disabled-no-owner", MODES + ["enabled == 0"], "owns == 0")
+    line = f.take("return self.owns_buffer;")
+    f.prove(line, "no-owned-backing-alias", MODES + ["enabled == 1", "owns != 0"],
+            "reserved + small == 0")
+
+    f = regions.method("deinit", f"pub fn deinit(self: *Self, {ALLOCATOR}) void")
+    line = f.take("if (!self.ownsBuffer()) return;")
+    # A unique token for this particular list and its header must correspond
+    # to the incoming flag. The first two branches perform no pointer access.
+    frame = MODES + ["token == owns"]
+    f.prove(line, "borrowed-type-skip", frame + ["enabled == 0"], "token == 0")
+    f.prove(line, "borrowed-instance-skip", frame + ["enabled == 1", "owns == 0"], "token == 0")
+    active = frame + ["enabled == 1", "owns != 0"]
+    f.prove(line, "unique-release", active, "token == 1")
+    after, = f.read("self.owns_buffer = FLAG;")
+    releases = []
+    while f.peek() in ("self", "allocator"):
+        if f.peek() == "self":
+            at = f.take("self.buffer_ptr.deinit(allocator);")
+            releases.append(("list", at))
+        else:
+            at = f.take("allocator.destroy(self.buffer_ptr);")
+            releases.append(("header", at))
+    Duties(f, "header", "list").finish(line, "deinit", active, "token", after, releases)
+    f.prove(line, "second-call-skips", active, f"{after} == 0")
+
+
+def constructors(regions):
+    f = regions.method("view", """inline fn view(buffer_ptr: *std.ArrayList(u8), checkpoint: u32,
+                        owns_buffer: bool, reserved: bool) Self""")
+    f.take("""var self = Self{
+                  .flat = if (comptime is_flat) .{ .data = buffer_ptr.items.ptr, .len = 0 } else .{},
+                  .checkpoint = checkpoint, .owns_buffer = owns_buffer, .reserved = reserved,
+                  .buffer_ptr = buffer_ptr,
+              };""")
+    line = f.take("self.sync(); return self;")
+    f.prove(line, "synchronized-view", VIEW, "checkpoint + (total - checkpoint) == total")
+    f.prove(line, "reservation-excludes-owner", MODES + ["reserved == 1"], "owns == 0")
+
+    f = regions.method("init", f"pub fn init({ALLOCATOR}) !Self")
+    f.take("if (is_owned) {")
+    # create failure exits before acquiring anything. No fallible operation
+    # occurs between successful create and initialization of the empty list.
+    f.take("const buffer_ptr = try allocator.create(std.ArrayList(u8));")
+    duties = Duties(f, "header", "list")
+    duties.errdefer("header", "allocator.destroy(buffer_ptr);")
+    f.take("buffer_ptr.* = std.ArrayList(u8).empty;")
+    duties.errdefer("list", "buffer_ptr.deinit(allocator);")
+    line = f.take("try buffer_ptr.ensureTotalCapacity(allocator, INITIAL_CAPACITY);")
+    duties.failure(line, "capacity-error")
+    line = f.take("return view")
+    start, owner, reserved = f.read("(buffer_ptr, NUMBER, FLAG, FLAG);")
+    duties.finish(line, "owned-return", [], 1, owner)
+    f.prove(line, "owned-mode", ["enabled == 1"], f"{owner} + {reserved} <= enabled")
+    f.prove(line, "initial-empty", [], f"{start} <= 0")
+    f.take('} else { @compileError("Cannot call init() on borrowed memory type. Use init_borrowed() instead."); }')
+
+    f = regions.method("init_borrowed",
+                       "pub fn init_borrowed(buffer_ptr: *std.ArrayList(u8), checkpoint: u32) !Self")
+    line = f.take("return view")
+    owner, reserved = f.read("(buffer_ptr, checkpoint, FLAG, FLAG);")
+    f.prove(line, "caller-keeps-ownership", [], f"{owner} + {reserved} == 0")
+    f.prove(line, "borrowed-extent", VIEW, "checkpoint + (total - checkpoint) <= capacity")
+
+    f = regions.method("init_reserved", "pub fn init_reserved(buffer_ptr: *std.ArrayList(u8)) Self")
+    line = f.take("return view")
+    start, owner, reserved = f.read("(buffer_ptr, NUMBER, FLAG, FLAG);")
+    f.prove(line, "reserved-borrow", [], f"{owner} == 0")
+    f.prove(line, "reserved-mode", [], f"{reserved} == 1")
+    f.prove(line, "whole-reservation", HEADER, f"{start} + total <= capacity")
+
+    config = ".initial_capacity = config.initial_capacity, .memory_limit = config.memory_limit, .owned = false,"
+    f = regions.method("init_child", "pub fn init_child(self: *Self) !Memory(.{" + config + "})")
+    f.take('if (comptime is_flat) @compileError("a flat Memory is its buffer\'s only user; it cannot have child views");')
+    f.take("const BorrowedMemType = Memory(.{" + config + "});")
+    line = f.take("return BorrowedMemType{ .flat = .{},")
+    child, = f.read(".owns_buffer = FLAG, .reserved = self.reserved,")
+    f.prove(line, "parent-keeps-ownership", MODES, f"owns + {child} == owns")
+    f.prove(line, "borrowed-mode", MODES, f"{child} + reserved <= 1")
+    line = f.take(""".checkpoint = std.math.cast(u32, self.buffer_ptr.*.items.len)
+                          orelse return MemoryError.MemoryOverflow,
+                      .buffer_ptr = self.buffer_ptr, };""")
+    f.prove(line, "child-checkpoint-cast", LIMIT + ["total <= limit"], f"total <= {U32}")
+    f.prove(line, "empty-child", ["child == total"], "total - child == 0")
+
+
+def inline_constructor(regions, pooled):
+    name = "init_inline_pooled" if pooled else "init_inline"
+    args = "backing: *InlineBacking"
+    if pooled:
+        args += ", pool_ctx: *anyopaque, pool_ops: *const PoolOps,"
+    f = regions.method(name, f"pub fn {name}({args}) Self")
+    line = f.take("backing.list = std.ArrayList(u8).initBuffer(&backing.buf);")
+    f.address(line, "inline-byte", ["index < 4096"], "index + 1", "4096")
+    if pooled:
+        f.take("backing.pool_ctx = pool_ctx; backing.pool_ops = pool_ops;")
+    else:
+        f.take("""backing.reservation = .{ .list = .empty, .reserved = 0 };
+                  backing.pool_ctx = null; backing.pool_ops = null;""")
+    line = f.take("return Self{")
+    length, checkpoint, owner, reserved, small = f.read("""
+        .flat = if (comptime is_flat) .{ .data = &backing.buf, .len = NUMBER } else .{},
+        .checkpoint = NUMBER, .owns_buffer = FLAG, .reserved = FLAG, .inline_small = FLAG,
+        .buffer_ptr = &backing.list,
+    };""")
+    f.prove(line, "inline-empty", [], f"{checkpoint} + {length} == 0")
+    f.prove(line, "inline-borrow", [], f"{owner} + {reserved} == 0")
+    f.prove(line, "inline-mode", [], f"{small} == 1")
+
+
+def accessors(regions):
+    f = regions.method("size", "pub fn size(self: *Self) usize")
+    line = f.take("return self.size_internal();")
+    f.prove(line, "relative-size", VIEW, "checkpoint + (total - checkpoint) == total")
+
+    f = regions.method("resync", "pub fn resync(self: *Self) void")
+    line = f.take("self.sync();")
+    f.prove(line, "refreshed-end", VIEW, "checkpoint + (total - checkpoint) <= capacity")
+
+    f = regions.method("get_buffer_ref", "pub inline fn get_buffer_ref(self: *Self) *std.ArrayList(u8)")
+    line = f.take("return self.buffer_ptr;")
+    borrowed = VIEW + ["index < total - checkpoint"]
+    f.prove(line, "view-inside-loan", borrowed, "checkpoint + index < total")
+    f.address(line, "borrowed-item", borrowed, "checkpoint + index + 1", "capacity")
+
+
+def setters(regions, evm):
+    suffix = "_evm" if evm else ""
+    for kind, ty, size, rhs in (("byte", "u8", 1, "[_]u8{value}"),
+                                ("u256", "u256", WORD, "u256_to_bytes(value)")):
+        name = f"set_{kind}{suffix}"
+        f = regions.method(name, f"pub fn {name}(self: *Self, {ALLOCATOR}, offset: usize, value: {ty}) !void")
+        f.take(f"const bytes = {rhs};")
+        line = f.take(f"try self.set_data{suffix}(allocator, offset, &bytes);")
+        # On error the callee returns before the copy. On success its
+        # destination covers the complete fixed-size local array.
+        ok = VIEW + [f"offset + {size} <= total - checkpoint", f"index < {size}"]
+        f.prove(line, "local-array-copy", ok, "checkpoint + offset + index < total")
+        f.address(line, "destination", ok, "checkpoint + offset + index + 1", "capacity")
+
+
+def costs(regions):
+    # No raw-buffer effect in these methods. Only the size projection,
+    # rounding, shift bounds and linear arithmetic are checked here.
+    f = regions.method("calculate_memory_cost", "fn calculate_memory_cost(words: u64) u64")
+    line = f.take("if (words")
+    op, threshold = f.read("ORDER NUMBER) { @branchHint(.unlikely); return std.math.maxInt(u64); }")
+    factor, shift = f.read("return NUMBER * words + std.math.shr(u64, words * words, NUMBER);")
+    f.prove(line, "linear-cost-term", [f"words {NEGATE[op]} {threshold}"], f"{factor} * words <= {USIZE}")
+    f.prove(line, "cost-shift", [], f"{shift} < 64")
+
+    f = regions.method("get_expansion_cost", "pub fn get_expansion_cost(self: *Self, new_size: usize) u64")
+    f.take("""const new_size_u64 = @as(u64, new_size);
+              const current_size = @as(u64, self.size_internal());
+              if (new_size_u64 <= current_size) { @branchHint(.likely); return 0; }
+              const new_size_rounded, const round_overflow = @addWithOverflow(new_size_u64, 31);
+              if (round_overflow != 0) { @branchHint(.unlikely); return std.math.maxInt(u64); }""")
+    line = f.take("const new_words = std.math.shr(u64, new_size_rounded, 5);")
+    ok = LIMIT + VIEW + ["total <= limit", "requested > total - checkpoint", f"requested + 31 <= {USIZE}"]
+    f.prove(line, "current-rounded", ok, f"(total - checkpoint) + 31 <= {USIZE}")
+    line = f.take("const current_words = std.math.shr(u64, current_size + 31, 5);")
+    f.prove(line, "rounded-order", ok, "((total - checkpoint) + 31) // 32 <= (requested + 31) // 32")
+    f.take("""const new_cost = calculate_memory_cost(new_words);
+              const current_cost = calculate_memory_cost(current_words);
+              return new_cost - current_cost;""")
 
 
 def limbs(regions, load):
@@ -483,32 +698,45 @@ def reserve(regions):
               invariant.assert(self.inline_small and !self.reserved, "upgradeInline: expected inline memory");
               invariant.assert(old_len <= inline_buffer_bytes, "upgradeInline: old_len > inline_buffer_bytes");
               if (backing.pool_ops) |ops| {
-                  const ctx = backing.pool_ctx.?; const pooled = try ops.acquire(ctx);
-                  errdefer ops.release(ctx, pooled); try Reservation.commit(pooled, required_total);""")
+                  const ctx = backing.pool_ctx.?; const pooled = try ops.acquire(ctx);""")
+    pool = Duties(f, "pool")
+    pool.errdefer("pool", "ops.release(ctx, pooled);")
+    line = f.take("try Reservation.commit(pooled, required_total);")
+    pool.failure(line, "commit-error")
+    mapping = Duties(f, "mapping")
+    inline = MODES + ["small == 1"]
     old = ["total <= capacity", "capacity <= 4096", "requested > capacity", "requested <= extent"]
     for dest, label in (("pooled.items.ptr", "pool"), ("res.list.items.ptr", "mapping"), ("grown", "heap")):
         line = f.take(f"if (old_len > 0) @memcpy({dest}[0..old_len], backing.buf[0..old_len]);")
         f.prove(line, label + "-source", old, "total <= 4096")
         f.prove(line, label + "-destination", old, "total <= extent")
         if label == "pool":
-            f.take("""pooled.items.len = old_len; self.buffer_ptr = pooled;
-                      self.inline_small = false; self.reserved = true; return;
-                  }
-                  const use_reservation = comptime (Reservation.supported and MEMORY_LIMIT <= 64 * 1024 * 1024);
+            line = f.take("pooled.items.len = old_len; self.buffer_ptr = pooled;")
+            small, reserved = f.read("self.inline_small = FLAG; self.reserved = FLAG; return; }")
+            pool.finish(line, "pooled-return", inline, 1, reserved)
+            f.prove(line, "pool-backed-borrow", inline, f"owns + {small} == 0")
+            f.take("""const use_reservation = comptime (Reservation.supported and MEMORY_LIMIT <= 64 * 1024 * 1024);
                   if (comptime use_reservation) {""")
             line = f.take("const reserve_size = std.mem.alignForward(usize, MEMORY_LIMIT + 1, Reservation.granule);")
             f.prove(line, "mapping-size", LIMIT, f"limit + 1 <= {USIZE}")
-            f.take("""var res = try Reservation.map(reserve_size);
-                      errdefer res.unmap(); try Reservation.commit(&res.list, required_total);""")
+            f.take("var res = try Reservation.map(reserve_size);")
+            mapping.errdefer("mapping", "res.unmap();")
+            line = f.take("try Reservation.commit(&res.list, required_total);")
+            mapping.failure(line, "commit-error")
         elif label == "mapping":
-            f.take("""res.list.items.len = old_len; backing.reservation = res;
-                      self.buffer_ptr = &backing.reservation.list;
-                      self.inline_small = false; self.reserved = true; return;
-                  }
-                  const grown = try allocator.alloc(u8, @max(required_total, inline_buffer_bytes * 2));""")
+            line = f.take("""res.list.items.len = old_len; backing.reservation = res;
+                            self.buffer_ptr = &backing.reservation.list;""")
+            small, reserved = f.read("self.inline_small = FLAG; self.reserved = FLAG; return; }")
+            mapping.finish(line, "mapped-return", inline, 1, reserved)
+            f.prove(line, "mapping-backed-borrow", inline, f"owns + {small} == 0")
+            f.take("const grown = try allocator.alloc(u8, @max(required_total, inline_buffer_bytes * 2));")
         else:
-            f.take("""backing.list = std.ArrayList(u8).initBuffer(grown);
-                      backing.list.items.len = old_len; self.inline_small = false;""")
+            line = f.take("""backing.list = std.ArrayList(u8).initBuffer(grown);
+                             backing.list.items.len = old_len;""")
+            small, = f.read("self.inline_small = FLAG;")
+            # The frame owns the upgraded allocation. Memory.deinit must
+            # still treat this instance as borrowed.
+            f.prove(line, "heap-backed-borrow", inline, f"owns + reserved + {small} == 0")
 
 
 def padded_copy(regions):
@@ -660,11 +888,17 @@ def clear(regions):
 
 
 PRECONDITIONS = [
-    "64-bit usize. The configured memory limit fits u32. At entry checkpoint <= items.len <= limit "
+    "64-bit usize. The configured memory limit fits u32. For live views checkpoint <= items.len <= limit "
     "and items.len <= capacity. Each byte extent, including its end address, fits usize.",
-    "Self, its list and the appropriate backing remain live and correctly aligned. A flat view is "
-    "synchronized. Its owner excludes interfering changes. Reads use initialized bytes and writes "
-    "have exclusive access. Pointers and slices expire on invalidation.",
+    "Self remains live. Until release or transfer, keep the list and backing live and aligned. "
+    "A flat view is synchronized before use. Exclude interfering changes, initialize bytes before "
+    "reads, grant writes exclusive access and retire pointers and slices on invalidation.",
+    "The owns_buffer flag represents a unique release right for this list and header with the "
+    "original allocator. Only an owned type may carry that right. Ownership, inline and reserved "
+    "modes are mutually exclusive. Do not use a released buffer. Repeat deinit requires a live Self.",
+    "Borrowed, child, reserved and inline views have external owners. The backing outlives all "
+    "loans and supports the chosen growth path. Owners release any upgraded backing. Use a fresh "
+    "InlineBacking and valid pool context. The imported child config defaults to non-flat.",
     "An unchecked pointer call requires its corresponding bounds predicate on the same unchanged "
     "view. Word helpers require 32 live bytes. A caller must initialize any newly exposed bytes "
     "left unwritten by extendUninit or the word-write fast path before reading them.",
@@ -676,18 +910,27 @@ PRECONDITIONS = [
     "permit vector access at the checked alignment with each full-vector stride.",
 ]
 LIMITS = [
-    "Spatial bounds and selected integer operations only. This does not establish ownership, "
-    "initialization, alias freedom, alignment, allocator or OS correctness, or caller compliance.",
-    "The reader and Zig interpretation of recognized declarations are trusted. Imported bodies, "
-    "untargeted methods and tests are outside this analysis.",
+    "Spatial bounds, selected integer operations, local mode and release counts only. External "
+    "ownership, borrow lifetimes, initialization, alias freedom, alignment, allocator and OS "
+    "correctness and caller compliance remain assumptions.",
+    "Gas helpers have no direct byte accesses. Gas cost correctness, nonlinear arithmetic and "
+    "the final cost subtraction are outside the proof.",
+    "The reader and Zig semantics of recognized declarations, including try and errdefer, are "
+    "trusted. Imported bodies, compile-time layout and tests are outside this analysis.",
 ]
 
 
 def analyze(raw: bytes, emit) -> dict:
     regions = Regions(raw)
+    ownership(regions)
+    constructors(regions)
+    accessors(regions)
+    costs(regions)
     sizes(regions)
     capacity(regions)
     for flag in (True, False):
+        inline_constructor(regions, pooled=flag)
+        setters(regions, evm=flag)
         limbs(regions, load=flag)
         pointers(regions, word=flag)
         slices(regions, internal=flag)

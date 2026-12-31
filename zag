@@ -362,6 +362,7 @@ def main():
     regions.add_argument("checkout", type=Path, help="root of the unchanged Guillotine source tree")
     regions.add_argument("--plan", action="store_true", help="show coverage without running a prover")
     regions.add_argument("--json", action="store_true", help="show every condition, scope, and source location")
+    regions.add_argument("--require-complete", action="store_true", help="fail if project safety remains conditional or incomplete")
     regions.add_argument("--record", type=Path, help="write a new receipt after kernel replay")
     regions.add_argument("--against", type=Path, help="replay and require agreement with an existing receipt")
     regions.add_argument("--timeout", type=float, default=240, help="seconds per proof phase")

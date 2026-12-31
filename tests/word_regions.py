@@ -29,7 +29,7 @@ class WordRegions(unittest.TestCase):
     def test_scope(self):
         report = json.loads(json.dumps(self.report))
         self.assertEqual(set(report["methods"]), {m for m, *_ in self.claims})
-        self.assertIn("deinit", report["uncovered"])
+        self.assertEqual(report["uncovered"], [])
         self.assertIn("unchecked", " ".join(report["external_preconditions"]))
         self.assertIn("ownership", " ".join(report["limits"]))
         self.assertEqual(set(report["methods"]), {
@@ -41,7 +41,78 @@ class WordRegions(unittest.TestCase):
             "growBuffer", "ensure_capacity", "reserveTotal", "upgradeInline",
             "extendUninit", "copyPaddedGrowing", "set_data", "set_data_evm", "clear",
             "bytes_to_u256", "u256_to_bytes",
+            "ownsBuffer", "deinit", "view", "init", "init_borrowed", "init_reserved",
+            "init_inline", "init_inline_pooled", "init_child", "size", "resync", "get_buffer_ref",
+            "set_byte", "set_byte_evm", "set_u256", "set_u256_evm",
+            "calculate_memory_cost", "get_expansion_cost",
         })
+
+    def test_constructor_release_and_transfer_paths(self):
+        lines = self.raw.decode().splitlines()
+        cleanups = [lines[n-1].strip() for m, n, k, _, _ in self.claims
+                    if m == "init" and k.endswith("-live")]
+        self.assertEqual(cleanups, ["errdefer buffer_ptr.deinit(allocator);",
+                                    "errdefer allocator.destroy(buffer_ptr);"])
+        for duty in ("header", "list"):
+            self.assertEqual(self.cases("init", f"capacity-error-{duty}-balance"), [([], "1 + 0 == 1")])
+            self.assertEqual(self.cases("init", f"owned-return-{duty}-balance"), [([], "0 + 1 == 1")])
+        for duty in ("pool", "mapping"):
+            self.assertEqual(self.cases("upgradeInline", f"commit-error-{duty}-balance"),
+                             [([], "1 + 0 == 1")])
+        for mode in ("pool", "mapping", "heap"):
+            (facts, _), = self.cases("upgradeInline", mode + "-backed-borrow")
+            self.assertIn("small == 1", facts)
+            self.assertIn("owns + reserved + small <= 1", facts)
+
+    def test_teardown_requires_owner_and_live_header(self):
+        for label in ("borrowed-type-skip", "borrowed-instance-skip"):
+            (facts, goal), = self.cases("deinit", label)
+            self.assertIn("token == owns", facts)
+            self.assertEqual(goal, "token == 0")
+        for label, goal in (("unique-release", "token == 1"), ("deinit-list-closed", "1 == token"),
+                            ("deinit-header-retained", "0 < token"), ("deinit-header-balance", "1 + 0 == token"),
+                            ("deinit-list-balance", "1 + 0 == token")):
+            (facts, conclusion), = self.cases("deinit", label)
+            self.assertIn("owns != 0", facts)
+            self.assertIn("enabled == 1", facts)
+            self.assertEqual(conclusion, goal)
+
+    def test_cleanup_counts_depend_on_registered_handlers_and_order(self):
+        release = b"errdefer ops.release(ctx, pooled);"
+        for old, new, kind, goal in (
+            (b"errdefer allocator.destroy(buffer_ptr);", b"", "capacity-error-header-balance", "0 + 0 == 1"),
+            (b"errdefer buffer_ptr.deinit(allocator);", b"", "capacity-error-list-closed", "0 == 1"),
+            (b"errdefer res.unmap();", b"", "commit-error-mapping-balance", "0 + 0 == 1"),
+            (release, release + release, "commit-error-pool-balance", "2 + 0 == 1"),
+            (b"self.owns_buffer = false;", b"self.owns_buffer = true;", "second-call-skips", "1 == 0"),
+            (b"self.buffer_ptr.deinit(allocator);\n            allocator.destroy(self.buffer_ptr);",
+             b"allocator.destroy(self.buffer_ptr); self.buffer_ptr.deinit(allocator);",
+             "deinit-header-retained", "1 < token"),
+        ):
+            with self.subTest(change=old):
+                _, claims = collect(self.raw.replace(old, new, 1))
+                self.assertIn((kind, goal), [(k, g) for _, _, k, _, g in claims])
+
+    def test_mode_operands_and_boundary_calls(self):
+        for old, new, kind, goal in (
+            (b"view(buffer_ptr, 0, true, false)", b"view(buffer_ptr, 0, false, false)",
+             "owned-return-header-balance", "0 + 0 == 1"),
+            (b"view(buffer_ptr, checkpoint, false, false)", b"view(buffer_ptr, checkpoint, true, false)",
+             "caller-keeps-ownership", "1 + 0 == 0"),
+            (b"view(buffer_ptr, 0, false, true)", b"view(buffer_ptr, 0, false, false)",
+             "reserved-mode", "0 == 1"),
+            (b".inline_small = true,", b".inline_small = false,", "inline-mode", "0 == 1"),
+            (b".owns_buffer = false,\n                .reserved = self.reserved,",
+             b".owns_buffer = true, .reserved = self.reserved,", "parent-keeps-ownership", "owns + 1 == owns"),
+        ):
+            with self.subTest(change=old):
+                _, claims = collect(self.raw.replace(old, new, 1))
+                self.assertIn((kind, goal), [(k, g) for _, _, k, _, g in claims])
+        for suffix in ("", "_evm"):
+            for kind, width in (("u256", 32), ("byte", 1)):
+                (facts, goal), = self.cases("set_" + kind + suffix, "local-array-copy")
+                self.assertIn(f"index < {width}", facts)
+                self.assertEqual(goal, "checkpoint + offset + index < total")
 
     def test_location_and_limb_partition(self):
         lines = self.raw.decode().splitlines()
@@ -144,6 +215,13 @@ class WordRegions(unittest.TestCase):
             (b"@alignCast(dst.ptr + i)", b"@alignCast(dst.ptr)"),
             (b"return slice[0];", b"return slice[0]; anotherCall();"),
             (b"pub fn get_byte(", b"pub fn get_slice("),
+            (b"if (!self.ownsBuffer()) return;", b"if (self.ownsBuffer()) return;"),
+            (b"errdefer res.unmap();", b"defer res.unmap();"),
+            (b"try buffer_ptr.ensureTotalCapacity", b"try another.ensureTotalCapacity"),
+            (b"if (comptime is_flat) @compileError", b"if (false) @compileError"),
+            (b"return self.buffer_ptr;", b"return other.buffer_ptr;"),
+            (b"return new_cost - current_cost;", b"return self.get_buffer_ref().items.len;"),
+            (b"pub fn size(", b"pub fn another() void {} pub fn size("),
         ):
             with self.subTest(change=new):
                 claims = []

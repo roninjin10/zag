@@ -83,6 +83,8 @@ def load(files):
     require({k for k, f in funcs.items() if any("[*]" in t for _, t in f.params)} == set(ABI),
             "all pointer functions must have a verified frame rule")
     require(SHARED <= funcs.keys(), "incomplete shared support module")
+    codes = [int(v) for k, v in constants.items() if k.startswith("Status.")]
+    require(len(set(codes)) == len(codes) and max(codes) <= 255, "distinct u8 status codes required")
     return funcs, constants
 
 
@@ -129,12 +131,11 @@ class State:
     facts: tuple = ()
     widths: dict = field(default_factory=dict)
 
+    # Under-approximations of initialized prefixes (measured in elements).
+    initialized: dict = field(default_factory=dict)
+
     def fork(self, *facts):
-        return State(self.env.copy(), self.regs.copy(), self.facts + tuple(facts), self.widths.copy())
-
-
-def add(a, b):
-    return f"({a} + {b})"
+        return State(self.env.copy(), self.regs.copy(), self.facts + tuple(facts), self.widths.copy(), self.initialized.copy())
 
 
 def relation(a, op, b):
@@ -147,7 +148,6 @@ class Checker:
         self.emit = emit
         self.calls = {}
         self.symbols = count()
-        self.trees = {}
         self.locations = {}
         self.returns = {}
 
@@ -175,6 +175,11 @@ class Checker:
                 s.env[key] = key
                 s.widths[key] = WIDTH[ty]
                 s.facts += (f"{key} <= {2**WIDTH[ty] - 1}",)
+        s.initialized = {k: v.length for k, v in s.env.items() if isinstance(v, Region)}
+        if "regs" in s.env:
+            s.initialized.update(stack="r1", mem="r3")
+        if name == "markJumpDests":
+            s.initialized["valid_jd"] = "0"
         # The same predicates are obligations at calls. r4..r7 are immutable.
         if "regs" in s.env:
             s.facts += ("r1 <= 1024", "r3 <= r4", f"r4 <= {LIMIT}", f"r5 <= {LIMIT}",
@@ -199,13 +204,24 @@ class Checker:
 
     def finish(self, s, line, result):
         self.returns[self.fn] += 1
+        if self.fn == "markJumpDests":
+            self.need(s, line, "bitmap fully initialized", f"code_len <= {s.initialized['valid_jd']}")
         if "regs" not in s.env:
             return
         self.frame(s, line, "exit invariant")
+        for k, slot in (("stack", "sp"), ("mem", "mem_len")):
+            if k in s.env:
+                self.need(s, line, "initialized " + k + " on return", f"{s.regs[slot]} <= {s.initialized[k]}")
         if self.fn == "chargeGasAndGrowMem":
+            for tag in ("ret", "revert"):
+                self.need(s, line, "growth never publishes output", f"{result} != {self.const['Status.' + tag]}")
             self.need(s, line, "growth postcondition", f"offset + size <= {s.regs['mem_len']}",
                       f"{result} == 0", "size != 0")
         if self.fn in STEP or self.fn == "evmStep":
+            for tag in ("ret", "revert"):
+                self.need(s, line, tag + " initialized range",
+                          f"{s.regs['out_offset']} + {s.regs['out_size']} <= {s.regs['mem_len']}",
+                          f"{result} == {self.const['Status.' + tag]}")
             self.need(s, line, "running pc invariant", f"{s.regs['pc']} <= r5 + 33", f"{result} == 0")
 
     def access(self, s, line, name, idx, writing=False):
@@ -213,6 +229,20 @@ class Checker:
         require(isinstance(region, Region), f"{self.fn}:{line}: expected a buffer")
         require(not writing or region.ty != CONST, f"{self.fn}:{line}: read-only region")
         self.need(s, line, ("write " if writing else "read ") + region.name, f"{idx} < {region.length}")
+        # Instantiate the same universal address lemma at every use. The
+        # element bound above discharges its first premise. Valid allocation
+        # supplies the second. End is exclusive for the last byte at MAX.
+        width = {BYTE: 1, CONST: 1, REG: 8, STACK: 32}[region.ty]
+        self.emit(self.fn, line, f"byte address {region.name} stride {width}",
+                  ["index < capacity", f"base + capacity * {width} <= {MAX + 1}"],
+                  f"base + (index + 1) * {width} <= {MAX + 1}")
+        if not writing:
+            self.need(s, line, "initialized read " + region.name, f"{idx} < {s.initialized[region.name]}")
+        elif region.name == "stack":
+            # A push at the old top extends the initialized prefix by one.
+            # In-place updates below the top never shrink it.
+            if idx == s.initialized["stack"]:
+                s.initialized["stack"] = f"({idx} + 1)"
         if region.ty == REG:
             require(idx.isdigit() and int(idx) < 10, "nonconstant register")
             key = REGS[int(idx)]
@@ -248,8 +278,11 @@ class Checker:
         def need(goal, *facts):
             self.need(s, line, "call " + name, goal, *facts)
 
+        for k, ty in f.params:
+            if ty in WIDTH:
+                self.need(s, line, f"argument {name}.{k} fits {ty}", f"{a[k]} < {2**WIDTH[ty]}")
         if name not in ABI:
-            # The two idioms whose numeric results are used for addressing or
+            # The scalar idioms whose numeric results are used for addressing or
             # size calculations have exact definitions checked before use.
             if name == "opExpByteLen":
                 # On defined scalar executions (263 - clz) >> 3 <= 32.
@@ -263,6 +296,9 @@ class Checker:
             return [(s, self.fresh(s, WIDTH.get(f.result, 1)))]
         if "regs" in a:
             self.frame(s, line, "entry " + name)
+            for k, slot in (("stack", "sp"), ("mem", "mem_len")):
+                if k in a:
+                    self.need(s, line, "entry initialized " + k, f"{s.regs[slot]} <= {s.initialized[k]}")
             need(f"{s.regs['pc']} <= r5 + 33")
         if name in STEP:
             need(f"{s.regs['pc']} < r5")
@@ -276,16 +312,23 @@ class Checker:
             for key in ("pc", "gas", "sp", "mem_len", "out_offset", "out_size"):
                 s.regs[key] = self.fresh(s, 64)
             s.facts += (f"{s.regs['sp']} <= 1024", f"{s.regs['mem_len']} <= r4")
+            s.initialized.update(stack=s.regs["sp"], mem=s.regs["mem_len"])
+            output = f"{s.regs['out_offset']} + {s.regs['out_size']} <= {s.regs['mem_len']}"
+            ret, revert = self.const["Status.ret"], self.const["Status.revert"]
             return [(s.fork(f"{status} == 0", f"{s.regs['pc']} <= r5 + 33"), "0"),
-                    (s.fork(f"{status} != 0"), status)]
+                    (s.fork(f"{status} == {ret}", output), ret),
+                    (s.fork(f"{status} == {revert}", output), revert),
+                    (s.fork(f"{status} != 0", f"{status} != {ret}", f"{status} != {revert}"), status)]
         if name == "chargeGasAndGrowMem":
             require(self.fn in STEP, "unexpected growth call")
             s.regs["gas"] = self.fresh(s, 64)
             length = s.regs["mem_len"] = self.fresh(s, 64)
             s.facts += (f"{length} <= r4",)
+            s.initialized["mem"] = length
             size, offset = a["size"], a["offset"]
             status = self.fresh(s, 8)
-            return [(s.fork(f"{status} != 0"), status),
+            return [(s.fork(f"{status} != 0", f"{status} != {self.const['Status.ret']}",
+                            f"{status} != {self.const['Status.revert']}"), status),
                     (s.fork(f"{size} == 0"), "0"),
                     (s.fork(f"{size} != 0", f"{offset} + {size} <= {length}"), "0")]
         if name in ("chargeGas", "haltError"):
@@ -295,14 +338,17 @@ class Checker:
             return [(s, self.fresh(s, 1))]
         if name == "loadBeWord":
             need(f"{a['buf_len']} <= {a['buf'].length}")
+            need(f"{a['buf_len']} <= {s.initialized[a['buf'].name]}")
             need(f"{a['n']} <= 32")
             return [(s, self.fresh(s, 256))]
         if name == "storeBeWord":
             need(f"{a['offset']} + 32 <= {a['mem'].length}")
         elif name == "memmoveBytes":
+            need(f"{a['src_off']} + {a['size']} <= {s.initialized['mem']}")
             for key in ("src_off", "dst_off"):
                 need(f"{a[key]} + {a['size']} <= {a['mem'].length}")
         elif name == "copyFromBufZeroPadded":
+            need(f"{a['src_len']} <= {s.initialized[a['src'].name]}")
             require(a['src'].name != a['dst'].name, "padded copy requires disjoint regions")
             need(f"{a['dst_off']} + {a['size']} <= {a['dst'].length}")
             need(f"{a['dst'].length} <= {LIMIT}")
@@ -412,14 +458,57 @@ class Checker:
             out.append(p)
         return out
 
+    def fill(self, s, stmt):
+        """Recognize a full-range store and prove the prefix loop rule.
+
+        The guard and update must mention the same cursor as the destination.
+        At the induction point initialized storage covers [0,i). The single
+        unconditional store closes its next byte. The induction VC uses the
+        update expression from the actual loop.
+        """
+        guard, body, step = stmt.args
+        line = stmt.line
+        require(guard.tag == "<" and guard.args[0].tag == "name" and
+                guard.args[1].tag == "name" and len(body) == len(step) == 1
+                and body[0].tag == step[0].tag == "store", "expected simple initialization loop")
+        cursor, limit = (x.args[0] for x in guard.args)
+        dest, assign, val = body[0].args
+        upd, op, delta = step[0].args
+        require(assign == "=" and val.tag == "number" and dest.tag == "index"
+                and upd.tag == "name" and upd.args[0] == cursor and op == "+="
+                and delta.tag == "number", "unrecognized initialization step")
+        buf, at = dest.args
+        if at.tag == "call" and at.args[0] == "@intCast":
+            at = at.args[1]
+        require(at.tag == "name" and at.args[0] == cursor and buf in ("mem", "valid_jd"),
+                "store must initialize the current byte")
+        lo, hi = s.env[cursor], s.env[limit]
+        self.need(s, line, "loop entry initialized", f"{lo} <= {s.initialized[buf]}")
+        self.need(s, line, "loop entry ordered", f"{lo} <= {hi}")
+        p = s.fork()
+        i = p.env[cursor] = self.fresh(p, p.widths[cursor])
+        p.facts += (f"{i} <= {hi}",)
+        (end,) = self.block(self.guard(p.fork(), guard, True), body + step)
+        self.need(end, line, "loop induction initialized", f"{end.env[cursor]} <= {i} + 1")
+        self.need(end, line, "loop induction ordered", f"{end.env[cursor]} <= {hi}")
+        self.need(end, line, "loop induction advances", f"{i} < {end.env[cursor]}")
+        (closed,) = self.guard(p, guard, False)
+        self.need(closed, line, "loop exit initialized", f"{hi} <= {i}")
+        closed.initialized[buf] = hi
+        return [closed]
+
     def loop(self, s, stmt):
         guard, body, step = stmt.args
         line = stmt.line
+        if self.fn == "chargeGasAndGrowMem" or (self.fn == "markJumpDests" and step):
+            return self.fill(s, stmt)
         if self.fn == "evmRun":
             require(guard == Node("name", guard.line, ("true",)), "expected unbounded dispatch")
             self.frame(s, line, "initial frame invariant")
             for p in self.block([s], body + step):
                 self.frame(p, line, "dispatch invariant")
+                for k, slot in (("stack", "sp"), ("mem", "mem_len")):
+                    self.need(p, line, "reentry initialized " + k, f"{p.regs[slot]} <= {p.initialized[k]}")
                 self.need(p, line, "dispatch pc invariant", f"{p.regs['pc']} <= r5 + 33")
             return []
         # Induction at a fresh iteration. The only carried locals are scalar
@@ -533,10 +622,13 @@ class Checker:
             "sources": {n: self.fs[n].file for n in sorted(done)},
             "calls": {n: sorted(self.calls[n]) for n in sorted(done)},
             "external_preconditions": [
-                "Live, disjoint, aligned, initialized regions for the duration of the call. No concurrent mutation.",
+                "Live, disjoint, aligned regions for the duration of the call. No concurrent mutation.",
+                "Initialized registers, input bytes, stack[0..sp] and memory[0..mem_len].",
+                "For evmStep and evmRun supply the initialized jump bitmap produced by markJumpDests.",
                 "10 u64 registers, 1024 u256 stack slots, sp <= 1024. pc <= code_len + 33.",
                 "mem_len <= mem_cap <= 0xffffff, code_len <= 0xffffff, calldata and returndata lengths <= 0xffffffff.",
                 "Byte buffers cover the declared capacities and lengths, jump bitmap covers code_len.",
+                "64-bit usize, 32-byte u256 stride. Each exclusive byte end is at most 2^64.",
                 "For markJumpDests, readable code and writable bitmap covering code_len bytes.",
             ],
             "limits": ["Memory access conditions only. Scalar implementation correctness and defined behavior are assumed.",
