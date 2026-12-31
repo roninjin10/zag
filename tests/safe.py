@@ -201,6 +201,23 @@ class Safe(unittest.TestCase):
         self.assertTrue(command(*args,"--entry","lookup","--arg","2").endswith("3\n"))
         command(*args,"--entry","lookup","--arg","4",fails="Bounds")
 
+    def test_propagate_second_failure(self):
+        proof = ROOT / "examples/safety-proofs"
+        self.source.write_bytes((proof/"Resize.zig").read_bytes())
+        policy = ("--policy", proof/"ResizeFailure.zag")
+        out = command(*self.build,*policy)
+        self.assertIn("kernel replay accepted 2",out)
+        self.assertEqual(command(self.target,"300","64"),"44\n")
+        command(self.target,"300","0",fails="Bounds")
+        command(ZAG,"run",self.source,"--safe",*policy,"--arg","300","--arg","64",
+                "--fail-at","2",fails="OutOfMemory")
+        self.target.unlink()
+        self.log.unlink()
+        # A checked early Bounds exit is safe, but breaks this recovery contract.
+        self.source.write_text(self.source.read_text().replace("write(bytes, 0", "write(bytes, 1"))
+        command(*self.check)
+        self.reject("safety proof not established",*policy)
+
     def test_ordinary_zig(self):
         self.source.write_text("""pub fn twice(x: u64) u64 { return plus(x, x); }
 fn plus(x: u64, y: u64) u64 { return x +% y; }

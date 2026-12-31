@@ -130,6 +130,29 @@ depth. This replays four claims. Extra policy requirements cannot remove
 the mandatory safety claims. See [writing safety proofs](safety-proofs.md)
 or run `zag guide safety-proofs` to write your own.
 
+### Prove cleanup when resizing fails
+
+[Resize.zig](../examples/safety-proofs/Resize.zig) writes one byte before
+requesting a new size. The [policy](../examples/safety-proofs/ResizeFailure.zag)
+requires a successful allocation followed by a failed resize. For every
+input word, requested size and observation depth of at least four, the
+model must return OOM with one successful request and no live slots.
+The proof uses the mandatory theorem for cleanup. The general growth
+lemma separately establishes that a failed resize preserves the old
+allocation until its deferred release.
+
+```sh
+zag check --safe ramp/Resize.zig --policy ramp/ResizeFailure.zag
+zag run --safe ramp/Resize.zig --arg 300 --arg 64
+zag run --safe ramp/Resize.zig --arg 300 --arg 64 --fail-at 2
+```
+
+Expect two replayed claims, the low byte `44`, then `OutOfMemory`.
+Change the initial write index from `0` to `1`. The mandatory check
+still passes because `Bounds` is a defined result. The additional proof
+fails because the function now exits before the resize. Restore the index
+to check both obligations again.
+
 Edit `ramp/main.zig`. Replace `safe.write(last, 0, sum)` with
 `safe.write(frame, 0, sum)`. The window holds the exclusive loan and the
 reader rejects access through the suspended owner. Restore the original

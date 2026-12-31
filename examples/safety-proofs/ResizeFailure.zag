@@ -1,0 +1,34 @@
+//! A successful first request, a failed resize and arbitrary later responses.
+//! The checked result is OutOfMemory after one success with no live slots.
+const d = @import("zag/Derive");
+const safety = @import("zag/Safety");
+
+pub fn theory() []const u8 {
+    return d.theory(.{
+        d.define("failResize", .{ .{ "later", "Oracle" }, .{ "i", "Nat" } }, "Bool",
+            d.choose(d.eq("i", 0), "true", d.choose(d.eq("i", 1), "false", .{ "later", "i" }))),
+    });
+}
+
+pub fn prove(comptime entry: safety.Entry) d.Claim {
+    // The full path is reached in four evaluation levels. Extra depth is arbitrary.
+    var budget = d.term("n");
+    for (0..4) |_| budget = d.term(.{ "Nat.succ", budget });
+    const oracle = .{ "failResize", "later" };
+    const out = .{ "run", oracle, budget, "empty", .{ "initial", "input" }, d.subject };
+    const state = d.field(out, "state");
+    const empty = d.all(.{.{ "i", "Nat" }}, d.eq(.{ d.field(state, "heap"), "i" }, "Option.none"));
+    const recovered = d.both(d.eq(d.field(out, "code"), "Code.oom"),
+        d.both(d.eq(d.field(state, "calls"), 1), empty));
+
+    return d.claim(d.all(.{
+        .{ "later", "Oracle" }, .{ "n", "Nat" }, .{ "input", d.implies("Nat", "Word") },
+    }, recovered), d.seq(.{
+        d.lemma("safe", d.claim(.{ "Safe", d.subject }, safety.prove(entry))),
+        d.intro(.{ "later", "n", "input" }),
+        d.obtain("result", .{ "safe", oracle, budget, "input" }),
+        d.constructor, d.refl,
+        d.constructor, d.refl,
+        d.exact("result.2"),
+    }));
+}
