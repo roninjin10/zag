@@ -1,0 +1,29 @@
+//! Classify all finite observations of a safe entry in an application-defined domain.
+const d = @import("zag/Derive");
+const safety = @import("zag/Safety");
+pub fn theory() []const u8 {
+    return d.theory(.{
+        d.data("Decision", .{ .{"accept"}, .{"reject"} }, false),
+        d.record("Audit", .{.{ "decision", "Decision" }}),
+        d.define("classify", .{.{ "result", "Code" }}, "Audit",
+            d.tuple(.{d.match("result", .{
+                .{ .{"Code.fault"}, "Decision.reject" },
+                .{ d.hole, "Decision.accept" },
+            })})),
+        d.theorem("accepts", d.claim(d.all(.{.{ "c", "Code" }},
+            d.implies(.{ "Ne", "c", "Code.fault" },
+                      d.eq(d.field(.{ "classify", "c" }, "decision"), "Decision.accept"))),
+            d.seq(.{ d.intro(.{"c"}), d.cases("c"), d.each(d.simplify(.{"classify"}, null)) }))),
+    });
+}
+pub fn prove(comptime entry: safety.Entry) d.Claim {
+    const run = .{ "run", "a", "depth", "empty", .{ "initial", "input" }, d.subject };
+    return d.claim(d.all(.{ .{ "a", "Oracle" }, .{ "depth", "Nat" },
+        .{ "input", d.implies("Nat", "Word") } },
+        d.eq(d.field(.{ "classify", d.field(run, "code") }, "decision"), "Decision.accept")), d.seq(.{
+        d.lemma("safe", d.claim(.{ "Safe", d.subject }, safety.prove(entry))),
+        d.intro(.{ "a", "depth", "input" }),
+        d.obtain("observed", .{ "safe", "a", "depth", "input" }),
+        d.exact(.{ "accepts", d.hole, "observed.1" }),
+    }));
+}

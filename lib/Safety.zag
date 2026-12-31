@@ -299,7 +299,7 @@ pub fn theory() Str {
     const small = .{ "small", .{ "LT.lt", "i", "n" } };
     const inOld = .{ "LT.lt", "i", "b.size" };
     const resized = .{ d.field(.{ "resize", "b", "n" }, "byte"), d.pair("i", "small") };
-    return d.theory(.{
+    return d.theory(@import("zag/Semantics").definitions ++ .{
         typing(),
         theorem("prefixKept", .{ buf, n, i, small, .{ "old", inOld } },
             d.eq(resized, .{ "b.byte", d.pair("i", "old") }), d.simplify(.{ "resize", "old" }, null)),

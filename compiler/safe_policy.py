@@ -56,6 +56,23 @@ class Lower:
                 bs.append(f"({ident(key)} : {self.term(ty)})")
         return " ".join(bs)
 
+    def pattern(self, node):
+        match node:
+            case ["hole"]:
+                return "_"
+            case ["patterns", patterns]:
+                return ", ".join(self.pattern(p) for p in patterns)
+            case str():
+                return ident(node)
+            case ["app", [tag, *args]]:
+                return " ".join([qualified(tag), *map(self.pattern, args)])
+        raise ValueError("invalid constructor pattern")
+
+    def equations(self, clauses):
+        for clause in items(clauses):
+            pattern, rhs = items(clause)
+            yield f"| {self.pattern(pattern)} => {self.term(rhs)}"
+
     def declaration(self, node):
         match node:
             case ["theorem", key, ["all", [args, result]], ["seq", [["intro", ns], *steps]]]:
@@ -71,11 +88,23 @@ class Lower:
                         + self.term(value))
             case ["definition", key, params, result, clauses]:
                 body = [f"def {qualified(key)} {self.binders(params)} : {self.term(result)}"]
-                for clause in items(clauses):
-                    pattern, rhs = items(clause)
-                    tag, *args = items(pattern)
-                    pat = " ".join([qualified(tag), *map(ident, args)])
-                    body.append(f"  | {pat} => {self.term(rhs)}")
+                return "\n".join(body + ["  " + line for line in self.equations(clauses)])
+            case ["alias", key, ty]:
+                return f"abbrev {ident(key)} := {self.term(ty)}"
+            case ["record", key, fields]:
+                body = [f"structure {ident(key)} where"]
+                for field in items(fields):
+                    label, ty = items(field)
+                    body.append(f"  {ident(label)} : {self.term(ty)}")
+                return "\n".join(body)
+            case ["data", key, choices, bool() as equality]:
+                body = [f"inductive {ident(key)}"]
+                for choice in items(choices):
+                    tag, *args = items(choice)
+                    bs = self.binders(["app", args])
+                    body.append(f"  | {ident(tag)}" + (" " + bs if bs else ""))
+                if equality:
+                    body.append("  deriving DecidableEq")
                 return "\n".join(body)
         raise ValueError("invalid theory declaration")
 
@@ -92,6 +121,18 @@ class Lower:
                 return "_"
             case ["app", [fn, *args]]:
                 return "(" + " ".join(map(t, [fn, *args])) + ")"
+            case ["tuple", [x, *xs]]:
+                return "⟨" + ", ".join(map(t, [x, *xs])) + "⟩"
+            case ["update", [x, field, value]]:
+                return f"({{ {t(x)} with {ident(field)} := {t(value)} }})"
+            case ["let", [key, value, body]]:
+                return f"(let {ident(key)} := {t(value)}; {t(body)})"
+            case ["if", [cond, yes, no]]:
+                return f"(if {t(cond)} then {t(yes)} else {t(no)})"
+            case ["given", [key, cond, yes, no]]:
+                return f"(if {ident(key)} : {t(cond)} then {t(yes)} else {t(no)})"
+            case ["match", [x, choices]]:
+                return f"(match {t(x)} with " + " ".join(self.equations(choices)) + ")"
             case ["pair", [p, q]]:
                 return f"⟨{t(p)}, {t(q)}⟩"
             case ["field", [a, key]]:
@@ -102,7 +143,8 @@ class Lower:
             case ["all", [args, body]]:
                 return f"(∀ {self.binders(args)}, {t(body)})"
             case ["lambda", [args, body]]:
-                return f"(fun {names(items(args))} => {t(body)})"
+                params = " ".join("_" if p == ["hole"] else ident(p) for p in items(args))
+                return f"(fun {params} => {t(body)})"
             case ["by", proof]:
                 return "(by\n" + indented(self.proof(proof)) + ")"
         raise ValueError("invalid proof term")
@@ -221,7 +263,7 @@ def generate(zig, work, entries, timeout, policy=None):
     folder = work / "derivation"
     folder.mkdir()
     libraries, files = {}, {}
-    bundled = {"zag/" + k: LIB / (k + ".zag") for k in ("Safety", "Derive")}
+    bundled = {"zag/" + k: LIB / (k + ".zag") for k in ("Safety", "Derive", "Semantics")}
 
     def stage(path, root):
         if path in files:
@@ -265,8 +307,10 @@ def generate(zig, work, entries, timeout, policy=None):
     def join(parts):
         return ' ++ "," ++ '.join(parts) or '""'
 
-    program += ['    break :blk "[" ++ s.theory() ++ "," ++ (' + auxiliary + ') ++ ",[" ++ ' + join(bodies)
-                + ' ++ "],[" ++ ' + join(extra) + ' ++ "]]";', '};',
+    # Finish the mandatory model and every mandatory derivation before
+    # serializing any extension. Their order is fixed even for a custom policy.
+    program += ['    break :blk "[" ++ s.theory() ++ ",[" ++ ' + join(bodies)
+                + ' ++ "]," ++ (' + auxiliary + ') ++ ",[" ++ ' + join(extra) + ' ++ "]]";', '};',
                 'export const zag_plan: [plan.len]u8 linksection("__DATA,__zag") = plan[0..plan.len].*;']
     (folder / "proof.zig").write_text("\n".join(program))
     result = subprocess.run([zig, "build-obj", "proof.zig", "-OReleaseFast", "-fllvm", "-fstrip"],
@@ -277,7 +321,7 @@ def generate(zig, work, entries, timeout, policy=None):
             reason = reason.replace(file + ":", path.name + ":")
         raise ValueError("Zag safety proof failed at comptime\n" + reason.rstrip())
     try:
-        theory, auxiliary, plans, claims = plan_section((folder / "proof.o").read_bytes())
+        theory, plans, auxiliary, claims = plan_section((folder / "proof.o").read_bytes())
         require(isinstance(plans, list) and len(plans) == len(entries), "incomplete safety derivations")
         require(isinstance(claims, list) and len(claims) == (len(entries) if policy else 0),
                 "incomplete policy derivations")

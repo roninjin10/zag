@@ -152,13 +152,13 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def make_proof(core, entries, derivations):
+def make_proof(entries, derivations):
     from textwrap import indent
     bodies = derivations.bodies
     require(len(bodies) == len(entries) > 0, "missing safety derivations")
-    parts = [core.decode(), "open Zag.Safe", "set_option maxHeartbeats 5000000",
+    parts = ["import Init", "set_option maxHeartbeats 5000000",
              "set_option maxRecDepth 4096", "namespace Zag.Safe",
-             derivations.shared, "end Zag.Safe"]
+             derivations.shared, "end Zag.Safe", "open Zag.Safe"]
     goals = []
     for i, ((name, c), body) in enumerate(zip(entries.items(), bodies)):
         parts.append(f"def Zag.Subject.{name} : Cmd := {command(c)}")
@@ -209,7 +209,7 @@ def run(opts, root, flags, zig_pin, lean_pin, tool, publish):
     lib = root / "lib"
     trusted = [root / "zag", root / "compiler/safe_correspondence.py", *(root / "compiler" / file for file in
                ("safe.py","safe_source.py","safe_policy.py","comptime.py","project.py","capture.py")),
-               lib/"safe.zig",lib/"Safe.lean",lib/"Replay.lean",root/".zigversion",root/"lean-toolchain"]
+               lib/"safe.zig",lib/"Replay.lean",root/".zigversion",root/"lean-toolchain"]
     base = {path:path.read_bytes() for path in trusted}
     runtime = base[lib/"safe.zig"]
     original = source.read_bytes()
@@ -260,7 +260,7 @@ def run(opts, root, flags, zig_pin, lean_pin, tool, publish):
                 "Safe Zig compilation failed")
         obj = (work/"unit.o").read_bytes()
         derivations, libraries = generate(zig,work,entries,timeout,opts.policy)
-        script, goals = make_proof(base[lib/"Safe.lean"],entries,derivations)
+        script, goals = make_proof(entries,derivations)
         inputs = {**native, "unit.o":obj, "Proof.lean":script,
                   "Replay.lean":base[lib/"Replay.lean"], "lean-toolchain":base[root/"lean-toolchain"]}
         for key in ("Proof.lean","Replay.lean","lean-toolchain"):

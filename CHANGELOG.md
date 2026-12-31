@@ -54,3 +54,8 @@ Programs can use dynamic buffers, scoped loans, returned views, transfers,
 loops and recoverable allocation failure. Try `zag init ramp --example safe`
 and `zag guide safe`. Earlier modes still accept ordinary Zig under their
 own contracts. Regenerate development receipts after upgrading.
+
+Safe Zag now defines its [execution semantics](lib/Semantics.zag), safety
+statement and proofs in Zag. Proof libraries can define records, inductive
+types and functions over them. The backend replays the mandatory safety
+proofs and any additional policy claims. Regenerate earlier safety receipts.

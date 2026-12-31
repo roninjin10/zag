@@ -6,7 +6,9 @@ bounds and lifetimes for all inputs and allocation outcomes. This includes
 loops and calls across files. Out-of-bounds requests and allocation failures
 return explicit errors.
 
-The [proofs](lib/Safety.zag) run at Zig comptime and are replayed by Lean.
+Zag libraries construct the [execution model and safety statement](lib/Semantics.zag)
+and [proofs](lib/Safety.zag) at comptime. Lean checks the resulting declarations
+and independently replays the proofs.
 Proofs are erased. Runtime bounds checks remain. The guarantee depends on
 the [source reader, runtime and compiler](docs/safe.md#admission-and-evidence).
 It does not extend to arbitrary Zig.

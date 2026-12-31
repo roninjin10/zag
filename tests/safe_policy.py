@@ -28,7 +28,8 @@ class SafetyLibrary(unittest.TestCase):
         loan = ("loan", OWNER, 3, True, ZERO, SIZE, store)
         program = ("localBuf", OWNER, SIZE, ("seq", loan, ("atom", ("grow", OWNER, SIZE))))
         proofs, files = self.derive(program, POLICY)
-        self.assertEqual(set(files), {ROOT / "lib/Safety.zag", ROOT / "lib/Derive.zag", POLICY})
+        self.assertEqual(set(files), {ROOT / "lib/Safety.zag", ROOT / "lib/Derive.zag",
+                                      ROOT / "lib/Semantics.zag", POLICY})
         self.assertEqual(files[POLICY], POLICY.read_bytes())
         self.assertEqual(len(proofs.bodies), 1)
         self.assertIn("Zag.Subject.sum", proofs.bodies[0])
@@ -42,6 +43,13 @@ class SafetyLibrary(unittest.TestCase):
         backend = command(ZAG, "reflect", *args, "--backend")
         self.assertEqual(backend.count("induction fuel"), 1)
         self.assertIn("theorem Live.change", backend)
+        self.assertEqual([x for x in backend.splitlines() if x.startswith("import ")], ["import Init"])
+        self.assertIn("def slice ", backend)
+        self.assertIn("have small := i.isLt", backend)
+        self.assertIn("def run ", backend)
+        self.assertIn("def Safe ", backend)
+        plain = command(ZAG, "reflect", sample, "--safe", "--backend")
+        self.assertEqual(backend.split("namespace Zag.Extra")[0].strip(), plain.strip())
         receipt = json.loads(command(ZAG, "check", *args, "--json"))["receipt"]
         self.assertEqual(receipt["goals"], [
             f"{pred} Zag.Subject.{fn}" for pred, fn in (
@@ -49,6 +57,18 @@ class SafetyLibrary(unittest.TestCase):
                 ("Zag.Policy.checksum", "checksum"), ("Zag.Policy.lookup", "lookup"))
         ])
         self.assertIn("external/FirstFailure.zag", receipt["libraries"])
+        self.assertIn("zag/Semantics.zag", receipt["libraries"])
+        self.assertEqual([x for x in receipt["trusted"] if x.endswith(".lean")], ["lib/Replay.lean"])
+
+    def test_policy_can_define_a_new_model(self):
+        # An application library can use the same type and equation
+        # constructors as the mandatory semantics, including in a new proof.
+        policy = ROOT / "examples/safety-proofs/Audit.zag"
+        sample = ROOT / "examples/safe/bytes.zig"
+        receipt = json.loads(command(ZAG, "check", sample, "--safe", "--policy", policy, "--json"))["receipt"]
+        self.assertEqual(len(receipt["goals"]), 2)
+        self.assertTrue(receipt["goals"][0].startswith("Zag.Safe.Safe "))
+        self.assertTrue(receipt["goals"][1].startswith("Zag.Policy."))
 
     def test_unproved_claim_blocks_publication(self):
         app = ROOT / "examples/safe/main.zig"
