@@ -1,0 +1,71 @@
+name: Safe Zag
+
+on:
+  push:
+    branches: [main, 'zag-*']
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Kernel replay and native execution
+    runs-on: macos-15
+    timeout-minutes: 25
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13.17'
+          architecture: arm64
+      - name: Verify Apple Silicon and install pinned tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          python3 --version
+          cc --version
+          test "$(cat .zigversion)" = 0.17.1
+          test "$(cat lean-toolchain)" = leanprover/lean4:v4.35.0
+          cd "$RUNNER_TEMP"
+          curl --fail --location --show-error --retry 3 -o zig.tar.xz \
+            https://ziglang.org/download/0.17.1/zig-aarch64-macos-0.17.1.tar.xz
+          echo '75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d  zig.tar.xz' | shasum -a 256 -c -
+          tar -xf zig.tar.xz
+          curl --fail --location --show-error --retry 3 -o lean.tar.zst \
+            https://github.com/leanprover/lean4/releases/download/v4.35.0/lean-4.35.0-darwin_aarch64.tar.zst
+          echo 'c0c6f34f35ba1dcc5c4a5fd106fefab9eb5e8469712624dd2c868d51b63177c2  lean.tar.zst' | shasum -a 256 -c -
+          zstd -dc lean.tar.zst | tar -xf -
+          echo "$RUNNER_TEMP/zig-aarch64-macos-0.17.1" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/lean-4.35.0-darwin_aarch64/bin" >> "$GITHUB_PATH"
+      - name: Test mandatory and additional proofs
+        run: |
+          zig version
+          lean --version
+          python3 tests/safe_policy.py
+      - name: Test source admission, native ABI and allocation failure
+        run: python3 tests/safe.py
+      - name: Install from this commit and exercise an independent project
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/install.py --prefix "$RUNNER_TEMP/installed"
+          export PATH="$RUNNER_TEMP/installed/bin:$PATH"
+          cd "$RUNNER_TEMP"
+          zag version | grep -F "$GITHUB_SHA"
+          zag init ramp --example safe
+          zag run --safe ramp/bytes.zig --text abc | tee text.log
+          grep -x 294 text.log
+          zag build --safe ramp/main.zig --entry checksum -o checksum
+          test "$(./checksum 4)" = 20
+          status=0
+          zag run --safe ramp/main.zig --entry checksum --arg 4 --fail-at 2 > failure.log || status=$?
+          test "$status" = 1
+          grep -x OutOfMemory failure.log
+          zag check --safe ramp/main.zig --policy ramp/FirstFailure.zag --record checked.json
+          zag check --safe ramp/main.zig --policy ramp/FirstFailure.zag --against checked.json | tee replay.log
+          grep -F 'kernel replay accepted 4 ' replay.log
