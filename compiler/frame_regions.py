@@ -150,6 +150,7 @@ class Checker:
         self.symbols = count()
         self.locations = {}
         self.returns = {}
+        self.traces = {}
 
     def need(self, s, line, kind, goal, *extra):
         self.emit(self.fn, line, kind, list(s.facts + extra), goal)
@@ -482,6 +483,9 @@ class Checker:
             at = at.args[1]
         require(at.tag == "name" and at.args[0] == cursor and buf in ("mem", "valid_jd"),
                 "store must initialize the current byte")
+        require(val.args == (0,) and delta.args == (1,), "zero-fill trace expected")
+        self.traces[self.fn] = {"theorem": "ZeroFill", "line": line,
+                                "file": CORE[0] if buf == "valid_jd" else CORE[1], "region": buf}
         lo, hi = s.env[cursor], s.env[limit]
         self.need(s, line, "loop entry initialized", f"{lo} <= {s.initialized[buf]}")
         self.need(s, line, "loop entry ordered", f"{lo} <= {hi}")
@@ -600,6 +604,19 @@ class Checker:
             "haltError": "{regs[reg_gas]=0;returnstatus;}",
         }.items():
             require("".join(t for t, _ in self.fs[key].body) == spec, f"{key}: formula changed")
+        # The two single-store schedules in RegionTrace use the old heap
+        # at *each* iteration. Require precisely the control, read, store
+        # and update order of those schedules, in addition to the path VCs.
+        move = self.fs["memmoveBytes"]
+        operation = "mem [ @intCast ( dst_off + i ) ] = mem [ @intCast ( src_off + i ) ] ;"
+        schedule = ("{ if ( size == 0 or dst_off == src_off ) return ; if ( dst_off < src_off ) { "
+                    "var i : u64 = 0 ; while ( i < size ) : ( i += 1 ) { " + operation + " } } else { "
+                    "var i : u64 = size ; while ( i > 0 ) { i -= 1 ; " + operation + " } } }")
+        require([t for t, _ in move.body] == schedule.split(), "unrecognized memmove trace")
+        require(set(self.traces) == {"markJumpDests", "chargeGasAndGrowMem"}, "missing initialization loop")
+        for key, (_, line) in zip(("Forward", "Backward"), (t for t in move.body if t[0] == "while"), strict=True):
+            self.traces["memmoveBytes." + key] = {"theorem": key, "line": line,
+                                                  "file": move.file, "region": "mem"}
         active, done = set(), set()
 
         def visit(name):
@@ -617,7 +634,7 @@ class Checker:
             visit(name)
         require(ABI.keys() <= done, "missing call edges for pointer helpers")
         return {
-            "entries": roots, "methods": sorted(ABI),
+            "entries": roots, "methods": sorted(ABI), "loop_traces": self.traces,
             "scalar_dependencies": sorted(done - ABI.keys()),
             "sources": {n: self.fs[n].file for n in sorted(done)},
             "calls": {n: sorted(self.calls[n]) for n in sorted(done)},

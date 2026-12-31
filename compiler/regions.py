@@ -16,7 +16,7 @@ import re
 import subprocess
 import tempfile
 
-from . import frame_regions, pool_regions, reservation_regions, search_regions, stack_regions, word_regions
+from . import frame_regions, handler_regions, pool_regions, reservation_regions, search_regions, stack_regions, word_regions
 from .capture import require
 from .frame_syntax import tokenize
 from .comptime import plan_section
@@ -27,7 +27,8 @@ MEMORY = "src/memory/memory.zig"
 STACK = "src/stack/stack.zig"
 POOL = "src/memory/frame_memory_pool.zig"
 RESERVATION = "src/memory/reservation.zig"
-FILES = (*(CORE + n for n in frame_regions.CORE), MEMORY, STACK, POOL, RESERVATION)
+HANDLER = "src/instructions/handlers_memory.zig"
+FILES = (*(CORE + n for n in frame_regions.CORE), MEMORY, STACK, POOL, RESERVATION, HANDLER)
 OPS = {ast.Add: "add", ast.Sub: "sub", ast.Mult: "mul", ast.FloorDiv: "div",
        ast.Eq: "eq", ast.NotEq: "ne", ast.Lt: "lt", ast.LtE: "le",
        ast.Gt: "gt", ast.GtE: "ge"}
@@ -161,6 +162,7 @@ def capture(files):
         ("stack", stack_regions, files[STACK], STACK, (shared,)),
         ("pool", pool_regions, files[POOL], POOL, ()),
         ("reservation", reservation_regions, files[RESERVATION], RESERVATION, ()),
+        ("handlers", handler_regions, files[HANDLER], HANDLER, ()),
         ("kernels", search_regions, shared, CORE + "verified_ops.zig", ()),
     ):
         pending = []
@@ -191,9 +193,15 @@ def capture(files):
 def inventory(files, profiles, sites):
     """An inventory of ordinary named declarations, including named test helpers."""
     checked = defaultdict(set)
+    pinned, partial = {}, set()
     for key, profile in profiles.items():
         for name in profile["methods"]:
-            checked[profile["sources"][name], name].add(key)
+            ref = profile["sources"][name], name
+            checked[ref].add(key)
+            if name in profile.get("declaration_lines", {}):
+                pinned[ref] = profile["declaration_lines"][name]
+            if name in profile.get("partial_methods", ()):
+                partial.add(ref)
     scalar = {(p["sources"][n], n) for p in profiles.values() for n in p.get("scalar_dependencies", [])}
     goals = defaultdict(set)
     for site in sites:
@@ -207,10 +215,12 @@ def inventory(files, profiles, sites):
             if token != "fn" or name == "(" or tokens[i + 2][0] != "(":
                 continue
             key = path, name
+            if pinned.get(key, line) != line:
+                key = None
             if key in checked or key in scalar:
                 require(key not in found, f"ambiguous declaration: {path}:{line} {name}")
                 found.add(key)
-            mode = ("obligations" if key in goals else "structural" if key in checked
+            mode = ("partial" if key in partial else "obligations" if key in goals else "structural" if key in checked
                     else "scalar-footprint" if key in scalar else "uncovered")
             decls.append(dict(name=name, line=line, mode=mode, profiles=sorted(checked.get(key, ())),
                               goals=sorted(goals.get(key, ()))))
@@ -227,6 +237,8 @@ def zag_term(t):
 
 def zig_plan(vcs):
     program = ['const r = @import("Regions.zig");', 'const d = @import("Derive.zig");']
+    program += ['const t = @import("RegionTrace.zig");',
+                'const trace = blk: { @setEvalBranchQuota(2000000); break :blk t.program(); };']
     names = []
     for i, vc in enumerate(vcs):
         vs = ".{" + ",".join(map(json.dumps, vc.variables)) + "}"
@@ -237,7 +249,7 @@ def zig_plan(vcs):
     # A balanced concatenation avoids quadratic compiler allocations.
     while len(names) > 1:
         names = ['(' + ' ++ "," ++ '.join(names[i:i+2]) + ')' for i in range(0, len(names), 2)]
-    program += ['const plan = "[" ++ ' + names[0] + ' ++ "]";',
+    program += ['const plan = "[" ++ trace ++ ",[" ++ ' + names[0] + ' ++ "]]";',
                 'export const zag_plan: [plan.len]u8 linksection("__DATA,__zag") = plan[0..plan.len].*;']
     return "\n".join(program)
 
@@ -255,7 +267,12 @@ def expected(vc):
     return result
 
 
-def script(vcs, plan):
+TRACE = ("Forward", "Backward", "ZeroFill")
+
+
+def script(vcs, bundle):
+    (model, claims), plan = bundle
+    require([c[0] for c in claims] == list(TRACE), "missing region trace claim")
     require(len(plan) == len(vcs) > 0, "missing arithmetic claims")
     lower = Lower("program")
     lines, goals = ["import Init", "set_option maxHeartbeats 2000000"], []
@@ -267,6 +284,11 @@ def script(vcs, plan):
         lines.append(f"theorem Zag.checked{i} : {goal} := by")
         lines.append(f"  unfold {goal}")
         lines.append("  " + lower.proof(proof).replace("\n", "\n  "))
+    lines += [lower.declaration(decl) for decl in model]
+    for key, proof in claims:
+        lines.append(f"theorem Zag.checked{len(goals)} : {key} := by")
+        lines.append("  " + lower.proof(proof).replace("\n", "\n  "))
+        goals.append(key)
     return "\n".join(lines) + "\n", goals
 
 
@@ -297,8 +319,11 @@ def verify(work, files, vcs, tools, libraries, timeout, zig_pin, lean_pin, sites
                 matches = re.findall(r'theorem Zag.checked([0-9]+)', '\n'.join(proof.splitlines()[:i]))
                 if matches:
                     n = int(matches[-1])
-                    where = next(s for s in sites if n in s["goals"])
-                    label += f": {where['file']}:{where['line']} {where['method']} {where['kind']}"
+                    if n >= len(vcs):
+                        label += f": byte trace {TRACE[n - len(vcs)]}"
+                    else:
+                        where = next(s for s in sites if n in s["goals"])
+                        label += f": {where['file']}:{where['line']} {where['method']} {where['kind']}"
             raise ValueError(label + "\n" + msg[:2800])
         return p.stdout.strip()
 
@@ -311,7 +336,8 @@ def verify(work, files, vcs, tools, libraries, timeout, zig_pin, lean_pin, sites
         path.write_bytes(data)
         run([zig, "ast-check", name], f"Zig parser rejected {name}")
     (work / "Derive.zig").write_bytes(libraries["Derive.zag"])
-    (work / "Regions.zig").write_bytes(libraries["Regions.zag"].replace(b'"zag/Derive"', b'"Derive.zig"'))
+    for module in ("Regions", "RegionTrace"):
+        (work / (module + ".zig")).write_bytes(libraries[module + ".zag"].replace(b'"zag/Derive"', b'"Derive.zig"'))
     (work / "Replay.lean").write_bytes(libraries["Replay.lean"])
     (work / "claims.zig").write_text(zig_plan(vcs))
     proof = ""
@@ -331,9 +357,9 @@ def run(opts, root, zig_pin, lean_pin, tools, publish):
     require(opts.timeout > 0, "timeout must be positive")
     require(not (opts.plan and (opts.record or opts.against)), "--plan cannot produce or validate receipts")
     files = snapshot(opts.checkout)
-    libraries = {n: (root / "lib" / n).read_bytes() for n in ("Regions.zag", "Derive.zag", "Replay.lean")}
+    libraries = {n: (root / "lib" / n).read_bytes() for n in ("Regions.zag", "RegionTrace.zag", "Derive.zag", "Replay.lean")}
     modules = (Path(__file__), *(Path(m.__file__) for m in
-               (frame_regions, stack_regions, word_regions, search_regions, pool_regions, reservation_regions)),
+               (frame_regions, stack_regions, word_regions, search_regions, pool_regions, reservation_regions, handler_regions)),
                *(root / "compiler" / f for f in ("frame_syntax.py", "safe_policy.py", "comptime.py", "capture.py")),
                root / "zag")
     drivers = {str(p.relative_to(root)): digest(p.read_bytes()) for p in modules}
@@ -343,7 +369,7 @@ def run(opts, root, zig_pin, lean_pin, tools, publish):
         "format": "zag.regions.1", "profile": "guillotine", "whole_project": False,
         "zig_inputs": {k: digest(v) for k, v in files.items()},
         "libraries": {k: digest(v) for k, v in libraries.items()}, "checker": drivers,
-        "declarations": inventory(files, profiles, sites),
+        "trace_theorems": TRACE, "declarations": inventory(files, profiles, sites),
         "profiles": profiles, "sites": sites, "obligations": [vars(v) for v in vcs],
         "other_src_zig_files": [f for f in index if f not in files],
         "trusted": ["source readers, effect summaries and verification-condition generation",
@@ -373,9 +399,9 @@ def run(opts, root, zig_pin, lean_pin, tools, publish):
     for key, profile in profiles.items():
         print(f"  {key}: {len(profile['methods'])} declarations")
     ds = [d for group in report["declarations"].values() for d in group]
-    print("Selected files · " + " · ".join(f"{sum(d['mode'] == k for d in ds)} {k}"
-          for k in ("obligations", "structural", "scalar-footprint", "uncovered")))
+    print("Declarations by check · " + " · ".join(f"{sum(d['mode'] == k for d in ds)} {k}"
+          for k in ("obligations", "partial", "structural", "scalar-footprint", "uncovered")))
     print("Analysis only · no proofs checked" if opts.plan else report["replay"])
-    print(f"{len(vcs)} arithmetic obligations · conditional on caller frames and trusted source extraction")
+    print(f"{len(vcs)} arithmetic obligations + {len(TRACE)} trace claims · conditional on caller frames and trusted source extraction")
     print(f"Partial coverage · {len(report['other_src_zig_files'])} other src Zig files outside the profile")
     print("Use --json for contracts and coverage, --require-complete to reject partial coverage")

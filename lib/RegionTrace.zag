@@ -1,0 +1,150 @@
+//! Byte traces for one-store loops. Values are arbitrary naturals, so the
+//! results also hold with a distinguished value for uninitialized bytes.
+//! Every read takes place in the heap at that iteration, including aliases.
+const d = @import("zag/Derive");
+const all = d.all;
+const imp = d.implies;
+const eq = d.eq;
+const seq = d.seq;
+const intro = d.intro;
+const exact = d.exact;
+const branch = d.branch;
+const arith = d.arithmetic;
+const mem = .{ "m", "Bytes" };
+const write = .{ "w", "Bytes" };
+const get = .{ "v", imp("Bytes", "Bytes") };
+const idx = .{ "i", "Nat" };
+const count = .{ "n", "Nat" };
+const pos = .{ "p", "Nat" };
+const j = .{ "j", "Nat" };
+const old = .{ "stores", "m", "w", "v", "n" };
+const wi = .{ "w", "i" };
+const wj = .{ "w", "j" };
+const lt = .{ "LT.lt", "j", "n" };
+const before = .{ "LT.lt", "i", "n" };
+const sn = .{ "Nat.lt_succ_self", "n" };
+const advance = .{ "Nat.lt_succ_of_lt", "h" };
+
+fn untouched() d.Claim {
+    const outside = all(.{j}, imp(lt, .{ "Ne", "p", wj }));
+    const goal = all(.{ mem, write, get, pos, count }, imp(outside, eq(.{ old, "p" }, .{ "m", "p" })));
+    return d.claim(goal, seq(.{
+        intro(.{ "m", "w", "v", "p", "n" }),
+        d.induction("n", .{}),
+        branch(.{"zero"}, seq(.{ intro(.{"outside"}), d.refl })),
+        branch(.{ "succ", "n", "ih" }, seq(.{
+            intro(.{"outside"}),
+            d.rewrite(.{ "stores", .{ "if_neg", .{ "outside", "n", sn } } }),
+            d.apply("ih"),
+            intro(.{ "j", "h" }),
+            exact(.{ "outside", "j", advance }),
+        })),
+    }));
+}
+
+// The value visible after n stores comes from iteration i if no later
+// store targets its address. This lemma allows repeated earlier writes.
+fn lastWrite() d.Claim {
+    const later = all(.{j}, imp(.{ "LT.lt", "i", "j" }, imp(lt, .{ "Ne", wi, wj })));
+    const read = .{ "v", .{ "stores", "m", "w", "v", "i" }, "i" };
+    const goal = all(.{ mem, write, get, idx, count }, imp(before, imp(later, eq(.{ old, wi }, read))));
+    return d.claim(goal, seq(.{
+        intro(.{ "m", "w", "v", "i", "n" }),
+        d.induction("n", .{}),
+        branch(.{"zero"}, arith),
+        branch(.{ "succ", "n", "ih" }, seq(.{
+            intro(.{ "hi", "later" }),
+            d.byCases("same", eq("i", "n"), seq(.{
+                d.substitute("i"),
+                d.simp(.{ "stores", "ite_true" }, null),
+            }), seq(.{
+                d.obtain("apart", .{ "later", "n", d.by(arith), sn }),
+                d.rewrite(.{ "stores", .{ "if_neg", "apart" } }),
+                d.apply(.{ "ih", d.by(arith) }),
+                intro(.{ "j", "hj", "h" }),
+                exact(.{ "later", "j", "hj", advance }),
+            })),
+        })),
+    }));
+}
+
+fn offset(comptime backward: bool) d.Term {
+    return if (backward) d.term(.{ "Nat.sub", "n", .{ "Nat.succ", "k" } }) else d.term("k");
+}
+fn address(comptime base: []const u8, comptime backward: bool) d.Term {
+    return d.term(.{ "Nat.add", base, offset(backward) });
+}
+fn writer(comptime backward: bool) d.Term {
+    return d.lambda(.{"k"}, address("dst", backward));
+}
+fn reader(comptime backward: bool) d.Term {
+    return d.lambda(.{ "heap", "k" }, .{ "heap", address("src", backward) });
+}
+
+fn transfer(comptime backward: bool) d.Decl {
+    const dir = if (backward) "GT.gt" else "LT.lt";
+    const w = writer(backward);
+    const v = reader(backward);
+    const heap = .{ "stores", "m", w, v, "n" };
+    const read_at = d.lambda(.{"k"}, address("src", backward));
+    const copied = all(.{idx}, imp(before, eq(.{ heap, .{ w, "i" } }, .{ "m", .{ read_at, "i" } })));
+    const outside = all(.{pos}, imp(.{ "Or", .{ "LT.lt", "p", "dst" }, .{ "LE.le", .{ "Nat.add", "dst", "n" }, "p" } }, eq(.{ heap, "p" }, .{ "m", "p" })));
+    const goal = all(.{ mem, .{ "dst", "Nat" }, .{ "src", "Nat" }, count }, imp(.{ dir, "dst", "src" }, d.both(copied, outside)));
+    return d.define(if (backward) "Backward" else "Forward", .{}, "Prop", goal);
+}
+
+fn transferProof(comptime backward: bool) d.Claim {
+    const key = if (backward) "Backward" else "Forward";
+    const w = writer(backward);
+    const v = reader(backward);
+    const addr = .{ d.lambda(.{"k"}, address("src", backward)), "i" };
+    return d.claim(key, seq(.{
+        d.unfold(key),
+        intro(.{ "m", "dst", "src", "n", "order" }),
+        d.constructor,
+        intro(.{ "i", "hi" }),
+        d.rewrite(.{.{ "lastWrite", "m", w, v, "i", "n", "hi", d.by(arith) }}),
+        d.apply(.{ "untouched", "m", w, v, addr, "i" }),
+        arith,
+        intro(.{ "p", "outside" }),
+        d.apply(.{ "untouched", "m", w, v, "p", "n" }),
+        arith,
+    }));
+}
+
+// The stores [lo,lo+n) initialize the full interval, including n = 0.
+// Bytes outside it retain their original value.
+const span = d.lambda(.{"k"}, .{ "HAdd.hAdd", "lo", "k" });
+const zero = d.lambda(.{ d.hole, d.hole }, 0);
+const filled = .{ "stores", "m", span, zero, "n" };
+const region = all(.{ mem, .{ "lo", "Nat" }, count }, d.both(all(.{idx}, imp(before, eq(.{ filled, .{ span, "i" } }, 0))), all(.{pos}, imp(.{ "Or", .{ "LT.lt", "p", "lo" }, .{ "LE.le", .{ "HAdd.hAdd", "lo", "n" }, "p" } }, eq(.{ filled, "p" }, .{ "m", "p" })))));
+fn fillProof() d.Claim {
+    return d.claim("ZeroFill", seq(.{
+        d.unfold("ZeroFill"),
+        intro(.{ "m", "lo", "n" }),
+        d.constructor,
+        intro(.{ "i", "hi" }),
+        exact(.{ "lastWrite", "m", span, zero, "i", "n", "hi", d.by(arith) }),
+        intro(.{ "p", "outside" }),
+        d.apply(.{ "untouched", "m", span, zero, "p", "n" }),
+        arith,
+    }));
+}
+
+pub fn program() []const u8 {
+    const step = d.let("prev", old, d.lambda(.{"p"}, d.choose(eq("p", .{ "w", "n" }), .{ "v", "prev", "n" }, .{ "prev", "p" })));
+    const model = d.theory(.{
+        d.alias("Bytes", imp("Nat", "Nat")),
+        d.definition("stores", .{ mem, write, get }, imp("Nat", "Bytes"), .{
+            .{ .{"Nat.zero"}, "m" },
+            .{ .{ "Nat.succ", "n" }, step },
+        }),
+        d.theorem("untouched", untouched()),
+        d.theorem("lastWrite", lastWrite()),
+        transfer(false),
+        transfer(true),
+        d.define("ZeroFill", .{}, "Prop", region),
+    });
+    return "[" ++ model ++ ",[" ++ d.encode(transferProof(false)) ++ "," ++
+        d.encode(transferProof(true)) ++ "," ++ d.encode(fillProof()) ++ "]]";
+}
