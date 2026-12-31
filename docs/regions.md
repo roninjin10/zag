@@ -54,6 +54,22 @@ It also fails on a sparse checkout with only the selected files. Use
 
 ## Look up one access
 
+Inspect the reverse-copy store in the pinned checkout. Use the source path
+relative to Guillotine's root and the original line number.
+
+```sh
+./zag check-regions "$G" --plan --explain src/core/verified_evm_mem.zig:153
+```
+
+For the replayed version, remove `--plan`. The explanation always uses the
+full profile. It shows path conditions before simplification and links them to
+goal numbers. For the frame reader, `v` followed by digits names a fresh
+symbol such as an arbitrary loop cursor. The entry registers `r0` through
+`r9` represent PC, stack height, gas, memory length, memory capacity, code
+length, calldata length, returndata length, output offset and output size.
+A location without an attributed arithmetic condition returns an error.
+`--json` places this view under `explanation` alongside the unchanged report.
+
 For example, inspect the source and destination reads and writes in
 `memmoveBytes`, including its reverse countdown. Each site has indices into
 the deduplicated obligation table. Branches can produce several goals for

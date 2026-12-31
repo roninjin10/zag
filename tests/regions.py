@@ -56,6 +56,21 @@ class Regions(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "trace policy"):
                     r.validate_trace(candidate)
 
+    def test_explain_keeps_all_required_goals(self):
+        spec = "src/core/verified_evm_mem.zig:153"
+        detail = r.location(self.files, spec)
+        reports, vcs, sites = r.capture(self.files, explain=detail)
+        self.assertEqual((reports, vcs, sites), (self.profiles, self.vcs, self.sites))
+        self.assertIn("src_off + i", detail["source"])
+        self.assertEqual({p["method"] for p in detail["paths"]}, {"memmoveBytes"})
+        self.assertTrue({"read mem", "initialized read mem", "write mem"} <=
+                        {p["kind"] for p in detail["paths"]})
+        for item in detail["paths"]:
+            self.assertEqual(vcs[item["goal"]], r.Obligation.make(item["assumptions"], item["conclusion"]))
+        for bad in ("a", "src/other.zig:1", spec + "123", spec[:-3] + "0"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                r.location(self.files, bad)
+
     def test_cli_scope(self):
         def cli(*args):
             p = subprocess.run([ROOT / "zag", "check-regions", project, "--json", "--plan", *args],
@@ -68,6 +83,11 @@ class Regions(unittest.TestCase):
         self.assertFalse(report["whole_project"])
         self.assertIn("src/evm_c_api.zig", report["other_src_zig_files"])
         self.assertEqual(report["zig_inputs"], {k: r.digest(v) for k, v in self.files.items()})
+        status, explained = cli("--explain", "src/core/verified_evm_mem.zig:153")
+        self.assertEqual(0, status)
+        self.assertEqual(report, explained["report"])
+        self.assertTrue(explained["explanation"]["paths"])
+        self.assertNotEqual(0, cli("--explain", "src/core/verified_evm_mem.zig:1")[0])
         status, fail = cli("--require-complete")
         self.assertNotEqual(status, 0)
         self.assertIn("whole-project proof unavailable", fail["error"])

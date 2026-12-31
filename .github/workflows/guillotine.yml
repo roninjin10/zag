@@ -87,7 +87,7 @@ jobs:
           test -z "$(git -C "$GUILLOTINE" status --porcelain)"
           python3 tools/install.py --prefix "$RUNNER_TEMP/installed"
           "$RUNNER_TEMP/installed/bin/zag" guide regions | cmp - docs/regions.md
-          "$RUNNER_TEMP/installed/bin/zag" check-regions "$GUILLOTINE" --against "$RUNNER_TEMP/regions.json"
+          "$RUNNER_TEMP/installed/bin/zag" check-regions "$GUILLOTINE" --against "$RUNNER_TEMP/regions.json" --explain src/core/verified_evm_mem.zig:153
           test -z "$(git -C "$GUILLOTINE" status --porcelain)"
           python3 - "$RUNNER_TEMP/regions.json" >> "$GITHUB_STEP_SUMMARY" <<'PY'
           import json, sys

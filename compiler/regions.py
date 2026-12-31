@@ -158,7 +158,7 @@ class Obligation:
         return Obligation(tuple(names.values()), hyps, result)
 
 
-def capture(files):
+def capture(files, *, explain=None):
     obligations, sites, reports = {}, {}, {}
     core = {p: files[CORE + p] for p in frame_regions.CORE}
     shared = core["verified_ops.zig"]
@@ -181,7 +181,13 @@ def capture(files):
         def emit(name, line, kind, facts, goal):
             vc = Obligation.make(facts, goal)
             n = obligations.setdefault(vc, len(obligations))
-            pending.append((name, line, kind, n))
+            # Only retain the unnormalized path for a requested location.
+            # Never filter the proof, even in explanation mode.
+            witness = None
+            if explain is not None and line == explain["line"]:
+                witness = dict(profile=profile, method=name, kind=kind, goal=n,
+                               assumptions=list(dict.fromkeys(facts)), conclusion=goal)
+            pending.append((name, line, kind, n, witness))
 
         report = reader.analyze(raw, emit, *rest)
         require(pending, f"{profile}: no region obligations")
@@ -190,9 +196,11 @@ def capture(files):
         if profile == "frame":
             paths = {k: CORE + v for k, v in paths.items()}
         reports[profile] = dict(report, sources=paths)
-        for name, line, kind, n in pending:
+        for name, line, kind, n, witness in pending:
             file = paths.get(name)
             require(file in files and line > 0, f"{name}: missing source span {file}:{line}")
+            if witness and file == explain["file"] and witness not in explain["paths"]:
+                explain["paths"].append(witness)
             site = (file, name, line, kind)
             sites.setdefault(site, set()).add(n)
     return reports, list(obligations), [
@@ -421,6 +429,32 @@ def verify(work, files, vcs, tools, libraries, timeout, zig_pin, lean_pin, sites
     return digest(proof.encode()), replay
 
 
+def location(files, spec):
+    if spec is None:
+        return None
+    path, sep, index = spec.rpartition(":")
+    require(sep and index.isascii() and index.isdecimal(), "expected a location like src/core/verified_evm_mem.zig:153")
+    require(path in files, f"{path}: outside the selected inputs")
+    lines = files[path].decode().split("\n")
+    line = int(index)
+    require(0 < line <= len(lines), f"{path}: line outside source file")
+    return dict(file=path, line=line, source=lines[line - 1], paths=[])
+
+
+def explain_paths(detail, profiles):
+    print(f"\n{detail['file']}:{detail['line']}  {detail['source'].strip()}")
+    print("Paths before simplification. Goal numbers index the obligation table.")
+    for path in detail["paths"]:
+        print(f"  [{path['goal']}] {path['method']} · {path['kind']}")
+        if path["assumptions"]:
+            print("      given " + " and ".join(path["assumptions"]))
+        print("      show  " + path["conclusion"])
+    for key in dict.fromkeys(p["profile"] for p in detail["paths"]):
+        print(f"  {key} · caller contracts")
+        for fact in profiles[key]["external_preconditions"]:
+            print("    - " + fact)
+
+
 def run(opts, root, zig_pin, lean_pin, tools, publish):
     require(opts.timeout > 0, "timeout must be positive")
     require(not (opts.plan and (opts.record or opts.against)), "--plan cannot produce or validate receipts")
@@ -433,7 +467,10 @@ def run(opts, root, zig_pin, lean_pin, tools, publish):
                *(root / "compiler" / f for f in ("frame_syntax.py", "safe_policy.py", "comptime.py", "capture.py")),
                root / "zag")
     drivers = {str(p.relative_to(root)): digest(p.read_bytes()) for p in modules}
-    profiles, vcs, sites = capture(files)
+    detail = location(files, opts.explain)
+    profiles, vcs, sites = capture(files, explain=detail)
+    if detail is not None:
+        require(detail["paths"], f"{opts.explain}: no arithmetic obligations attributed to this line")
     index = sorted(p.relative_to(opts.checkout).as_posix() for p in (opts.checkout / "src").rglob("*.zig") if p.is_file())
     report = {
         "format": "zag.regions.1", "profile": "guillotine", "whole_project": False,
@@ -463,7 +500,10 @@ def run(opts, root, zig_pin, lean_pin, tools, publish):
         if opts.record:
             publish([(opts.record, (json.dumps(report, indent=2) + "\n").encode(), False)])
     if opts.json:
-        print(json.dumps({"status": "plan" if opts.plan else "proved-conditional", "report": report}))
+        output = {"status": "plan" if opts.plan else "proved-conditional", "report": report}
+        if detail is not None:
+            output["explanation"] = detail
+        print(json.dumps(output))
         return
     print(f"Guillotine · {len(files)} source files with selected functions · {len(index)} src Zig files present")
     for key, profile in profiles.items():
@@ -475,3 +515,5 @@ def run(opts, root, zig_pin, lean_pin, tools, publish):
     print(f"{len(vcs)} arithmetic obligations + {len(TRACE)} trace claims · conditional on caller frames and trusted source extraction")
     print(f"Partial coverage · {len(report['other_src_zig_files'])} other src Zig files outside the profile")
     print("Use --json for contracts and coverage, --require-complete to reject partial coverage")
+    if detail is not None:
+        explain_paths(detail, profiles)
