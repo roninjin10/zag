@@ -16,7 +16,8 @@ import re
 import subprocess
 import tempfile
 
-from . import frame_regions, handler_regions, pool_regions, reservation_regions, search_regions, stack_regions, word_regions
+from . import (bytecode_regions, depth_regions, frame_regions, handler_regions, pool_regions,
+               reservation_regions, search_regions, stack_regions, word_regions)
 from .capture import require
 from .frame_syntax import tokenize
 from .comptime import plan_section
@@ -28,7 +29,9 @@ STACK = "src/stack/stack.zig"
 POOL = "src/memory/frame_memory_pool.zig"
 RESERVATION = "src/memory/reservation.zig"
 HANDLER = "src/instructions/handlers_memory.zig"
-FILES = (*(CORE + n for n in frame_regions.CORE), MEMORY, STACK, POOL, RESERVATION, HANDLER)
+EVM = "src/evm.zig"
+BYTECODE = "src/bytecode/bytecode.zig"
+FILES = (*(CORE + n for n in frame_regions.CORE), MEMORY, STACK, POOL, RESERVATION, HANDLER, EVM, BYTECODE)
 OPS = {ast.Add: "add", ast.Sub: "sub", ast.Mult: "mul", ast.FloorDiv: "div",
        ast.Eq: "eq", ast.NotEq: "ne", ast.Lt: "lt", ast.LtE: "le",
        ast.Gt: "gt", ast.GtE: "ge"}
@@ -163,6 +166,8 @@ def capture(files):
         ("pool", pool_regions, files[POOL], POOL, ()),
         ("reservation", reservation_regions, files[RESERVATION], RESERVATION, ()),
         ("handlers", handler_regions, files[HANDLER], HANDLER, ()),
+        ("depth", depth_regions, files[EVM], EVM, ()),
+        ("bytecode", bytecode_regions, files[BYTECODE], BYTECODE, (shared,)),
         ("kernels", search_regions, shared, CORE + "verified_ops.zig", ()),
     ):
         pending = []
@@ -207,6 +212,8 @@ def inventory(files, profiles, sites):
     for site in sites:
         goals[site["file"], site["method"]].update(site["goals"])
     coverage, found = {}, set()
+    identifiers = {(f, n.split(".")[-1]): (f, n) for f, n in set(checked) | scalar}
+    require(len(identifiers) == len(set(checked) | scalar), "ambiguous region declaration")
     for path, raw in files.items():
         tokens = tokenize(raw)
         decls = []
@@ -214,12 +221,13 @@ def inventory(files, profiles, sites):
             name = tokens[i + 1][0]
             if token != "fn" or name == "(" or tokens[i + 2][0] != "(":
                 continue
-            key = path, name
+            key = identifiers.get((path, name))
             if pinned.get(key, line) != line:
                 key = None
             if key in checked or key in scalar:
                 require(key not in found, f"ambiguous declaration: {path}:{line} {name}")
                 found.add(key)
+                name = key[1]
             mode = ("partial" if key in partial else "obligations" if key in goals else "structural" if key in checked
                     else "scalar-footprint" if key in scalar else "uncovered")
             decls.append(dict(name=name, line=line, mode=mode, profiles=sorted(checked.get(key, ())),
@@ -317,7 +325,9 @@ def verify(work, files, vcs, tools, libraries, timeout, zig_pin, lean_pin, sites
             if match:
                 i = int(match[1])
                 matches = re.findall(r'theorem Zag.checked([0-9]+)', '\n'.join(proof.splitlines()[:i]))
-                if matches:
+                if "abbrev Bytes" in "\n".join(proof.splitlines()[:i]) and len(matches) <= len(vcs):
+                    label += ": region trace theory"
+                elif matches:
                     n = int(matches[-1])
                     if n >= len(vcs):
                         label += f": byte trace {TRACE[n - len(vcs)]}"
@@ -359,7 +369,8 @@ def run(opts, root, zig_pin, lean_pin, tools, publish):
     files = snapshot(opts.checkout)
     libraries = {n: (root / "lib" / n).read_bytes() for n in ("Regions.zag", "RegionTrace.zag", "Derive.zag", "Replay.lean")}
     modules = (Path(__file__), *(Path(m.__file__) for m in
-               (frame_regions, stack_regions, word_regions, search_regions, pool_regions, reservation_regions, handler_regions)),
+               (frame_regions, stack_regions, word_regions, search_regions, pool_regions, reservation_regions,
+                handler_regions, depth_regions, bytecode_regions)),
                *(root / "compiler" / f for f in ("frame_syntax.py", "safe_policy.py", "comptime.py", "capture.py")),
                root / "zag")
     drivers = {str(p.relative_to(root)): digest(p.read_bytes()) for p in modules}

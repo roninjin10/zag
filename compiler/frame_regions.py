@@ -187,10 +187,13 @@ class Checker:
                         "r6 <= 4294967295", "r7 <= 4294967295", f"r2 <= {MAX}")
             s.facts += (("r0 < r5",) if name in STEP else ("r0 <= r5 + 33",))
         if name == "memmoveBytes":
+            s.initialized["mem"] = "(src_off + size)"
             s.facts += ("src_off + size <= r4", "dst_off + size <= r4", f"r4 <= {LIMIT}")
         if name == "storeBeWord":
+            s.initialized["mem"] = "0"
             s.facts += ("offset + 32 <= r4", f"r4 <= {LIMIT}")
         if name == "copyFromBufZeroPadded":
+            s.initialized["dst"] = "0"
             s.facts += ("dst_off + size <= dst_len", f"dst_len <= {LIMIT}")
         if name == "loadBeWord":
             s.facts += ("n <= 32",)
@@ -218,7 +221,7 @@ class Checker:
                 self.need(s, line, "growth never publishes output", f"{result} != {self.const['Status.' + tag]}")
             self.need(s, line, "growth postcondition", f"offset + size <= {s.regs['mem_len']}",
                       f"{result} == 0", "size != 0")
-        if self.fn in STEP or self.fn == "evmStep":
+        if self.fn in (*STEP, "evmStep", "evmRun"):
             for tag in ("ret", "revert"):
                 self.need(s, line, tag + " initialized range",
                           f"{s.regs['out_offset']} + {s.regs['out_size']} <= {s.regs['mem_len']}",

@@ -34,7 +34,7 @@ fn untouched() d.Claim {
         branch(.{"zero"}, seq(.{ intro(.{"outside"}), d.refl })),
         branch(.{ "succ", "n", "ih" }, seq(.{
             intro(.{"outside"}),
-            d.rewrite(.{ "stores", .{ "if_neg", .{ "outside", "n", sn } } }),
+            d.simp(.{ "stores", .{ "ite_eq_right", .{ "outside", "n", sn } } }, null),
             d.apply("ih"),
             intro(.{ "j", "h" }),
             exact(.{ "outside", "j", advance }),
@@ -59,7 +59,7 @@ fn lastWrite() d.Claim {
                 d.simp(.{ "stores", "ite_true" }, null),
             }), seq(.{
                 d.obtain("apart", .{ "later", "n", d.by(arith), sn }),
-                d.rewrite(.{ "stores", .{ "if_neg", "apart" } }),
+                d.simp(.{ "stores", .{ "ite_eq_right", "apart" } }, null),
                 d.apply(.{ "ih", d.by(arith) }),
                 intro(.{ "j", "hj", "h" }),
                 exact(.{ "later", "j", "hj", advance }),
@@ -69,10 +69,10 @@ fn lastWrite() d.Claim {
 }
 
 fn offset(comptime backward: bool) d.Term {
-    return if (backward) d.term(.{ "Nat.sub", "n", .{ "Nat.succ", "k" } }) else d.term("k");
+    return if (backward) d.term(.{ "HSub.hSub", "n", .{ "Nat.succ", "k" } }) else d.term("k");
 }
 fn address(comptime base: []const u8, comptime backward: bool) d.Term {
-    return d.term(.{ "Nat.add", base, offset(backward) });
+    return d.term(.{ "HAdd.hAdd", base, offset(backward) });
 }
 fn writer(comptime backward: bool) d.Term {
     return d.lambda(.{"k"}, address("dst", backward));
@@ -88,7 +88,7 @@ fn transfer(comptime backward: bool) d.Decl {
     const heap = .{ "stores", "m", w, v, "n" };
     const read_at = d.lambda(.{"k"}, address("src", backward));
     const copied = all(.{idx}, imp(before, eq(.{ heap, .{ w, "i" } }, .{ "m", .{ read_at, "i" } })));
-    const outside = all(.{pos}, imp(.{ "Or", .{ "LT.lt", "p", "dst" }, .{ "LE.le", .{ "Nat.add", "dst", "n" }, "p" } }, eq(.{ heap, "p" }, .{ "m", "p" })));
+    const outside = all(.{pos}, imp(.{ "Or", .{ "LT.lt", "p", "dst" }, .{ "LE.le", .{ "HAdd.hAdd", "dst", "n" }, "p" } }, eq(.{ heap, "p" }, .{ "m", "p" })));
     const goal = all(.{ mem, .{ "dst", "Nat" }, .{ "src", "Nat" }, count }, imp(.{ dir, "dst", "src" }, d.both(copied, outside)));
     return d.define(if (backward) "Backward" else "Forward", .{}, "Prop", goal);
 }
