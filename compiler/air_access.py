@@ -1,0 +1,258 @@
+"""Check typed memory accesses across one resolved Zig compilation."""
+from collections import Counter
+from pathlib import Path
+import re
+import json
+from .air_graph import _object
+import subprocess
+import tempfile
+
+from . import access_capture, air_host, call_closure
+from .access_body import analyze, READ, WRITE, STORE
+from .access_graph import solve, reachable
+from .air import digest
+from .air_check import encoded
+from .capture import require, Unsupported
+
+ROOT = Path(__file__).resolve().parents[1]
+TARGETS = {"shared": {"evm_c_api.zig", "evm_c_api_chains.zig"}, "evmc": {"evmc_c_api.zig"}}
+BOUNDARY = [
+    "Typed-access results are conditional on valid initialized entry objects for reads, writable objects "
+    "for stores, separation from writers, and live ordinary memory without outside interference.",
+    "A read is of a live initialized typed object, including only active fields. Active union tags and "
+    "by-value argument validity are premises. An update requires initialized exclusive storage.",
+    "An optional region is required only when present. Slice permissions cover the full span. "
+    "Starting by-value arguments must be defined, including their active fields.",
+    "Stack slots are fresh and live throughout their lexical region and nested ordinary calls. "
+    "Stack capacity is sufficient. Scalar and register evaluations "
+    "are assumed defined. No termination or returned-value validity is inferred.",
+    "All records must be from one trusted compilation. sourceBound checks the named file only, "
+    "not imports, code generation, or build options.",
+    "Only the explicit operations supported by this projection are covered. Generation, record completeness, "
+    "Zig type and field semantics, SSA dominance, structural analysis and ABI lowering are trusted.",
+    "The kernel checks universal walk rules and each nonempty permission implication. The structural checker "
+    "establishes their premises for the admitted subgraph.",
+    "Unresolved calls, open bodies and their callers receive no certificate from the host policy. "
+    "Uncompiled code, callback entry coverage, foreign implementations and the linked program remain outside this result.",
+]
+
+
+def read_graph(project, path):
+    header, bodies, config, files = {}, {}, None, {}
+    for raw, r in access_capture.read(path, header):
+        name = r["name"]
+        label, sep, index = name.rpartition("#")
+        require(label and sep and re.fullmatch(r"0|[1-9][0-9]*", index), "expected indexed AIR")
+        key = int(index)
+        require(key not in bodies, "duplicate function ID")
+        current = r["configuration"]
+        if config is None:
+            config = current
+            require(config["arch"] == "aarch64" and config["pointerBits"] == 64 and
+                    config["os"] == "macos" and config["endianness"] == "little",
+                    "expected Apple Silicon configuration")
+        require(encoded(current) == encoded(config), "mixed AIR configurations")
+        file = r["sourceFile"]
+        require(isinstance(file, str) and file and re.fullmatch("[0-9a-f]{64}", r["sourceSha256"]),
+                "invalid source identity")
+        if file not in files:
+            base = project / "src"
+            src = base / file
+            files[file] = (digest(src.read_bytes()) if not Path(file).is_absolute() and
+                           ".." not in Path(file).parts and src.is_file() and src.resolve() == src else None)
+        try:
+            bodies[key] = analyze(r, digest(raw))
+        except (ValueError, IndexError, KeyError, TypeError, AttributeError, RecursionError) as e:
+            raise Unsupported(f"invalid access projection for {name}: {e}") from e
+    require(bodies, "empty access graph")
+    if header:
+        require(header["zig"] == (ROOT / ".zigversion").read_text().strip() and
+                header["target"] in TARGETS and config["optimize"] == "ReleaseFast",
+                "unsupported access stream configuration")
+        adapter = ROOT / "tools/guillotine_modules.zig"
+        require(header["adapter"] == digest(adapter.read_bytes()), "wrong module adapter")
+    bound = {i for i, b in bodies.items() if files[b.source] == b.sha}
+    require(bound, "no project source matches the capture")
+    return header, bodies, config, bound
+
+
+def bind(project, header, bodies, bound, host, target):
+    """Only foreign starts use the manifest. The solver never sees it."""
+    require(header and header["target"] == target and header["revision"] == host["revision"],
+            "host and capture must have the same target and revision")
+    require(not subprocess.run(["git", "diff", "--quiet", "HEAD", "--", "src"], cwd=project).returncode,
+            "changed Zig sources in pinned checkout")
+    signatures = air_host._signatures(air_host._sources(project))
+    selection = {}
+    for e in host["entries"]:
+        file = e["file"].removeprefix("src/")
+        if file in TARGETS[target]:
+            selection[file[:-4] + "." + e["name"]] = e
+    require(sorted(selection) == header["roots"], "host entry population mismatch")
+    result = {}
+    for k, body in bodies.items():
+        e = selection.get(body.name.rpartition("#")[0])
+        if e is None:
+            continue
+        name = e["name"]
+        require(k in bound and "src/" + body.source == e["file"] and
+                body.sha == host["sources"][body.source], "unbound export")
+        params = signatures[name][2]
+        require(len(params) == len(body.params), f"{name}: ABI argument mismatch")
+        require(name not in result, "ambiguous export")
+        permissions = {}
+        for i, (arg, spelling) in enumerate(params):
+            if arg in e["pointers"]:
+                mode, extent = e["pointers"][arg]
+                ty = body.params[i]
+                # Never treat opaque handles, callback tables whose effects are
+                # unknown, release tokens or counted arrays as typed cells.
+                if (mode in (READ, WRITE) and extent == "1" and ty[1] == "one" and
+                        ty[4] == spelling.startswith("?") and ty[5] and
+                        (mode == READ or not ty[3])):
+                    permissions[i] = mode
+        result[name] = (k, permissions)
+    require(len(result) == len(selection), "missing compiled host export")
+    return result
+
+
+def compare_population(header, config, bodies, bound, scope):
+    """Cross-check complete site *populations*, never import proof facts.
+
+    The second compilation can have different InternPool IDs and repeated
+    display names. Retain per-caller multisets of instruction positions,
+    target identities, unvisited/opaque sites and source identities.
+    """
+    require(header and scope["format"] == "zag/air-scope/1" and scope["schema"] == "zag.air-inventory.v2"
+            and all(header[k] == scope[k] for k in ("revision", "zig", "adapter", "target")),
+            "incompatible population or revision")
+    configs = scope["configurations"]
+    require(len(configs) == 1 and encoded(next(iter(configs.values()))) == encoded(config),
+            "different population configuration")
+
+    def label(name):
+        s, sep, suffix = name.rpartition("#")
+        require(s and sep and suffix.isdecimal(), "missing population ID")
+        return s
+
+    require(sorted(map(label, scope["roots"])) == header["roots"], "changed population roots")
+    nodes = scope["records"]
+    prior = {k: (label(k), n["source"], n["sourceHash"], n["sourceBound"]) for k, n in nodes.items()}
+    current = {k: (label(b.name), b.source, b.sha, k in bound) for k, b in bodies.items()}
+    expected, found = Counter(), Counter()
+    for k, n in nodes.items():
+        require(n["configuration"] in configs, "unexpected population configuration")
+        calls = tuple(sorted((pc, prior[dst]) for pc, dst in n["calls"]))
+        opaque = tuple(sorted(n["unknownCalls"] + [pc for pc, _ in n["missing"]]))
+        expected[prior[k], calls, opaque] += 1
+    for k, b in bodies.items():
+        calls = tuple(sorted((e.pc, current[e.target]) for e in b.calls if e.target in current))
+        opaque = tuple(sorted(e.pc for e in b.calls if e.target not in current))
+        found[current[k], calls, opaque] += 1
+    require(expected == found, f"population mismatch: {(expected-found).total()} missing and "
+            f"{(found-expected).total()} extra or changed caller groups")
+    return dict(bodies=found.total(), directSites=sum(len(c)*v for (_, c, _), v in found.items()),
+                unresolvedSites=sum(len(u)*v for (_, _, u), v in found.items()))
+
+
+
+def report(bodies, bound, entries):
+    active, stopped = solve(bodies)
+    roots = {}
+    for name, (k, permissions) in entries.items():
+        if k in active:
+            missing = {p: op for p, op in active[k].items() if permissions.get(p) != (WRITE if op == STORE else op)}
+            status = "missing foreign premise" if missing else "conditional typed accesses"
+            roots[name] = dict(id=k, status=status, missing=missing, supplied=permissions, requires=active[k])
+        else:
+            roots[name] = dict(id=k, status="open body")
+    def counts(keys):
+        closed = keys & active.keys()
+        sites = known = checked = transferred = byvalue = 0
+        for k in keys:
+            for edge in bodies[k].calls:
+                sites += 1
+                if edge.target in bodies:
+                    known += 1
+                if k in closed:
+                    checked += 1
+                    byvalue += len(edge.actual)
+                    if active[edge.target]:
+                        transferred += 1
+        return dict(bodies=len(keys), sourceBound=len(keys & bound), admitted=len(closed),
+                    open=len(keys) - len(closed), withEntryRequirements=sum(bool(active[k]) for k in closed),
+                    withLocalAccesses=sum(bool(bodies[k].events) for k in closed),
+                    accesses=sum(len(bodies[k].events) for k in closed),
+                    bounds=sum(len(bodies[k].bounds) for k in closed), directSites=known,
+                    unresolvedSites=sites-known, admittedDirectSites=checked, withPermissionTransfer=transferred,
+                    definedActuals=byvalue, openDirectSites=known-checked)
+    metrics = dict(all=counts(set(bodies)), source=counts(bound))
+    if entries:
+        keys = set(k for k, _ in entries.values())
+        metrics.update(entries=counts(keys), directClosure=counts(reachable(bodies, keys)))
+    records = {}
+    for k, b in bodies.items():
+        row = dict(name=b.name, source=b.source, sourceSha256=b.sha, record=b.record,
+                   sourceBound=k in bound, instructions=b.instructions,
+                   calls=[[e.pc, e.target] for e in b.calls])
+        if k in active:
+            row.update(requires=active[k], local=b.events, bounds=b.bounds, transfers=[
+                [edge.pc, p, edge.actual[p].root, mode]
+                for edge in b.calls for p, mode in sorted(active[edge.target].items())])
+        else:
+            row["open"] = stopped[k]
+        records[k] = row
+    return dict(counts=metrics, entries=roots, barriers=dict(Counter(reason for _, reason in stopped.values())),
+                conditionalBodies=sorted(active), records=records)
+
+
+def verify(opts):
+    project = opts.checkout.resolve(strict=True)
+    require(bool(opts.host_policy) == bool(opts.target), "specify --host-policy and --target together")
+    header, bodies, config, bound = read_graph(project, opts.air)
+    entries, host = {}, None
+    if opts.host_policy:
+        host = air_host.verify(project, opts.host_policy.read_bytes(), opts.timeout)
+        entries = bind(project, header, bodies, bound, host, opts.target)
+    elif header:
+        raise Unsupported("Guillotine stream requires --target and --host-policy")
+    population = None
+    if opts.against_scope:
+        population = compare_population(header, config, bodies, bound,
+                                        json.loads(opts.against_scope.read_bytes(), object_pairs_hook=_object))
+    data = report(bodies, bound, entries)
+    with tempfile.TemporaryDirectory(prefix="zag-access-") as work:
+        theorem = call_closure.verify(Path(work), opts.timeout, call_closure.bindings(data))
+    return dict(format="zag/air-access/1", status="conditional", complete=False, scope=header,
+                host=host, population=population, configuration=config, boundary=BOUNDARY, induction=theorem, **data)
+
+
+def run(opts, publish):
+    require(not (opts.against and opts.record), "choose --record or --against")
+    try:
+        data = verify(opts)
+    except (TypeError, KeyError, IndexError, AttributeError, RecursionError) as exc:
+        raise Unsupported(f"incomplete access capture: {exc}") from exc
+    raw = encoded(data)
+    if opts.against:
+        require(raw == opts.against.read_bytes(), "AIR access receipt mismatch")
+    if opts.record:
+        publish([(opts.record, raw, False)])
+    if opts.json:
+        print(raw.decode(), end="")
+    else:
+        c = data["counts"]["all"]
+        print(f"Conditional typed accesses · {c['admitted']} of {c['bodies']} bodies · {c['open']} open")
+        print(f"Direct calls within admitted subgraph {c['admittedDirectSites']} · "
+              f"with permission transfer {c['withPermissionTransfer']} · unresolved sites {c['unresolvedSites']}")
+        if "directClosure" in data["counts"]:
+            d = data["counts"]["directClosure"]
+            bound = sum(v["status"] == "conditional typed accesses" for v in data["entries"].values())
+            print(f"From exports · {d['admitted']} of {d['bodies']} reachable bodies · "
+                  f"{d['admittedDirectSites']} of {d['directSites']} direct calls · {d['unresolvedSites']} unresolved")
+            print(f"Foreign entries with access requirements supplied · {bound} of {len(data['entries'])}")
+        print("Induction and transfer proofs · " + data["induction"]["replay"])
+        print("Whole-program memory safety · incomplete")
+        for reason in data["boundary"]:
+            print("  " + reason)
+    return int(opts.require_complete and not data["complete"])

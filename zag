@@ -363,6 +363,17 @@ def main():
     host.add_argument("--policy", type=Path, required=True)
     host.add_argument("--json", action="store_true")
     host.add_argument("--timeout", type=float, default=180)
+    access = sub.add_parser("check-access", help="derive typed memory requirements across a resolved AIR graph")
+    access.add_argument("checkout", type=Path, help="project containing src/")
+    access.add_argument("--air", type=Path, required=True, help="access projection directory or .jsonl.gz capture")
+    access.add_argument("--host-policy", type=Path, help="explicit Guillotine foreign entry assumptions")
+    access.add_argument("--target", choices=("evmc", "shared"))
+    access.add_argument("--against-scope", type=Path, help="require the independent indexed inventory to match")
+    access.add_argument("--record", type=Path)
+    access.add_argument("--against", type=Path)
+    access.add_argument("--json", action="store_true")
+    access.add_argument("--require-complete", action="store_true")
+    access.add_argument("--timeout", type=float, default=360)
     native = sub.add_parser("check-native", help="check supplied production AIR with Zag contracts")
     native.add_argument("source", type=Path, help="root relative to the sourceFile paths in the capture")
     native.add_argument("--policy", type=Path, required=True, help="Zag comptime native policy")
@@ -455,6 +466,9 @@ def main():
                 print("  " + condition)
             print("Use --json for per-entry premises. Internal calls still require proofs.")
         return 0
+    if opts.command == "check-access":
+        from compiler import air_access
+        return air_access.run(opts, publish)
     if opts.command == "check-native":
         from compiler import air_native
         return air_native.run(opts, publish)
@@ -572,7 +586,7 @@ def main():
 
 
 def fail(message, status="failed"):
-    if "--json" in sys.argv and len(sys.argv) > 1 and sys.argv[1] in ("build", "check", "check-regions", "check-air", "check-native", "check-host"):
+    if "--json" in sys.argv and len(sys.argv) > 1 and sys.argv[1] in ("build", "check", "check-regions", "check-air", "check-native", "check-host", "check-access"):
         print(json.dumps({"status": status, "error": str(message)}))
     else:
         print(f"zag: {message}", file=sys.stderr)

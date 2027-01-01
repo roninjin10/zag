@@ -1,0 +1,439 @@
+"""Infer local typed-access requirements from a structured access capture.
+
+The trusted translator covers only the explicit reads and writes specified
+here. A barrier is a reason the body is outside this proof, not a claim about
+the behavior of that program. No manifest or symbol names enter this pass.
+"""
+from collections import Counter
+from dataclasses import dataclass, field
+
+from .air_graph import DEBUG_ONLY, DIRECT_CALLS
+from .capture import require
+
+
+CALL = DIRECT_CALLS | {"call_always_tail"}
+FIELDS = {"struct_field_ptr", "ptr_slice_len_ptr", "ptr_slice_ptr_ptr"} | {
+    f"struct_field_ptr_index_{i}" for i in range(4)}
+CONTAINERS = {"block", "loop", "cond_br", "switch_br", "try", "try_cold"}
+# No implicit admission of future tags. In particular, in-register array
+# indexing, conversions from integer addresses, and pointer arithmetic need
+# proofs outside these scalar rules.
+SCALAR = DEBUG_ONLY | set("""
+    add add_wrap add_sat sub sub_wrap sub_sat mul mul_wrap mul_sat
+    div_float div_trunc div_floor div_exact rem mod min max
+    add_with_overflow sub_with_overflow mul_with_overflow shl_with_overflow
+    bit_and bit_or xor bool_and bool_or not shl shl_exact shl_sat shr shr_exact
+    clz ctz popcount byte_swap bit_reverse int_cast trunc fptrunc fpext
+    float_from_int int_from_float cmp_lt cmp_lte cmp_eq cmp_gte cmp_gt cmp_neq
+    is_non_null is_null is_err is_non_err wrap_optional wrap_errunion_err
+    wrap_errunion_payload unwrap_errunion_err unwrap_errunion_payload
+    ret ret_safe repeat ptr_to_int slice_len slice_ptr error_cast agg_field_val
+""".split())
+PTR = {"one", "many", "slice", "c"}
+READ = "read"
+WRITE = "write"
+STORE = "preserving-store"
+UPDATE = "update"
+
+
+def merge(a, b):
+    """Join requirements plus the guarantee of preserving initialization.
+
+    STORE writes defined values but does not read. UPDATE reads initialized
+    storage and only writes defined values. A plain WRITE can leave bytes
+    undefined, so it cannot be combined with any read, in either order.
+    """
+    if not a or a == b:
+        return b
+    if WRITE in (a, b):
+        return WRITE if STORE in (a, b) else None
+    return UPDATE
+
+
+@dataclass(frozen=True, slots=True)
+class Origin:
+    root: int           # nonnegative formal position, negative private slot
+    ty: tuple
+    path: tuple = ()
+
+    def project(self, ty, key):
+        return Origin(self.root, ty, self.path + (key,))
+
+
+@dataclass(slots=True)
+class Edge:
+    pc: int
+    target: int | None
+    actual: tuple
+
+
+@dataclass(slots=True)
+class Body:
+    name: str
+    source: str
+    sha: str
+    record: str
+    params: tuple
+    calls: list = field(default_factory=list)
+    local: dict = field(default_factory=dict)
+    events: list = field(default_factory=list)
+    bounds: list = field(default_factory=list)
+    barrier: tuple | None = None
+    instructions: int = 0
+
+    def stop(self, pc, why):
+        if self.barrier is None:
+            self.barrier = (pc, why)
+
+
+def integer(x):
+    return type(x) is int and x >= 0
+
+
+def kind(t):
+    require(isinstance(t, list) and len(t) in (2, 6) and integer(t[0]) and isinstance(t[1], str),
+            "bad AIR access type")
+    require((len(t) == 2 and t[1] not in PTR) or
+            (len(t) == 6 and t[1] in PTR and integer(t[2]) and all(type(f) is bool for f in t[3:])),
+            "bad AIR pointer flags")
+    return tuple(t)
+
+
+def single(t):
+    return len(t) == 6 and t[1] == "one" and t[5]
+
+
+def region(t):
+    return len(t) == 6 and t[1] in {"one", "slice"} and t[5]
+
+
+def literal(k):
+    return -4-k if type(k) is int and k <= -4 else None
+
+
+def children(node):
+    tag = node[0]
+    if tag in {"block", "loop", "try", "try_cold"}:
+        require(len(node) == 2, "invalid AIR block")
+        return [node[1]]
+    if tag == "cond_br":
+        require(len(node) == 4, "invalid AIR conditional")
+        return node[2:]
+    if tag == "switch_br":
+        require(len(node) >= 2, "invalid AIR switch")
+        return node[1:]
+    return ()
+
+
+def parameter_positions(tab, main, params):
+    """AIR omits one-possible-value parameters, even in the middle.
+
+    The callee's ZIR parameter indices may also include comptime arguments.
+    Match the surviving AIR types as an ordered subsequence of the actual
+    function signature. Demand the same result searching from either end.
+    """
+    ids = [i for i, node in enumerate(tab) if node and node[0] == "arg"]
+    if main[:len(ids)] != ids:
+        return None
+
+    def align(indices, slots):
+        result = {}
+        for i in indices:
+            ty = kind(tab[i][1])
+            pos = next((k for k in slots if params[k] == ty), None)
+            if pos is None:
+                return None
+            result[i] = pos
+        return result
+
+    left = align(ids, iter(range(len(params))))
+    right = align(reversed(ids), reversed(range(len(params))))
+    return left if left == right else None
+
+
+def analyze(r, checksum):
+    params = tuple(map(kind, r["parameters"]))
+    kind(r["result"])
+    b = Body(r["name"], r["sourceFile"], r["sourceSha256"], checksum, params)
+    tab, main = r["instructions"], r["body"]
+    require(isinstance(tab, list) and isinstance(main, list) and main, "missing AIR body")
+    require(type(r["varargs"]) is bool, "invalid variadic flag")
+    if r["varargs"]:
+        b.stop(-1, "variadic function")
+    stores = Counter()
+    for i, inst in enumerate(tab):
+        if inst is None:
+            continue
+        require(isinstance(inst, list) and inst and isinstance(inst[0], str), "invalid access instruction")
+        if inst[0] in ("store", "store_safe"):
+            stores[inst[1]] += 1
+        if inst[0] == "opaque_call":
+            b.stop(i, "unvisited call")
+            b.calls.append(Edge(i, None, ()))
+    positions = parameter_positions(tab, main, params)
+    if positions is None:
+        positions = {}
+        b.stop(-1, "runtime argument layout")
+    # Only one exact store dominates a recovered stack value. Any mutation
+    # through an alias, derived field or call must be independently rejected.
+    seen, origins, initialized, values, exits = set(), {}, {}, set(), {}
+    declared, live_slots = set(), set()
+    lengths, equal_word = {}, {}
+    # The pinned Zig 0.17.1 InternPool.Index enum assigns u64 and usize
+    # indices 9 and 15. They are unsigned words on this capture target.
+    # Never strip a signed comparison, narrowing cast or unknown conversion.
+    words = {(9, "int"), (15, "int")}
+    unsigned = set()
+
+    # Slots are keyed by their allocation and the exact typed subobject
+    # path. Initializing a field does not initialize its enclosing struct.
+    def ready(ptr):
+        return any((ptr.root, ptr.path[:j]) in initialized for j in range(len(ptr.path)+1))
+
+    def valid(k):
+        return k <= -3 or k in values
+
+
+    def ref(k):
+        require(type(k) is int and (k < 0 or (k in seen and tab[k])), "bad SSA reference")
+        ptr = origins.get(k)
+        if ptr and ptr.root < 0 and ptr.root not in live_slots:
+            b.stop(k, "expired private slot")
+            return None
+        return ptr
+
+    def demand(pc, op, ptr, *, span=False):
+        if ptr is None or not (region(ptr.ty) if span else single(ptr.ty)) or ptr.ty[4] or (op != READ and ptr.ty[3]):
+            b.stop(pc, "unproved " + op + " origin")
+            return False
+        if ptr.root < 0:
+            if op != READ or not ready(ptr):
+                b.stop(pc, "unproved stack " + op)
+                return False
+        else:
+            mode = merge(b.local.get(ptr.root), op)
+            if not mode:
+                b.stop(pc, "read with non-preserving write")
+                return False
+            if mode != READ and b.params[ptr.root][3]:
+                b.stop(pc, "write to const parameter")
+                return False
+            b.local[ptr.root] = mode
+        b.events.append((pc, op, ptr.root))
+        return True
+
+    def walk(seq, nonnull, enclosing, bounded):
+        require(isinstance(seq, list), "bad access block")
+        for pc in seq:
+            require(integer(pc) and pc < len(tab) and pc not in seen and tab[pc],
+                    "duplicate or missing AIR instruction")
+            seen.add(pc)
+            node = tab[pc]
+            op = node[0]
+            if op == "arg":
+                ty = kind(node[1])
+                idx = positions.get(pc, len(params))
+                if idx >= len(params) or params[idx] != ty or not integer(node[2]) or node[2] in declared:
+                    b.stop(pc, "parameter identity")
+                else:
+                    if ty in words:
+                        unsigned.add(pc)
+                    declared.add(node[2])
+                    values.add(pc)
+                    if region(ty):
+                        origins[pc] = Origin(idx, ty)
+            elif op == "alloc":
+                ty = kind(node[1])
+                if single(ty) and not ty[3] and not ty[4]:
+                    live_slots.add(-pc-1)
+                    origins[pc] = Origin(-pc-1, ty)
+                    values.add(pc)
+            elif op in ("store", "store_safe"):
+                dst, src = node[1:]
+                ptr, val = ref(dst), ref(src)
+                if ptr and ptr.root < 0 and single(ptr.ty) and not ptr.ty[3] and not ptr.ty[4]:
+                    slot = -ptr.root-1
+                    whole = (ptr.root, ())
+                    if not valid(src):
+                        b.stop(pc, "unproved stack initialization")
+                    elif initialized.get(whole) is not None:
+                        # A recovered pointer may never rely on an old spill.
+                        b.stop(pc, "clobbered stack pointer")
+                    else:
+                        unique = slot == dst and stores[slot] == 1
+                        initialized[(ptr.root, ptr.path)] = val if unique and not ptr.path else None
+                        b.events.append((pc, "initialize", ptr.root))
+                else:
+                    demand(pc, STORE if valid(src) else WRITE, ptr)
+                    if src == -2:
+                        b.stop(pc, "undefined store")
+            elif op in ("load", "ret_load"):
+                view = ref(node[1])
+                if demand(pc, READ, view) and op == "load":
+                    ty = kind(node[2])
+                    if ty[0] != view.ty[2]:
+                        b.stop(pc, "load type mismatch")
+                    values.add(pc)
+                    if ty in words:
+                        unsigned.add(pc)
+                    if view.root < 0 and view.path == ("ptr_slice_len_ptr",) and ty == (15, "int"):
+                        saved = initialized.get((view.root, ()))
+                        if saved and saved.ty[1] == "slice" and not saved.ty[4]:
+                            lengths[pc] = saved
+                    if view.root < 0 and not view.path:
+                        saved = initialized[(view.root, ())]
+                        if saved and saved.ty == ty:
+                            origins[pc] = saved
+            elif op in FIELDS:
+                ptr, ty = ref(node[1]), kind(node[2])
+                if ptr and single(ptr.ty) and not ptr.ty[4] and single(ty) and not ty[4]:
+                    if op == "struct_field_ptr":
+                        key = node[3]
+                        require(integer(key), "bad field")
+                    elif op.startswith("struct_field_ptr_index_"):
+                        key = int(op[-1])
+                    else:
+                        key = op
+                    origins[pc] = ptr.project(ty, key)
+                    values.add(pc)
+                else:
+                    b.stop(pc, "unknown field base")
+            elif op in ("ptr_cast", "bit_cast"):
+                ptr, ty = ref(node[1]), kind(node[2])
+                if ptr and region(ty) and ptr.ty[1:3] == ty[1:3] and ptr.ty[4] == ty[4] and (
+                        not ptr.ty[3] or ty[3]):
+                    origins[pc] = Origin(ptr.root, ty, ptr.path)
+                    values.add(pc)
+                elif op == "bit_cast" and ty in words and node[1] in unsigned:
+                    unsigned.add(pc)
+                    values.add(pc)
+                    equal_word[pc] = equal_word.get(node[1], node[1])
+                elif len(ty) == 6:
+                    b.stop(pc, "pointer reinterpretation")
+            elif op == "optional_payload":
+                ptr, ty = ref(node[1]), kind(node[2])
+                if len(ty) == 6:
+                    if (ptr and ptr.ty[4] and node[1] in nonnull and region(ty) and ptr.ty[1] == ty[1] and
+                            not ty[4] and ptr.ty[2:4] == ty[2:4]):
+                        origins[pc] = Origin(ptr.root, ty, ptr.path)
+                        values.add(pc)
+                    else:
+                        b.stop(pc, "unguarded optional pointer")
+            elif op == "array_to_slice":
+                ptr, ty = ref(node[1]), kind(node[2])
+                if (ptr and single(ptr.ty) and not ptr.ty[4] and region(ty) and ty[1] == "slice"
+                        and not ty[4] and (not ptr.ty[3] or ty[3])):
+                    # AIR determines the full static array extent. The view
+                    # carries the same region, including its initialization.
+                    origins[pc] = Origin(ptr.root, ty, ptr.path)
+                    values.add(pc)
+                else:
+                    b.stop(pc, "unknown array extent")
+            elif op == "slice_len":
+                ptr = ref(node[1])
+                if ptr and ptr.ty[1] == "slice" and not ptr.ty[4]:
+                    lengths[pc] = ptr
+                    unsigned.add(pc)
+                    values.add(pc)
+            elif op == "ptr_elem_ptr":
+                ptr, index, ty, size = ref(node[1]), literal(node[2]), kind(node[3]), node[4]
+                if (ptr and single(ptr.ty) and not ptr.ty[4] and single(ty) and not ty[4]
+                        and integer(size) and index is not None and index < size
+                        and (not ptr.ty[3] or ty[3])):
+                    origins[pc] = ptr.project(ty, ("array", index))
+                    values.add(pc)
+                    b.bounds.append((pc, "array", index, size))
+                else:
+                    b.stop(pc, "unproved array or pointer index")
+            elif op in {"slice_elem_ptr", "slice_elem_val"}:
+                ptr, index = ref(node[1]), node[2]
+                ref(index)
+                index = equal_word.get(index, index)
+                # An unknown or undefined constant must not compare equal to
+                # another reference encoded with the same placeholder.
+                if (not ptr or ptr.ty[1] != "slice" or ptr.ty[4] or not valid(index)
+                        or index == -3 or (ptr, index) not in bounded):
+                    b.stop(pc, "unproved slice index")
+                elif op == "slice_elem_val":
+                    if demand(pc, READ, ptr, span=True):
+                        b.bounds.append((pc, "guard", index, bounded[ptr, index]))
+                        values.add(pc)
+                else:
+                    ty = kind(node[3])
+                    if single(ty) and not ty[4] and ty[2] == ptr.ty[2] and (not ptr.ty[3] or ty[3]):
+                        origins[pc] = ptr.project(ty, ("slice", index))
+                        values.add(pc)
+                        b.bounds.append((pc, "guard", index, bounded[ptr, index]))
+                    else:
+                        b.stop(pc, "unknown slice result")
+            elif op in {"add", "sub", "min", "cmp_eq", "cmp_neq", "cmp_lt", "cmp_gt", "cmp_lte", "cmp_gte"}:
+                ref(node[1])
+                ref(node[2])
+                if valid(node[1]) and valid(node[2]):
+                    values.add(pc)
+            elif op in CALL:
+                target, argv, callee = node[1:]
+                require((target is None or integer(target)) and isinstance(argv, list), "invalid call edge")
+                if op == "call_always_tail":
+                    b.stop(pc, "forced tail call")
+                if target is None:
+                    b.stop(pc, "indirect or foreign call")
+                else:
+                    require(callee == -1, "conflicting direct call")
+                # Materialize a private read capability only after the
+                # dominating initialization, never retroactively.
+                actual = tuple(ref(arg) for arg in argv)
+                # Every formal starts with a defined by-value representation.
+                # Retain that premise across calls, even if a parameter has
+                # no memory demand. Includes SSA scalars and aggregate spills.
+                for p, arg in enumerate(argv):
+                    if not valid(arg):
+                        b.stop(pc, f"unproved by-value argument {p}")
+                b.calls.append(Edge(pc, target, tuple(
+                    ptr if ptr and (ptr.root >= 0 or ready(ptr)) else None
+                    for ptr in actual)))
+            elif op == "br":
+                target = node[1]
+                require(integer(target) and target in enclosing, "bad break destination")
+                exits.setdefault(target, []).append(ref(node[2]))
+            elif op in CONTAINERS:
+                saved_slots = initialized.copy()
+                outer_slots = live_slots.copy()
+                for arm, branch in enumerate(children(node)):
+                    guards, facts = nonnull, bounded
+                    if op == "cond_br":
+                        cond = node[1]
+                        ref(cond)
+                        test = tab[cond] if cond >= 0 else []
+                        if test and test[0] == ("is_non_null" if arm == 0 else "is_null"):
+                            guards = nonnull | {test[1]}
+                        if test and test[0].startswith("cmp_"):
+                            cmp, x, y = test
+                            x, y = equal_word.get(x, x), equal_word.get(y, y)
+                            if arm == 1:
+                                cmp = {"cmp_lt": "cmp_gte", "cmp_gte": "cmp_lt",
+                                       "cmp_gt": "cmp_lte", "cmp_lte": "cmp_gt",
+                                       "cmp_eq": "cmp_neq", "cmp_neq": "cmp_eq"}.get(cmp)
+                            if cmp == "cmp_gt" or (cmp == "cmp_neq" and x in lengths):
+                                x, y = y, x
+                            if y in lengths and (cmp in {"cmp_lt", "cmp_gt"} or
+                                                 (cmp == "cmp_neq" and literal(x) == 0)):
+                                facts = {**bounded, (lengths[y], x): cond}
+                    walk(branch, guards, enclosing | {pc} if op == "block" else enclosing, facts)
+                    # A store on only one branch cannot supply a later load.
+                    initialized.clear()
+                    initialized.update(saved_slots)
+                    live_slots.intersection_update(outer_slots)
+                options = exits.pop(pc, ())
+                if options and options[0] and all(x == options[0] for x in options):
+                    if options[0].root < 0 and options[0].root not in live_slots:
+                        b.stop(pc, "escaping block slot")
+                    origins[pc] = options[0]
+                    values.add(pc)
+            elif op not in SCALAR:
+                b.stop(pc, op)
+    walk(main, set(), set(), {})
+    require(len(seen) == sum(v is not None and v != ["opaque_call"] for v in tab), "incomplete AIR traversal")
+    b.calls.sort(key=lambda e: e.pc)
+    b.instructions = len(seen)
+    return b

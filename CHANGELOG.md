@@ -1,5 +1,9 @@
 # Unreleased
 
+[`zag check-access`](docs/air-access.md) now checks conditional typed
+accesses and caller permissions on structured Zig AIR. Generate the new
+projection with `ZAG_AIR_ACCESS=1`. Existing AIR formats are unchanged.
+
 The [host manifest](docs/host-abi.md) makes foreign entry assumptions
 explicit. Run `zag check-host` against Guillotine 2cf86f4 to check the 77
 export declarations. Existing proof receipts remain separate.

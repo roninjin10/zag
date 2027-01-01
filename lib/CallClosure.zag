@@ -1,0 +1,143 @@
+//! Call walks of arbitrary finite length. Body IDs may repeat, including
+//! through self calls. Induction is on the position, never on the body ID.
+const d = @import("zag/Derive");
+const all = d.all;
+const imp = d.implies;
+const pred = imp("Nat", "Prop");
+const relation = imp("Nat", pred);
+const pair = .{ .{ "a", "Nat" }, .{ "b", "Nat" } };
+const closed = all(pair, imp(.{ "member", "a" }, imp(.{ "edge", "a", "b" }, .{ "member", "b" })));
+const graph = .{ .{ "edge", relation }, .{ "member", pred } };
+const path = .{ .{ "walk", imp("Nat", "Nat") }, .{ "n", "Nat" } };
+const start = .{ "member", .{ "walk", 0 } };
+const index = .{ "i", "Nat" };
+const next = .{ "Nat.succ", "i" };
+const src = .{ "walk", "i" };
+const dst = .{ "walk", next };
+const call = .{ "edge", src, dst };
+
+fn prefixes(comptime step: anytype, comptime result: anytype) d.Term {
+    const follows = all(.{index}, imp(.{ "LT.lt", "i", "n" }, step));
+    const conclusion = d.both(.{ "member", src }, result);
+    return imp(follows, all(.{index}, imp(.{ "LE.le", "i", "n" }, conclusion)));
+}
+
+pub fn callClosure() d.Term {
+    const checked = all(.{.{ "a", "Nat" }}, imp(.{ "member", "a" }, .{ "holds", "a" }));
+    const args = graph ++ .{.{ "holds", pred }} ++ path;
+    return all(args, imp(closed, imp(checked, imp(start, prefixes(call, .{ "holds", src })))));
+}
+
+fn covers(comptime body: anytype, comptime caps: anytype) d.Term {
+    return all(.{.{ "k", "Nat" }}, imp(.{ "needs", body, "k" }, .{ caps, "k" }));
+}
+
+// A call can change the set of available capabilities. The transition
+// relation can describe renaming, local grants or losses at that call.
+pub fn capabilityTransfer() d.Term {
+    const transition = imp("Nat", imp("Nat", imp(pred, imp(pred, "Prop"))));
+    const edge = pair ++ .{ .{ "before", pred }, .{ "after", pred } };
+    const allowed = .{ "step", "a", "b", "before", "after" };
+    const preserve = imp(covers("a", "before"), covers("b", "after"));
+    const transfer = all(edge, imp(.{ "member", "a" }, imp(.{ "edge", "a", "b" }, imp(allowed, preserve))));
+    const args = graph ++ .{ .{ "needs", relation }, .{ "step", transition } } ++ path ++ .{.{ "caps", relation }};
+    const initial = covers(.{ "walk", 0 }, .{ "caps", 0 });
+    const actual = .{ "step", src, dst, .{ "caps", "i" }, .{ "caps", next } };
+    const result = prefixes(d.both(call, actual), covers(src, .{ "caps", "i" }));
+    return all(args, imp(closed, imp(transfer, imp(start, imp(initial, result)))));
+}
+
+fn prove(comptime capabilities: bool) d.Claim {
+    const key = if (capabilities) "CapabilityTransfer" else "CallClosure";
+    const args = if (capabilities)
+        .{ "needs", "step", "walk", "n", "caps", "closed", "transfer", "start", "initial" }
+    else
+        .{ "holds", "walk", "n", "closed", "checked", "start" };
+    const base = if (capabilities) d.term("initial") else d.term(.{ "checked", .{ "walk", 0 }, "start" });
+    const edge = if (capabilities) "link.1" else "link";
+    const result = if (capabilities)
+        d.term(.{ "transfer", src, dst, .{ "caps", "i" }, .{ "caps", next }, "prev.1", edge, "link.2", "prev.2" })
+    else
+        d.term(.{ "checked", dst, "inside" });
+    return d.claim(key, d.seq(.{
+        d.unfold(key),
+        d.intro(.{ "edge", "member" } ++ args ++ .{ "follows", "i" }),
+        d.induction("i", .{}),
+        d.branch(.{"zero"}, d.seq(.{
+            d.intro(.{"bound"}),
+            d.exact(.{ "And.intro", "start", base }),
+        })),
+        d.branch(.{ "succ", "i", "ih" }, d.seq(.{
+            d.intro(.{"bound"}),
+            d.obtain("prev", .{ "ih", d.by(d.arithmetic) }),
+            d.obtain("link", .{ "follows", "i", "bound" }),
+            d.obtain("inside", .{ "closed", src, dst, "prev.1", edge }),
+            d.exact(.{ "And.intro", "inside", result }),
+        })),
+    }));
+}
+
+pub fn program() []const u8 {
+    return d.theory(.{
+        d.define("CallClosure", .{}, "Prop", callClosure()),
+        d.define("CapabilityTransfer", .{}, "Prop", capabilityTransfer()),
+        d.theorem("Zag.checked0", prove(false)),
+        d.theorem("Zag.checked1", prove(true)),
+    });
+}
+
+// A call-specific entailment. Even keys denote caller parameters and odd
+// keys denote private slots. A writer has exclusivity. The extra spoil
+// capability permits overwriting with unspecified contents. An update
+// both reads and writes but must preserve initialized storage.
+pub const Mode = enum { read, write, store, update };
+pub const Binding = struct { key: u64, have: Mode, need: Mode };
+
+fn capability(comptime key: u64, comptime mode: Mode) d.Term {
+    const r = .{ "allowed", key, 0 };
+    const w = .{ "allowed", key, 1 };
+    return switch (mode) {
+        .read => d.term(r),
+        .store => d.term(w),
+        .write => d.both(w, .{ "allowed", key, 2 }),
+        .update => d.both(r, w),
+    };
+}
+
+fn project(comptime h: []const u8, comptime b: Binding) d.Term {
+    if (b.have == b.need) return d.term(h);
+    if (b.have == .update and b.need == .store) return d.term(h ++ ".2");
+    // Only the first component of an update or a plain write can
+    // discharge a weaker read or preserving-store premise respectively.
+    return d.term(h ++ ".1");
+}
+
+pub fn concrete(comptime label: []const u8, comptime i: usize, comptime args: []const Binding) [2]d.Decl {
+    const fmt = @import("std").fmt.comptimePrint;
+    const predicates = .{.{ "allowed", relation }};
+    var names: [args.len + 1][]const u8 = undefined;
+    names[0] = "allowed";
+    var result: d.Term = undefined;
+    var proof: d.Term = undefined;
+    for (args, 0..) |b, j| {
+        const h = fmt("grant{d}", .{j});
+        names[j + 1] = h;
+        const needed = capability(b.key, b.need);
+        const evidence = project(h, b);
+        result = if (j == 0) needed else d.both(result, needed);
+        proof = if (j == 0) evidence else d.term(.{ "And.intro", proof, evidence });
+        for (args[0..j]) |previous| {
+            if (previous.need == .read and b.need == .read) continue;
+            result = d.both(result, d.eq(.{ "Nat.beq", previous.key, b.key }, "false"));
+            proof = d.term(.{ "And.intro", proof, d.term("rfl") });
+        }
+    }
+    for (0..args.len) |offset| {
+        const b = args[args.len - 1 - offset];
+        result = imp(capability(b.key, b.have), result);
+    }
+    return .{
+        d.define(label, .{}, "Prop", all(predicates, result)),
+        d.theorem(fmt("Zag.checked{d}", .{i}), d.claim(label, d.seq(.{ d.intro(names), d.exact(proof) }))),
+    };
+}

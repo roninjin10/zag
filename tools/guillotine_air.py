@@ -112,6 +112,9 @@ def replay(opts, policy):
 
 
 def run(opts):
+    if opts.access:
+        require(not any((opts.against_scope, opts.prove_arguments, opts.require_complete, opts.policy,
+                         opts.replay, opts.capture)), "use --access separately from proof and replay flags")
     require(not opts.against_scope or opts.prove_arguments, "inventory comparison requires --prove-arguments")
     require(not opts.require_complete or opts.policy, "whole-project gate requires a proof policy")
     require(not opts.policy or opts.target, "choose --target for a native proof")
@@ -121,7 +124,7 @@ def run(opts):
     if opts.replay:
         return replay(opts, policy)
     rev = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=opts.checkout, text=True).strip()
-    print(("Selected proof" if policy is not None else "Inventory only") + f" · {rev}", flush=True)
+    print(("Access capture" if opts.access else "Selected proof" if policy is not None else "Inventory only") + f" · {rev}", flush=True)
     compiler = shutil.which(opts.zig_air)
     require(compiler, "missing --zig-air compiler")
     compiler = os.path.abspath(compiler)
@@ -162,6 +165,13 @@ def run(opts):
                     argv[argv.index(flag)+1] = str(Path(step)/flag[2:])
                 argv += ["-fno-incremental", "--semantic-export=" + str(directory)]
                 subprocess.run(argv, cwd=project, env=env, check=True, timeout=opts.timeout)
+                if opts.access:
+                    from compiler.access_capture import package
+                    dest = opts.out / (target + "-access.jsonl.gz")
+                    count = package(directory, dest, target=target, revision=rev, zig=version,
+                                    adapter=digest(driver.read_bytes()), roots=export_names(project, target))
+                    print(f"{target} · {count} access records · {dest}", flush=True)
+                    continue
                 if policy is not None:
                     data = verify(project/"src", directory, Path(step), policy, opts.timeout,
                                   prove_arguments=opts.prove_arguments)
@@ -181,6 +191,9 @@ def run(opts):
                 with (opts.out / (target + ".json")).open("x") as f:
                     json.dump(data, f, sort_keys=True, separators=(",", ":"))
                 print(target, json.dumps(data["counts"], sort_keys=True), flush=True)
+    if opts.access:
+        print("Access captures ready. Run zag check-access to verify them.")
+        return
     print("Coverage inventory only. No safety claim or caller contract is discharged.")
 
 
@@ -194,6 +207,7 @@ if __name__ == "__main__":
     parser.add_argument("--prove-arguments", action="store_true",
                         help="also check numeric preconditions at incoming direct calls")
     parser.add_argument("--replay", type=Path, help="check saved AIR records against local Zig sources")
+    parser.add_argument("--access", action="store_true", help="save the structured access projection for each body")
     parser.add_argument("--capture", action="store_true", help="save focused records after verification")
     parser.add_argument("--against-scope", type=Path,
                         help="compare indexed direct caller populations to a compact inventory JSON")

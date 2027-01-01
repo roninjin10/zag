@@ -56,7 +56,14 @@ def apply(source, zean):
         path.write_text(body)
     for name in ["SemanticExport.zig", "SemanticValidity.zig"]:
         shutil.copyfile(zean / "lean/zig_air" / name, source / "src" / name)
-    if selection := os.environ.get("ZAG_AIR_FOCUS"):
+    if os.environ.get("ZAG_AIR_ACCESS") == "1":
+        if os.environ.get("ZAG_AIR_FOCUS") or os.environ.get("ZAG_AIR_COMPACT") == "1":
+            sys.exit("use access projection alone")
+        from air_focus import access
+        exporter = source / "src" / "SemanticExport.zig"
+        exporter.write_text(access(exporter.read_text()))
+        print("Building the access projection exporter")
+    elif selection := os.environ.get("ZAG_AIR_FOCUS"):
         if os.environ.get("ZAG_AIR_COMPACT") == "1":
             sys.exit("select either inventory or focused proof capture")
         from air_focus import focus

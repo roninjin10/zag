@@ -50,6 +50,12 @@ Review the [external host requirements](docs/host-abi.md) with
 The manifest binds permissions, extents and callback obligations to the
 77 C and EVMC exports. It grants no assumptions to internal callers.
 
+Use [`zag check-access`](docs/air-access.md) to infer memory permissions
+through a resolved library call graph. It checks the permission transfer
+at each admitted call, including recursive calls. Open bodies, unproved
+calls and external assumptions are listed separately in the receipt.
+These results cover a subset of typed accesses.
+
 For resolved interprocedural checks, [check-air](docs/air.md) compiles
 Guillotine’s nine upstream verification units unchanged. It checks the
 direct caller contracts and loop invariants in [Air.zag](examples/guillotine/Air.zag)

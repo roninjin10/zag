@@ -235,3 +235,25 @@ fn writeProjection(w: *Writer, air: *const Air, index: Air.Inst.Index, visited: 
 }
 
 '''
+
+
+def access(source):
+    """Retain a compact structured, indexed memory projection of every body."""
+    from pathlib import Path
+    source = compact(source).replace("zag.air-inventory.v2", "zag.air-access.v2")
+    i = source.index("fn writeInstruction(")
+    j = source.index("fn writeSwitchRange(", i)
+    source = source[:i] + Path(__file__).with_name("air_access.zig").read_text() + "\n" + source[j:]
+    i = source.index('    try w.writeAll(",\\"signature\\":')
+    j = source.index('    try w.writeAll(",\\"instructions\\":[");', i)
+    source = source[:i] + r'''    try w.print(",\"varargs\":{},\"parameters\":[", .{signature.is_var_args});
+    for (signature.param_types.get(ip), 0..) |ty, i| {
+        if (i != 0) try w.writeByte(',');
+        try accessType(w, .fromInterned(ty), zcu);
+    }
+    try w.writeAll("],\"result\":");
+    try accessType(w, .fromInterned(signature.return_type), zcu);
+    try w.writeAll(",\"body\":");
+    try writeIndices(w, air.getMainBody());
+''' + source[j:]
+    return source
