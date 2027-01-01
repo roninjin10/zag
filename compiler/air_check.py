@@ -85,7 +85,7 @@ def run(opts, root, flags, zig_pin, lean_pin, tools, publish):
             invoke(here, [air, "build-obj", Path(unit["file"]).name, *flags,
                           "--cache-dir", str(here / "local"), "--global-cache-dir", str(here / "global"),
                           "-fno-incremental", "--semantic-export=" + str(directory), "-femit-bin=unit.o"])
-            graph = air_graph.load(directory, files, roots)
+            graph = air_graph.load(directory, files, roots, allow_cycles=True)
             require(names.isdisjoint(graph), "duplicate resolved identity across compilation units")
             names.update(graph)
             if opts.capture:

@@ -61,11 +61,11 @@ class AirContracts(unittest.TestCase):
         self.spec = {"root.fetch": {"requires": ["p1 < n0"]},
                      "root.run": {"sizes": {"0": "8"}, "requires": ["p1 <= 7"]}}
 
-    def prove(self):
+    def prove(self, *, cycles=False):
         for d in (self.leaf, self.entry):
             (self.dir / (digest(d["name"].encode())+".json")).write_text(json.dumps(d))
         p = Proof()
-        p.graph(load(self.dir, FILES, ["root.run"]), self.spec)
+        p.graph(load(self.dir, FILES, ["root.run"], allow_cycles=cycles), self.spec)
         return p
 
     def test_callee_precondition_is_goal_at_caller(self):
@@ -111,6 +111,139 @@ class AirContracts(unittest.TestCase):
             replay(self.dir, good)
             with self.assertRaisesRegex(ValueError, "root.run requires root.fetch disjoint"):
                 replay(self.dir, bad)
+
+    def test_stack_output_cannot_be_read_without_postcondition(self):
+        cell = pointer("one")
+        self.leaf["signature"]["parameters"] = [cell, U64]
+        self.leaf["body"] = [0, 1, 2, 3]
+        self.leaf["instructions"] = [
+            inst(0, "arg", cell, zirParameterIndex=0),
+            inst(1, "arg", U64, zirParameterIndex=1),
+            inst(2, "store", dict(kind="void"), lhs=ref(0), rhs=lit(9)),
+            inst(3, "ret", operand=lit(1)),
+        ]
+        self.entry["body"] = list(range(6))
+        self.entry["instructions"][2:] = [
+            inst(2, "alloc", cell, allocationKind="stack"),
+            inst(3, "call", U8, callee=dict(kind="function", identity=identity("root.fetch")),
+                 arguments=[ref(2), ref(1)]),
+            inst(4, "load", U8, operand=ref(2)),
+            inst(5, "ret", operand=ref(4)),
+        ]
+        self.spec["root.fetch"] = {"initial": {"0": "0"}}
+        with self.assertRaisesRegex(Unsupported, "local load without initialization"):
+            self.prove()
+        self.spec["root.fetch"]["initialized"] = {"0": "1"}
+        p = self.prove()
+        self.assertTrue(any(s["kind"].endswith("initialized local 0") for s in p.sites))
+        if NATIVE:
+            replay(self.dir, p)
+            del self.spec["root.fetch"]["initial"]
+            with self.assertRaisesRegex(ValueError, "requires root.fetch initialized local"):
+                replay(self.dir, self.prove())
+
+    def test_undefined_requires_a_private_scalar_cell_and_preservation(self):
+        self.entry["body"] = [0, 1, 2, 3, 4]
+        self.entry["instructions"][2:] = [
+            inst(2, "alloc", pointer("one"), allocationKind="stack"),
+            inst(3, "store", dict(kind="void"), lhs=ref(2), rhs=lit(4)),
+            inst(4, "loop", body=[5, 6]),
+            inst(5, "store", dict(kind="void"), lhs=ref(2), rhs=dict(kind="undefined", type=U8)),
+            inst(6, "repeat", target=4),
+        ]
+        del self.spec["root.fetch"]
+        with self.assertRaisesRegex(Unsupported, "lost local initialization"):
+            self.prove()
+        self.entry["instructions"][5]["lhs"] = ref(0)
+        with self.assertRaisesRegex(Unsupported, "private scalar"):
+            self.prove()
+
+    @unittest.skipUnless(AIR, "requires ZAG_AIR_ZIG")
+    def test_real_stack_borrow(self):
+        source = self.dir / "cell.zig"
+        source.write_text("""
+noinline fn fill(p: *u8, val: u8) void { p.* = val; }
+export fn fetch(x: u8) u8 {
+    var cell: u8 = undefined;
+    fill(&cell, x);
+    return cell;
+}
+""")
+        policy = self.dir / "Cells.zag"
+        policy.write_text("""
+pub const units = .{.{
+    .file = "cell.zig", .imports = .{}, .exports = .{"fetch"},
+    .contracts = .{
+        .@"cell.fill" = .{ .initial = .{ .@"0" = "0" }, .initialized = .{ .@"0" = "1" } },
+    },
+}};
+""")
+        cmd = [sys.executable, str(ZAG), "check-air", str(self.dir), "--policy", str(policy)]
+        def run():
+            return subprocess.run(cmd, text=True, capture_output=True, timeout=180)
+        good = run()
+        self.assertEqual(good.returncode, 0, good.stderr)
+        source.write_text(source.read_text().replace("= undefined", "= 9"))
+        policy.write_text(policy.read_text().replace(".contracts = .{", """
+    .contracts = .{ .@"cell.fetch" = .{ .ensures = .{"result == 9"} },"""))
+        bad = run()
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("cell.fetch return", bad.stderr)
+
+    def test_mutual_recursion_requires_both_measures(self):
+        self.leaf["instructions"] = [
+            inst(0, "arg", pointer("many"), zirParameterIndex=0),
+            inst(1, "arg", U64, zirParameterIndex=1),
+            inst(2, "call", U8, callee=dict(kind="function", identity=identity("root.run")),
+                 arguments=[ref(0), ref(1)]),
+            inst(3, "ret", operand=ref(2)),
+        ]
+        self.leaf["body"] = [0, 1, 2, 3]
+        self.spec = {"root.fetch": {"decreases": "p1"}}
+        with self.assertRaisesRegex(Unsupported, "require a decreases"):
+            self.prove(cycles=True)
+        self.spec["root.run"] = {"decreases": "p1"}
+        p = self.prove(cycles=True)
+        self.assertEqual(2, sum(s["kind"].startswith("decreases ") for s in p.sites))
+        if NATIVE:
+            with self.assertRaisesRegex(ValueError, "decreases"):
+                replay(self.dir, p)
+
+    @unittest.skipUnless(AIR, "requires ZAG_AIR_ZIG")
+    def test_live_recursive_calls(self):
+        source = self.dir / "cycle.zig"
+        source.write_text("""
+noinline fn even(p: [*]const u8, n: usize) u8 {
+    if (n == 0) return 0;
+    return p[n-1] +% odd(p, n-1);
+}
+noinline fn odd(p: [*]const u8, n: usize) u8 {
+    if (n == 0) return 0;
+    return p[n-1] +% even(p, n-1);
+}
+export fn start(p: [*]const u8, n: usize) u8 { return even(p, n); }
+""")
+        policy = self.dir / "Cycle.zag"
+        policy.write_text("""
+const step = .{ .sizes = .{ .@"0" = "p1" }, .decreases = "p1" };
+pub const units = .{.{
+    .file = "cycle.zig", .imports = .{}, .exports = .{"start"},
+    .contracts = .{
+        .@"cycle.even" = step, .@"cycle.odd" = step,
+        .@"cycle.start" = .{ .sizes = .{ .@"0" = "p1" } },
+    },
+}};
+""")
+        cmd = [sys.executable, str(ZAG), "check-air", str(self.dir), "--policy", str(policy)]
+        def run():
+            return subprocess.run(cmd, text=True, capture_output=True, timeout=180)
+        good = run()
+        self.assertEqual(good.returncode, 0, good.stderr)
+        self.assertIn("3 calls", good.stdout)
+        policy.write_text(policy.read_text().replace('decreases = "p1"', 'decreases = "0"'))
+        bad = run()
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("decreases cycle.", bad.stderr)
 
     def test_initialized_extent_is_separate_from_capacity(self):
         self.spec["root.run"]["initial"] = {"0": "7"}

@@ -2,8 +2,8 @@
 
 Scalar expressions are exact on defined executions or replaced by arbitrary
 values of their type. No aliasing between distinct mutable root regions.
-A summary is usable only after visiting every return and loop backedge of
-its definition. All resulting implications are mandatory in a single replay.
+Recursive summaries require strict descent on every intra-component call.
+All exits and loop backedges are checked. All resulting implications are mandatory in a single replay.
 """
 import ast
 from dataclasses import dataclass, replace
@@ -73,8 +73,9 @@ class Contract:
         require(not isinstance(self.ret, tuple), "pointer escape is unsupported")
         require(isinstance(spec, dict) and not spec.keys() - {
             "track", "slots", "writes", "requires", "either", "ensures", "when", "sizes", "loops",
-            "initial", "initialized"},
+            "initial", "initialized", "decreases"},
             "unknown AIR contract field")
+        self.decreases = spec.get("decreases")
         self.track = spec.get("track")
         n = spec.get("slots", 0)
         self.slots = range(n)
@@ -128,6 +129,36 @@ class Contract:
         return {int(i): value for i, value in clauses.items()}
 
 
+def components(records):
+    """Tarjan's algorithm. Yield callees before callers modulo mutual recursion."""
+    stack, active, index, low = [], set(), {}, {}
+
+    def visit(name):
+        index[name] = low[name] = len(index)
+        active.add(name)
+        stack.append(name)
+        for i in records[name]["instructions"]:
+            if not i["payloadVisited"] or i["tag"] not in DIRECT_CALLS:
+                continue
+            child = i["callee"]["identity"]["name"]
+            if child not in index:
+                yield from visit(child)
+                low[name] = min(low[name], low[child])
+            elif child in active:
+                low[name] = min(low[name], index[child])
+        if index[name] == low[name]:
+            group = []
+            while name in active:
+                child = stack.pop()
+                active.remove(child)
+                group.append(child)
+            yield group
+
+    for name in records:
+        if name not in index:
+            yield from visit(name)
+
+
 class Proof:
     def __init__(self):
         self.goals = {}
@@ -142,14 +173,18 @@ class Proof:
         require(isinstance(contracts, dict) and contracts.keys() <= records.keys(),
                 "unused AIR contract")
         self.contracts = {}
-        for name, r in records.items():
-            self.name, self.idx, self.rec = name, 0, r
-            try:
-                self.c = Contract(r, contracts.get(name, {}))
-                self.verify()
-                self.contracts[name] = self.c
-            except (KeyError, ValueError, TypeError, IndexError, SyntaxError, AttributeError) as e:
-                raise Unsupported(f"{name} AIR %{self.idx}: {e}") from e
+        try:
+            for group in components(records):
+                self.group = set(group)
+                for name in group:
+                    self.name, self.idx = name, 0
+                    self.contracts[name] = Contract(records[name], contracts.get(name, {}))
+                for name in group:
+                    self.name, self.idx, self.rec = name, 0, records[name]
+                    self.c = self.contracts[name]
+                    self.verify()
+        except (KeyError, ValueError, TypeError, IndexError, SyntaxError, AttributeError, RecursionError) as e:
+            raise Unsupported(f"{getattr(self, 'name', 'graph')} AIR %{getattr(self, 'idx', 0)}: {e}") from e
 
     def need(self, s, label, goal, *extra):
         facts = s.facts + extra
@@ -167,6 +202,8 @@ class Proof:
     def verify(self):
         c = self.c
         env = self.entry = {k: k for k in sorted(c.names)}
+        if c.decreases is not None:
+            subst(c.decreases, env, False)
         self.sizes = {i: subst(v, env, False) for i, v in c.sizes.items()}
         self.args = {}
         s = State((), {}, {}, {i: f"r{i}" for i in c.slots}, self.sizes.copy())
@@ -256,9 +293,14 @@ class Proof:
         first = len(self.sites)
         for i, (arg, ty) in enumerate(zip(args, c.params, strict=True)):
             if isinstance(arg, Ptr):
-                require(not arg.local, "local address passed to call")
                 j = arg.origin
-                owners.setdefault(j, []).append(i)
+                owners.setdefault((arg.local, j), []).append(i)
+                if arg.local:
+                    # This graph cannot retain the address. It admits no
+                    # global stores, returning pointers or indirect calls.
+                    require(ty[0] == "one" and isinstance(ty[2], str) and arg.offset == "0",
+                            "expected a nonescaping scalar stack cell")
+                    continue
                 if i == c.track:
                     require(j == self.c.track and arg.offset == "0" and
                             len(c.slots) <= len(self.c.slots) and set(c.writes) <= set(self.c.writes),
@@ -272,11 +314,17 @@ class Proof:
                 env[f"p{i}"] = self.scalar(s, arg)
         for i, size in c.sizes.items():
             p = args[i]
+            if p.local:
+                available = int(p.origin in s.cells)
+                needed = subst(c.initial.get(i, size), env, False)
+                self.need(s, f"requires {name} initialized local {i}", f"({needed}) <= {available}")
+                continue
             self.address(s, p, f"requires {name} capacity {i}", subst(size, env, False))
             if s.prefix[p.origin] != self.sizes[p.origin]:
                 needed = subst(c.initial.get(i, size), env, False)
+                nonempty = () if p.offset == "0" else (f"({needed}) != 0",)
                 self.need(s, f"requires {name} initialized {i}",
-                          f"{p.offset} + ({needed}) <= ({s.prefix[p.origin]})")
+                          f"{p.offset} + ({needed}) <= ({s.prefix[p.origin]})", *nonempty)
         # Different incoming mutable regions are disjoint by the entry
         # contract. For subregions sharing provenance we need a separate
         # arithmetic separation proof for every pair with a writer.
@@ -298,6 +346,12 @@ class Proof:
         for i, t in enumerate(c.params):
             if not isinstance(t, tuple):
                 self.need(s, f"requires {name} argument {i}", f"{env[f'p{i}']} < {2**bits(t)}")
+        if name in self.group:
+            require(c.decreases is not None and self.c.decreases is not None,
+                    "recursive AIR calls require a decreases measure for each function")
+            caller = subst(self.c.decreases, self.entry, False)
+            callee = subst(c.decreases, env, False)
+            self.need(s, f"decreases {name}", f"({callee}) < ({caller})")
         key = (self.name, self.idx, name)
         self.calls.setdefault(key, set()).update(x["goals"][0] for x in self.sites[first:])
         # No post-state symbols or hypotheses exist until all input obligations
@@ -307,9 +361,16 @@ class Proof:
         env.update({f"o{k}": s.slots[k] for k in c.slots})
         if c.ret != "void":
             env["result"] = self.fresh(s, c.ret)
+        for i, ty in enumerate(c.params):
+            p = args[i]
+            if isinstance(p, Ptr) and p.local and not ty[1]:
+                # A mutable borrow may overwrite any existing scalar.
+                # Only a guaranteed full write can define a fresh cell.
+                if p.origin in s.cells or c.initialized.get(i) == "1":
+                    s.cells[p.origin] = self.fresh(s, ty[2])
         for i, expr in c.initialized.items():
             p = args[i]
-            if p.offset == "0" and s.prefix[p.origin] != self.sizes[p.origin]:
+            if not p.local and p.offset == "0" and s.prefix[p.origin] != self.sizes[p.origin]:
                 s.prefix[p.origin] = subst(expr, env, False)
         s.facts += tuple(subst(g, env) for g in c.ensures)
         paths = [s]
@@ -364,6 +425,7 @@ class Proof:
                 continue
             counts[1] += 1
             self.idx = idx
+            require(s.cells.keys() <= p.cells.keys(), f"loop %{k} lost local initialization")
             for j in s.cells.keys() - set(touched):
                 require(p.cells[j] == s.cells[j], f"loop %{k} changed framed local {j}")
             for j in s.slots.keys() - set(writes):
@@ -439,6 +501,11 @@ class Proof:
                 p = branch(a)
                 return Predicate(p.no, p.yes)
             raise Unsupported(f"unmodeled unary {tag}")
+        if tag == "store" and i["rhs"]["kind"] == "undefined":
+            cell = self.value(s, i["lhs"])
+            require(cell.local, "undefined store outside private stack")
+            s.cells.pop(cell.origin, None)
+            return
         a, b = (self.value(s, i[k]) for k in ("lhs", "rhs"))
         if tag == "store":
             return self.access(s, a, t, True, b)

@@ -1,4 +1,4 @@
-"""Admit a closed graph of structured AIR, in callee-before-caller order.
+"""Admit a closed graph of structured AIR, in DFS postorder.
 
 The exporter is trusted to describe the compiled bodies. Source hashes bind
 records to inputs, but sourceValidity (including slice metadata) is diagnostic
@@ -235,6 +235,13 @@ def _check_body(d, visit):
             elif tag == "alloc":
                 require(i["allocationKind"] == "stack" and _pointer(t, "one") and not t[1],
                         "unsupported AIR allocation")
+            elif tag == "store" and i["rhs"].get("kind") == "undefined":
+                _fields(i["rhs"], "kind type")
+                ptr = _ref(i["lhs"], scope)
+                elem = _type(i["rhs"]["type"])
+                require(_integer(elem) and _operation("store", t, ptr, elem)
+                        and table[i["lhs"]["index"]]["tag"] == "alloc",
+                        "undefined only supported for a private scalar stack cell")
             else:
                 operands = [_ref(i[k], scope) for k in _PAYLOAD[tag].split()]
                 require(_operation(tag, t, *operands), f"ill-typed AIR {tag}")
@@ -251,17 +258,20 @@ def _check_body(d, visit):
                     "unexpected AIR outside body closure")
 
 
-def load(directory: Path, files: dict[str, bytes], roots: list[str]) -> dict[str, dict]:
+def load(directory: Path, files: dict[str, bytes], roots: list[str], *, allow_cycles=False) -> dict[str, dict]:
     """Read only the named roots and their direct/transitive call targets."""
-    graph, active, declarations = {}, set(), set()
+    graph, active, declarations = {}, {}, set()
 
     def visit(name):
         require(isinstance(name, str) and re.fullmatch(r"(?:[\w-]+\.)+[A-Za-z_]\w*", name, re.ASCII),
                 "invalid AIR function name")
         if name in graph:
             return graph[name]
-        require(name not in active, f"recursive AIR call to {name}")
-        active.add(name)
+        if name in active:
+            require(allow_cycles, f"recursive AIR call to {name}")
+            # Only the signature and identity are available on a backedge.
+            # The outer invocation still validates the entire body.
+            return active[name]
         path = directory / (digest(name.encode()) + ".json")
         require(path.is_file() and not path.is_symlink(), f"missing AIR definition for {name}")
         require(path.stat().st_size, f"empty AIR record for {name}. Capture with fresh Zig caches")
@@ -289,8 +299,9 @@ def load(directory: Path, files: dict[str, bytes], roots: list[str]) -> dict[str
                 and type(d["sourceValidityConditionsPreserved"]) is bool
                 and all(isinstance(tag, str) for tag in _array(d["sourceOperationTags"])),
                 "unexpected AIR source metadata")
+        active[name] = d
         _check_body(d, visit)
-        active.remove(name)
+        del active[name]
         graph[name] = d
         return d
 
