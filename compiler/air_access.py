@@ -19,8 +19,10 @@ ROOT = Path(__file__).resolve().parents[1]
 TARGETS = {"shared": {"evm_c_api.zig", "evm_c_api_chains.zig"}, "evmc": {"evmc_c_api.zig"}}
 
 
-def boundary(constructed):
+def boundary(constructed, tagged=False):
     summaries = "scalar, initialized aggregate or formal-origin" if constructed else "scalar or formal-origin"
+    if tagged:
+        summaries += " or tagged"
     return [
         "Typed-access results are conditional on valid initialized entry objects for reads, writable objects "
         "for stores, separation from writers, and live ordinary memory without outside interference.",
@@ -304,6 +306,9 @@ def report(bodies, bound, entries):
         if k in active:
             if b.construction:
                 row["construction"] = b.construction
+            if b.post == "tagged":
+                row["taggedReturns"] = sorted(b.tagged_returns)
+                row["taggedExits"] = b.tag_exits
             if b.post == "record":
                 row["directReturns"] = b.direct_returns
                 row["normalExits"] = b.direct_exits
@@ -324,6 +329,10 @@ def report(bodies, bound, entries):
                                          [e.pc, p, e.actual[p].root, mode]
                                          for e in edges if e.pc not in b.scalar_sites for p, mode in sorted(active[e.target].items())])
         scope = row if k in active else row.get("prefix")
+        if scope and b.choices:
+            size = len(b.choices) if k in active else b.choice_cutoffs.get(scope["calls"][-1][0], 0)
+            if size:
+                scope["selections"] = b.choices[:size]
         if scope and b.direct_stores:
             events = {pc for pc, _, _ in scope["local"]}
             stores = [item for item in b.direct_stores if item[0] in events]
@@ -362,6 +371,17 @@ def report(bodies, bound, entries):
             "Uncounted many-item pointers with fixed indices require an explicit minimum number of live, "
             "initialized elements starting at the formal. A write needs exclusive storage. Caller requirements "
             "cover all local and transferred demands. These minima are never granted at a foreign entry.")
+    selections = sum(len(r.get("prefix", r).get("selections", [])) for r in records.values())
+    variants = sum(bodies[k].post == "tagged" for k in active)
+    if selections or variants:
+        result["selectedValues"] = selections
+        result["taggedResults"] = variants
+        result["taggedUses"] = sum(post == "tagged" for row in records.values()
+                                   for post in row.get("prefix", row).get("instantiations", {}).values())
+        result["flowBoundary"] = (
+            "The structural checker identifies all normal returns, dominating tests on the same value and "
+            "defined operands at every continuing branch. The kernel checks each distinct tag implication "
+            "and predecessor count. Only defined representations transfer. Pointee access stays separate.")
     direct = sum(bodies[k].post == "record" for k in active)
     if direct:
         result["directResults"] = direct
@@ -418,7 +438,8 @@ def verify(opts):
     with tempfile.TemporaryDirectory(prefix="zag-access-") as work:
         theorem = call_closure.verify(Path(work), opts.timeout, call_closure.bindings(data))
     return dict(format="zag/air-access/1", status="conditional", complete=False, scope=header,
-                host=host, population=population, configuration=config, boundary=boundary("constructedResults" in data or "directResults" in data), induction=theorem, **data)
+                host=host, population=population, configuration=config, boundary=boundary("constructedResults" in data or "directResults" in data, "taggedResults" in data),
+                induction=theorem, **data)
 
 
 def run(opts, publish):
@@ -468,6 +489,10 @@ def run(opts, publish):
         if "minimumContracts" in data:
             print(f"Minimum span contracts including prefixes · {data['minimumContracts']}")
             print("  " + data["minimumBoundary"])
+        if "flowBoundary" in data:
+            print(f"Optional or error union results · {data['taggedResults']} callees · "
+                  f"{data['taggedUses']} calls including prefixes · {data['selectedValues']} selections")
+            print("  " + data["flowBoundary"])
         if "directResults" in data:
             print(f"Direct struct results · {data['directResults']} callees · {data['directUses']} calls including prefixes · "
                   f"{data['directCopies']} typed stores")

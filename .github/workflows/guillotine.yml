@@ -69,6 +69,7 @@ jobs:
           python3 tests/air_loan.py
           python3 tests/air_table.py
           python3 tests/air_value.py
+          python3 tests/air_join.py
           python3 tests/air_graph.py
           python3 tests/air_contracts.py
           python3 tests/air_buffers.py

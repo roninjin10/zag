@@ -100,6 +100,10 @@ class Body:
     construction: dict | None = None
     direct_returns: list = field(default_factory=list)
     direct_exits: tuple = ()
+    choices: list = field(default_factory=list)
+    choice_cutoffs: dict = field(default_factory=dict)
+    tagged_returns: list = field(default_factory=list)
+    tag_exits: tuple = ()
     direct_stores: list = field(default_factory=list)
     minimum_sites: list = field(default_factory=list)
     minima: dict = field(default_factory=dict)
@@ -200,6 +204,12 @@ def analyze(r, checksum, results=None, specialized=None):
     v4 = v6 or r.get("schema") in {"zag.air-access.v4", "zag.air-access.v5"}
     extended = v4 or r.get("schema") == "zag.air-access.v3"
     scalar_result = result[1] in {"int", "bool", "enum", "float"}
+    tagged_result = v7 and (result[1] in ("optional", "error_union") or (len(result) == 6 and result[4]))
+    branches = {}
+    if v7:
+        for pos, node in enumerate(r["instructions"]):
+            if node and node[0] == "br":
+                branches.setdefault(node[1], []).append((pos, node[2]))
     returns = []
     b = Body(r["name"], r["sourceFile"], r["sourceSha256"], checksum, params)
     b.scalar_sites = specialized or {}
@@ -271,6 +281,19 @@ def analyze(r, checksum, results=None, specialized=None):
                         b.reduced_indices[pc] = (word, how, operand, divisor, *source)
                         return "bounded", cap
         return None
+
+    def payload(pc, src, variant, present, facts):
+        fact = facts.get((("variant", variant, present), src))
+        # Negative codes include non-unique constant classes. They
+        # cannot witness identity between the tested value and payload.
+        if not v7 or src < 0 or not fact or not valid(src):
+            return False
+        test, tag, arm = fact
+        subject = tab[test][2] if tag in {"try", "try_cold"} else tab[test][1]
+        require(subject == src, "wrong tag subject")
+        b.choices.append(("arm", pc, src, test, tag, arm, variant, present, subject))
+        values.add(pc)
+        return True
 
     def count_arg(k):
         p = positions.get(equal_word.get(k, k))
@@ -410,6 +433,10 @@ def analyze(r, checksum, results=None, specialized=None):
                     # the caller. Never export a private address or a path
                     # containing a callee-local SSA index.
                     returns.append(ptr)
+                elif tagged_result and (valid(src) or (result[1] == "error_union" and src == -1 and
+                                                       len(node) == 3 and isinstance(node[2], str) and node[2])):
+                    returns.append("tagged")
+                    b.tagged_returns.append((pc, src, node[2] if src == -1 else None))
                 else:
                     returns.append(None)
             elif op in ("load", "ret_load"):
@@ -452,6 +479,11 @@ def analyze(r, checksum, results=None, specialized=None):
                         not ptr.ty[3] or ty[3]):
                     origins[pc] = Origin(ptr.root, ty, ptr.path)
                     values.add(pc)
+                elif (v7 and op == "ptr_cast" and ptr and region(ty) and region(ptr.ty)
+                      and not ptr.ty[4] and ty[4] and ptr.ty[1:4] == ty[1:4]):
+                    # Wrapping a non-null representation alone supplies
+                    # no permission to use it after a join or return.
+                    values.add(pc)
                 elif op == "bit_cast" and ty in words and node[1] in unsigned:
                     unsigned.add(pc)
                     values.add(pc)
@@ -465,8 +497,13 @@ def analyze(r, checksum, results=None, specialized=None):
                             not ty[4] and ptr.ty[2:4] == ty[2:4]):
                         origins[pc] = Origin(ptr.root, ty, ptr.path)
                         values.add(pc)
-                    else:
+                    elif not payload(pc, node[1], "optional", True, bounded):
                         b.stop(pc, "unguarded optional pointer")
+                else:
+                    payload(pc, node[1], "optional", True, bounded)
+            elif v7 and op in {"unwrap_errunion_payload", "unwrap_errunion_err"}:
+                ref(node[1])
+                payload(pc, node[1], "error_union", op == "unwrap_errunion_payload", bounded)
             elif op == "array_to_slice":
                 ptr, ty = ref(node[1]), kind(node[2])
                 if (ptr and single(ptr.ty) and not ptr.ty[4] and region(ty) and ty[1] == "slice"
@@ -708,7 +745,7 @@ def analyze(r, checksum, results=None, specialized=None):
                 elif results and target in results and b.barrier is None:
                     signature, post = results[target]
                     edge = b.calls[-1]
-                    if post in ("scalar", "aggregate", "record"):
+                    if post in ("scalar", "aggregate", "record", "tagged"):
                         # A constructed result supplies a defined representation,
                         # never the right to dereference an embedded pointer.
                         values.add(pc)
@@ -722,23 +759,33 @@ def analyze(r, checksum, results=None, specialized=None):
                             b.instantiations[pc] = origins[pc]
                 if before_loop and not b.barrier:
                     b.prefix.append((b.calls[-1], dict(b.local), len(b.events), len(b.bounds)))
+                    if b.choices:
+                        b.choice_cutoffs[pc] = len(b.choices)
             elif op == "br":
                 target = node[1]
                 require(integer(target) and target in enclosing, "bad break destination")
                 exits.setdefault(target, []).append(ref(node[2]))
                 if before_loop and not b.barrier:
-                    continuing.setdefault(target, []).append((nonnull, bounded, dict(initialized)))
+                    continuing.setdefault(target, []).append(
+                        (nonnull, bounded, dict(initialized), (pc, node[2]) if valid(node[2]) else None))
             elif op in CONTAINERS:
                 saved_slots = initialized.copy()
                 outer_slots = live_slots.copy()
                 for arm, branch in enumerate(children(node)):
                     guards, facts = nonnull, bounded
+                    if v7 and op in {"try", "try_cold"}:
+                        ref(node[2])
+                        facts = {**bounded, (("variant", "error_union", False), node[2]): (pc, op, False)}
                     if op == "cond_br":
                         cond = node[1]
                         ref(cond)
                         test = tab[cond] if cond >= 0 else []
                         if test and test[0] == ("is_non_null" if arm == 0 else "is_null"):
                             guards = nonnull | {test[1]}
+                        if v7 and test and test[0] in {"is_null", "is_non_null", "is_err", "is_non_err"}:
+                            variant = "optional" if test[0].endswith("null") else "error_union"
+                            present = (test[0] in {"is_non_err", "is_non_null"}) == (arm == 0)
+                            facts = {**bounded, (("variant", variant, present), test[1]): (cond, test[0], arm == 0)}
                         if test and test[0].startswith("cmp_"):
                             cmp, x, y = test
                             x, y = equal_word.get(x, x), equal_word.get(y, y)
@@ -766,12 +813,20 @@ def analyze(r, checksum, results=None, specialized=None):
                     initialized.clear()
                     initialized.update(saved_slots)
                     live_slots.intersection_update(outer_slots)
+                if v7 and op in {"try", "try_cold"} and ends(node[1]):
+                    success = {(("variant", "error_union", True), node[2]): (pc, op, True)}
+                    payload(pc, node[2], "error_union", True, success)
                 options = exits.pop(pc, ())
                 paths = continuing.pop(pc, ())
                 if (paths and len(paths) == len(options) and before_loop and not b.barrier
                         and op == "block" and ends(node[1])):
                     # Return arms never reach this point. A fact must hold
                     # on every arm which actually continues past the block.
+                    if v7 and len(paths) <= 64 and all(x[3] for x in paths):
+                        incoming = sorted(x[3] for x in paths)
+                        if incoming == branches.get(pc) and any(v != -3 for _, v in incoming):
+                            b.choices.append(("join", pc, incoming, branches[pc]))
+                            values.add(pc)
                     nonnull = set.intersection(*(x[0] for x in paths))
                     bounded = {k: v for k, v in paths[0][1].items()
                                if all(arm[1].get(k) == v for arm in paths)}
@@ -797,6 +852,12 @@ def analyze(r, checksum, results=None, specialized=None):
                                    if n and n[0] in ("ret", "ret_safe", "ret_load"))
             require(b.direct_exits == tuple(sorted((r["at"], r["constructor"]) for r in b.direct_returns)),
                     "missing direct return")
+        if b.post == "tagged":
+            exits = [(pc, n[1]) for pc, n in enumerate(tab) if n and n[0] in ("ret", "ret_safe", "ret_load")]
+            if len(exits) > 64 or exits != sorted((pc, v) for pc, v, _ in b.tagged_returns):
+                b.post = None
+            else:
+                b.tag_exits = tuple(exits)
     b.calls.sort(key=lambda e: e.pc)
     b.instructions = len(seen)
     return b

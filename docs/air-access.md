@@ -387,6 +387,50 @@ also stays open. In `noPointeePermission` the raw pointer field lacks
 a verified origin for the read. The fixture contains three direct
 constructors, six checked calls to them and three covered result stores.
 
+## Carry defined values through optional and error paths
+
+```sh
+./zag check-access tests/join-example --air tests/join-example/air \
+  --record /tmp/choices.json
+```
+
+[The source](../tests/join-example/src/root.zig) contains both fallback
+and early-return forms of `orelse`, plus a `try` call whose caller uses
+`catch`. Use the fixture capture command with `-fstrip` and fresh caches
+in its source directory to regenerate the V7 projection. Nine of thirteen
+bodies pass the conditional checks. Four callees supply tagged results.
+Six calls use those results, including calls in prefixes.
+
+A `tagged` result requires a defined optional or error union at every
+normal return. A named error constant can discharge an error return.
+The checker compares the return operands with a separate enumeration of
+the AIR table. Summaries start empty. A recursive chain cannot assume
+its own result. The caller can inspect the tag and use the active
+payload. This supplies no addresses or pointee permissions.
+
+* For an `arm` in `selections`, the checker matches the tested SSA
+  instruction with the one being unwrapped. A constant class can
+  establish definedness but cannot serve as a unique test identity.
+  The `Arm` proof checks the implication for both possible tag values,
+  accounting for inverted conditions. A `try` supplies an error to its
+  failure arm and a payload only when that arm cannot fall through.
+* For a `join`, the checker enumerates every incoming break to the
+  block and matches each to a defined operand at that branch. Every
+  continuing branch needs a witness. An early return contributes no
+  break. These forward joins stop at loops. The limit for a join or
+  a tagged return summary is 64 incoming edges.
+* For each distinct number of alternatives, a `Select` theorem proves
+  that a selected index in range delivers a value satisfying any
+  predicate established for each supported input. The structural checker
+  supplies the mapping to predecessor ordinals, the defined inputs,
+  reachability and the subject of each dominating test.
+
+In `partial` one branch supplies an undefined operand. In `opaqueLoad`
+the optional pointer has a defined representation and no verified read
+permission. Both bodies stay open. Only `early` has a checked call
+prefix before its unsupported index. The index in `later` precedes both
+calls. No suffix or loop receives credit for a prefix.
+
 ## Both Guillotine library compilations
 
 Use a clean [Guillotine checkout](https://github.com/evmts/guillotine/tree/2cf86f4ffcdb82a450870753c1ccde5cf079e673)

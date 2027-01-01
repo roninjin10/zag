@@ -595,3 +595,37 @@ pub fn copyResult(comptime label: []const u8, comptime id: usize, comptime srcTy
         d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),
     };
 }
+
+// A selected arm determines the tag of the very same SSA value.
+// The sign of is_null/is_err is opposite to is_non_null/is_non_err.
+pub fn tagArm(comptime label: []const u8, comptime id: usize, comptime positive: bool, comptime taken: bool, comptime need: bool) [2]d.Decl {
+    const query = if (positive) d.term("present") else d.term(.{ "Bool.not", "present" });
+    const premise = d.eq(query, if (taken) "true" else "false");
+    const conclusion = d.eq("present", if (need) "true" else "false");
+    const goal = all(.{.{ "present", "Bool" }}, imp(premise, conclusion));
+    const proof = d.seq(.{ d.unfold(label), d.intro(.{"present"}), d.cases("present"), d.each(d.simplify(.{}, null)) });
+    return .{
+        d.define(label, .{}, "Prop", goal),
+        d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),
+    };
+}
+
+// Operands are numbered in the checked predecessor list. If every
+// enumerated predecessor supplies a defined value then an arbitrary
+// in-range choice supplies one, including at a multi-return call.
+pub fn selectValue(comptime label: []const u8, comptime id: usize, comptime count: u64, comptime positions: []const u64) [2]d.Decl {
+    const args = .{ .{ "value", imp("Nat", "Nat") }, .{ "ready", pred } };
+    const valid = .{ "ready", .{ "value", "i" } };
+    const member = .{ "Membership.mem", naturals(positions), "i" };
+    const incoming = all(.{index}, imp(member, valid));
+    const selected = all(.{index}, imp(.{ "LT.lt", "i", count }, valid));
+    const goal = all(args, imp(incoming, selected));
+    const proof = d.seq(.{
+        d.intro(.{ "value", "ready", "supplied", "i", "bound" }),
+        d.exact(.{ "supplied", "i", .{ "List.mem_range.mpr", "bound" } }),
+    });
+    return .{
+        d.define(label, .{}, "Prop", goal),
+        d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),
+    };
+}

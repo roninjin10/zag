@@ -152,6 +152,64 @@ def loan_paths(data):
     return proofs
 
 
+def choice_paths(data):
+    result = {}
+    tagged = uses = selections = 0
+
+    def coverage(expected, incoming, named=False):
+        count = len(expected)
+        require(0 < count <= 64 and len(incoming) == count, "invalid incoming count")
+        ordinal = {tuple(edge): i for i, edge in enumerate(expected)}
+        require(len(ordinal) == count, "repeated predecessor")
+        pcs = set()
+        selected = []
+        for entry in incoming:
+            pc, value = entry[:2]
+            require(type(pc) is int and pc >= 0 and pc not in pcs and type(value) is int and
+                    (value not in (-1, -2) or (value == -1 and named and
+                     isinstance(entry[2], str) and entry[2])), "unproved incoming value")
+            pcs.add(pc)
+            require((pc, value) in ordinal, "wrong predecessor operand")
+            selected.append(ordinal[pc, value])
+        name = f"Select{count}"
+        rule = ("choice", count, sorted(selected))
+        require(result.setdefault(name, rule) == rule, "inconsistent predecessor selection")
+
+    graph = data["records"]
+    for rec in graph.values():
+        if rec.get("result") == "tagged":
+            tagged += 1
+            coverage(rec.get("taggedExits", ()), rec.get("taggedReturns", ()), True)
+        else:
+            require("taggedReturns" not in rec and "taggedExits" not in rec, "unexpected tag returns")
+        body = rec.get("prefix", rec)
+        if "open" in body:
+            continue
+        for pc, dst in body["calls"]:
+            supplied = graph[dst].get("result") == "tagged"
+            require(supplied == (body["instantiations"].get(pc) == "tagged"), "missing tagged result")
+            uses += int(supplied)
+        for entry in body.get("selections", ()):
+            selections += 1
+            if entry[0] == "join":
+                coverage(entry[3], entry[2])
+                continue
+            mode, pc, src, test, tag, taken, variant, need, subject = entry
+            tags = {"optional": {"is_non_null", "is_null"},
+                    "error_union": {"is_non_err", "is_err", "try", "try_cold"}}
+            require(mode == "arm" and tag in tags.get(variant, ()) and
+                    all(type(i) is int and i >= 0 for i in (pc, test)) and
+                    type(subject) is type(src) is int and subject == src and src >= 0 and
+                    type(taken) is type(need) is bool,
+                    "invalid variant arm")
+            positive = tag in {"is_non_null", "is_non_err", "try", "try_cold"}
+            label = f"Arm{int(positive)}Select{int(taken)}For{int(need)}"
+            result[label] = ("arm", (positive, taken), need)
+    require((tagged, uses, selections) == tuple(data.get(key, 0) for key in
+            ("taggedResults", "taggedUses", "selectedValues")), "missing selections or tagged calls")
+    return result
+
+
 def bindings(data):
     """Independently reconstruct each renaming from the checked graph."""
     graph = data["records"]
@@ -245,6 +303,7 @@ def bindings(data):
     result.update(spans)
     result.update(scalar_paths(graph, counts))
     result.update(loan_paths(data))
+    result.update(choice_paths(data))
     require(direct_copies == data.get("directCopies", 0), "missing direct result store")
     require(direct_uses == data.get("directUses", 0), "wrong direct use count")
     direct_results = 0
@@ -474,6 +533,22 @@ def statement(rows):
             args = app(*(app(a, "Nat") for a in ("base", "width", "limit", "count")))
             fits = mk("implies", app("LE.le", end("count"), "limit"), app("LE.le", end(pos), "limit"))
             return mk("all", args, mk("implies", app("LE.le", length, "count"), fits))
+        if kind == "arm":
+            positive, taken = pos
+            test = "present" if positive else app("Bool.not", "present")
+            premise = mk("eq", test, "true" if taken else "false")
+            conclusion = mk("eq", "present", "true" if length else "false")
+            return mk("all", app(app("present", "Bool")), mk("implies", premise, conclusion))
+        if kind == "choice":
+            terms = "List.nil"
+            for n in reversed(length):
+                terms = app("List.cons", n, terms)
+            args = app(app("value", mk("implies", "Nat", "Nat")), app("ready", mk("implies", "Nat", "Prop")))
+            item = app(app("i", "Nat"))
+            valid = app("ready", app("value", "i"))
+            incoming = mk("all", item, mk("implies", app("Membership.mem", terms, "i"), valid))
+            selected = mk("all", item, mk("implies", app("LT.lt", "i", pos), valid))
+            return mk("all", args, mk("implies", incoming, selected))
         if kind == "copy":
             pred = mk("implies", "Nat", "Prop")
             transfer = mk("implies", app("valid", pos), app("valid", length))
@@ -605,6 +680,17 @@ def instantiate(groups):
             if kind == "floor":
                 require(all(type(z) is int and 0 < z < 2**64 for z in (x, n)), "invalid count guard")
                 expr.append(f'guardMinimum("{label}",{i},{x},{n})')
+                continue
+            if kind == "arm":
+                require(len(x) == 2 and all(type(z) is bool for z in (*x, n)), "invalid tag claim")
+                args = ",".join("true" if z else "false" for z in (*x, n))
+                expr.append(f'tagArm("{label}",{i},{args})')
+                continue
+            if kind == "choice":
+                require(type(x) is int and 0 < x <= 64 and 0 < len(n) <= 64 and
+                        all(type(z) is int and 0 <= z < 64 for z in n), "invalid choice claim")
+                positions = "&.{" + ",".join(map(str, n)) + "}"
+                expr.append(f'selectValue("{label}",{i},{x},{positions})')
                 continue
             if kind == "copy":
                 require(all(type(z) is int and 0 <= z < 2**64 for z in (x, n)), "invalid copy type")
