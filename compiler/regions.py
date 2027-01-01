@@ -313,10 +313,13 @@ def zag_term(t):
     return json.dumps(t)
 
 
-def zig_plan(vcs):
+def zig_plan(vcs, *, trace=True):
     program = ['const r = @import("Regions.zig");', 'const d = @import("Derive.zig");']
-    program += ['const t = @import("RegionTrace.zig");',
-                'const trace = blk: { @setEvalBranchQuota(2000000); break :blk t.program(); };']
+    if trace:
+        program += ['const t = @import("RegionTrace.zig");',
+                    'const trace = blk: { @setEvalBranchQuota(2000000); break :blk t.program(); };']
+    else:
+        program += ['const trace = "[[],[]]";']
     names = []
     for i, vc in enumerate(vcs):
         vs = ".{" + ",".join(map(json.dumps, vc.variables)) + "}"
@@ -452,9 +455,9 @@ def validate_trace(model):
             "trace policy changed a required operation or postcondition")
 
 
-def script(vcs, bundle):
+def script(vcs, bundle, *, trace=True):
     (model, claims), plan = bundle
-    require([c[0] for c in claims] == list(TRACE), "missing region trace claim")
+    require([c[0] for c in claims] == (list(TRACE) if trace else []), "missing region trace claim")
     require(len(plan) == len(vcs) > 0, "missing arithmetic claims")
     lower = Lower("program")
     lines, goals = ["import Init", "set_option maxHeartbeats 2000000"], []
@@ -466,6 +469,9 @@ def script(vcs, bundle):
         lines.append(f"theorem Zag.checked{i} : {goal} := by")
         lines.append(f"  unfold {goal}")
         lines.append("  " + lower.proof(proof).replace("\n", "\n  "))
+    if not trace:
+        require(model == [], "unexpected air proof declarations")
+        return "\n".join(lines) + "\n", goals
     validate_trace(model)
     lines += [lower.declaration(decl) for decl in model]
     for key, proof in claims:
@@ -489,7 +495,7 @@ def snapshot(project):
     return files
 
 
-def verify(work, files, vcs, tools, libraries, timeout, zig_pin, lean_pin, sites, *, declarations=None, edges=()):
+def verify(work, files, vcs, tools, libraries, timeout, zig_pin, lean_pin, sites, *, declarations=None, edges=(), trace=True):
     zig, lean = tools("zig"), tools("lean")
 
     def run(argv, label):
@@ -524,15 +530,15 @@ def verify(work, files, vcs, tools, libraries, timeout, zig_pin, lean_pin, sites
     # projects require Zig's parser to locate every attributed caller.
     syntax = region_calls.check(work, files, zig, run, declarations, edges) if files else []
     (work / "Derive.zig").write_bytes(libraries["Derive.zag"])
-    for module in ("Regions", "RegionTrace"):
+    for module in (("Regions", "RegionTrace") if trace else ("Regions",)):
         (work / (module + ".zig")).write_bytes(libraries[module + ".zag"].replace(b'"zag/Derive"', b'"Derive.zig"'))
     (work / "Replay.lean").write_bytes(libraries["Replay.lean"])
-    (work / "claims.zig").write_text(zig_plan(vcs))
+    (work / "claims.zig").write_text(zig_plan(vcs, trace=trace))
     proof = ""
     run([zig, "build-obj", "claims.zig", "-OReleaseFast", "-fllvm", "-fstrip"],
         "Zag region proof construction failed")
     plan = plan_section((work / "claims.o").read_bytes())
-    proof, goals = script(vcs, plan)
+    proof, goals = script(vcs, plan, trace=trace)
     (work / "Proof.lean").write_text(proof)
     run([lean, "-j2", "-DwarningAsError=true", "-o", "Proof.olean", "Proof.lean"],
         "region proof not established")

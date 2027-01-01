@@ -1,0 +1,32 @@
+//! Construct structured AIR unit contracts in Zag comptime.
+//! The driver validates every field against its resolved Zig signature.
+const std = @import("std");
+const Str = []const u8;
+
+fn quoted(comptime s: Str) Str {
+    for (s) |c| if (c < 32 or c == '"' or c == '\\')
+        @compileError("unsupported contract token");
+    return "\"" ++ s ++ "\"";
+}
+
+fn encode(comptime v: anytype) Str {
+    return switch (@typeInfo(@TypeOf(v))) {
+        .comptime_int, .int => std.fmt.comptimePrint("{d}", .{v}),
+        .pointer => quoted(v),
+        .@"struct" => |s| blk: {
+            var out: Str = if (s.is_tuple) "[" else "{";
+            inline for (s.field_names, 0..) |f, i| {
+                const label = if (s.is_tuple) "" else quoted(f) ++ ":";
+                out = out ++ (if (i == 0) "" else ",") ++ label ++ encode(@field(v, f));
+            }
+            break :blk out ++ (if (s.is_tuple) "]" else "}");
+        },
+        else => @compileError("expected a contract record, tuple, string or number"),
+    };
+}
+
+const plan = blk: {
+    @setEvalBranchQuota(2000000);
+    break :blk encode(@import("policy.zig").units);
+};
+export const zag_plan: [plan.len]u8 linksection("__DATA,__zag") = plan[0..plan.len].*;

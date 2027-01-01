@@ -1,0 +1,120 @@
+# Interprocedural verification over resolved Zig AIR
+
+`zag check-air` checks caller contracts, memory accesses, declared writes and
+loop invariants over direct calls after semantic analysis. The policy lives
+outside the program. No Zig source annotations or replacement functions are
+required. This is a conditional result for selected compilation units.
+
+## Reproduce the Guillotine run
+
+Use the [pinned Apple Silicon toolchain](install.md) in a source checkout of
+Zag. The Zig release on PATH builds the policy and proofs. A second compiler
+built from the same Zig version with the Zean export patch emits resolved AIR.
+Use a fresh directory for the compiler build. The command requires the LLVM
+and LLD versions in [tools/build-air](../tools/build-air).
+
+```sh
+mkdir -p .zag
+tools/build-air .zag/zig-air
+export ZAG_AIR_ZIG="$PWD/.zag/zig-air/install/bin/zig"
+export GUILLOTINE=/path/to/guillotine
+./zag check-air "$GUILLOTINE" --policy examples/guillotine/Air.zag --callers --record air.json
+./zag check-air "$GUILLOTINE" --policy examples/guillotine/Air.zag --against air.json
+```
+
+The [policy](../examples/guillotine/Air.zag) selects every export of the nine
+[upstream verification units](https://github.com/evmts/guillotine/tree/2cf86f4ffcdb82a450870753c1ccde5cf079e673/verify/zean).
+It stages each file and its listed imports together by basename in a fresh
+directory. The contents are unchanged. This builds the upstream verification
+units with their own import layout. Production shared libraries, alternate
+builds, host code and other entry points have separate coverage obligations.
+
+Each of the 55 exports is an independent entry. The graph contains 81 bodies,
+72 direct call sites and 16 loops. For example, the run loop calls the
+interpreter step, which dispatches memory operations, which call growth and
+copy helpers. A successful growth of nonzero size must put the requested end
+within the new memory length. The caller can use that result only after
+establishing the callee's entry facts.
+
+`--json` includes every goal, its use sites and root signatures. An AIR site
+uses an instruction index within a resolved function. The JSON field
+`sites[].line` is that index, not a Zig source line. Sites on multiple paths
+can share one universally quantified theorem. Receipts bind source hashes,
+resolved bodies, policy, goals and the replayed theory. `--against` recaptures
+and replays before comparing the receipt. `--plan` performs capture and
+generates goals only. `--require-complete` rejects this conditional scope.
+
+## Check another program
+
+Suppose an existing `source.zig` contains the following functions.
+
+```zig
+noinline fn pick(buf: [*]const u8, index: usize) u8 {
+    return buf[index];
+}
+export fn last(buf: [*]const u8, n: usize) u8 {
+    if (n == 0) return 0;
+    return pick(buf, n - 1);
+}
+```
+
+Write `Checks.zag` separately and run `./zag check-air /path/to/source-directory --policy Checks.zag`.
+
+```zig
+pub const units = .{.{
+    .file = "source.zig",
+    .imports = .{},
+    .exports = .{"last"},
+    .contracts = .{
+        .@"source.pick" = .{ .requires = .{"p1 < n0"} },
+        .@"source.last" = .{ .sizes = .{ .@"0" = "p1" } },
+    },
+}};
+```
+
+The body of `pick` needs an index strictly below the available length.
+At the call in `last`, the remaining path has `n != 0`. Substitution produces
+the goal `n - 1 < n`. Strengthening the callee requirement to
+`p1 + 1 < n0` makes this caller fail. The [integration test](../tests/air_contracts.py)
+exercises both outcomes using a separate two-function program.
+
+Contracts are Zag comptime records. Expressions use unsigned natural numbers,
+truncated subtraction, multiplication or floor division by constants, and
+comparisons. Signed scalar parameters are represented by their unsigned bit patterns.
+Indices start at zero.
+
+| Field | Meaning |
+| --- | --- |
+| `sizes` | Required extent in elements for each many-pointer argument. Scalar parameter i is `pi`. By default a many pointer has an independent extent `ni`, a slice carries its length and a single pointer has extent one. |
+| `track`, `slots`, `writes` | Track a fixed-size scalar array by argument index. `ri` is the incoming value of slot i and `oi` its current or outgoing value. Only the listed slots can change. Ordinary buffers have no tracked contents. |
+| `requires`, `either` | Every required comparison and at least one alternative if alternatives are present. Assumed for an external root, proved at each internal call. |
+| `ensures`, `when` | Unconditional exit facts and pairs of guard and conclusion lists. `result` denotes the scalar return. Every normal return has to establish these facts. |
+| `loops` | Contracts keyed by AIR loop index. `locals` lists scalar stack cells that may change, defaulting to all initialized scalar cells. `writes` lists changing tracked slots. Each `invariant` over cells `li`, slot values and inputs must hold at entry and every backedge. |
+
+## What a successful replay means
+
+The driver checks the target, record identities, source hashes, scopes,
+operand types, direct-call signatures and structured transfers. It visits
+callees before callers. It preserves facts about unchanged locations and
+replaces modified ones with arbitrary values constrained by checked contracts.
+Local cells must be initialized before a load. Unsupported graph shapes, missing
+bodies, indirect calls, recursion, escaping pointers, unmodeled effects or an
+unproved goal fail the run. Scalar operations can lose precision when their
+results are abstracted to arbitrary typed values.
+
+The trusted front end generates arithmetic implications. [Regions.zag](../lib/Regions.zag)
+constructs proofs at comptime. The driver matches every generated statement
+to the requested implication before Lean checks the theory and replays every
+goal. The kernel checks these implications. The mapping from AIR to implications,
+the compiler and the exporter remain trusted.
+
+External callers must establish the entry formulas. Supplied regions must be
+live, aligned, initialized and accessible for the entire declared extent.
+Each mutable argument must be writable and disjoint from every other argument,
+with no concurrent interference on any region. Stack storage must be sufficient
+and every one-past address must be representable. Scalar operations must have defined Zig
+semantics. The export does not retain every source validity condition.
+The run does not prove allocator or host correctness, full Zig semantics,
+termination, or the safety of the production application. See also the
+[complementary source checks](regions.md) for other production code and
+initialized-prefix obligations.

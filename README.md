@@ -45,6 +45,12 @@ It also checks [caller requirements](docs/caller-regions.md) at selected real ca
 Open `regions.html` offline to search by function, inspect Zig source lines
 and compare each path with the proof goals. Coverage is partial. Add `--require-complete` to reject it in CI.
 
+For resolved interprocedural checks, [check-air](docs/air.md) compiles
+Guillotine’s nine upstream verification units unchanged. It checks the
+direct caller contracts and loop invariants in [Air.zag](examples/guillotine/Air.zag)
+against Zig AIR. This requires the patched Zig compiler and leaves entry
+contracts to the external callers.
+
 Try a [plain Zig function](examples/safe/bytes.zig) that takes a byte
 slice. `./zag run --safe examples/safe/bytes.zig --text abc` prints `294`.
 

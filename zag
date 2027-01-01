@@ -358,6 +358,17 @@ def main():
         epilog="Start with 'zag doctor' and 'zag init counter'. Run 'zag COMMAND --help' for details.")
     parser.add_argument("--version", action="store_true", help="show revision and toolchain pins")
     sub = parser.add_subparsers(dest="command", required=True)
+    air = sub.add_parser("check-air", help="verify direct calls and memory accesses in resolved Zig AIR")
+    air.add_argument("checkout", type=Path, help="root containing the unchanged Zig sources")
+    air.add_argument("--policy", type=Path, required=True, help="Zag comptime entry points and contracts")
+    air.add_argument("--zig-air", default=os.getenv("ZAG_AIR_ZIG", "zig"), help="compiler from tools/build-air")
+    air.add_argument("--plan", action="store_true", help="capture and report without proving")
+    air.add_argument("--json", action="store_true", help="include roots, contracts and proof sites")
+    air.add_argument("--callers", action="store_true", help="list resolved call sites")
+    air.add_argument("--require-complete", action="store_true", help="reject conditional results")
+    air.add_argument("--record", type=Path, help="create a fresh receipt after replay")
+    air.add_argument("--against", type=Path, help="require an identical receipt after replay")
+    air.add_argument("--timeout", type=float, default=240, help="seconds per compiler or prover invocation")
     regions = sub.add_parser("check-regions", help="prove memory-region obligations in an existing Guillotine checkout")
     regions.add_argument("checkout", type=Path, help="root of the unchanged Guillotine source tree")
     regions.add_argument("--plan", action="store_true", help="show coverage without running a prover")
@@ -414,6 +425,9 @@ def main():
             p.add_argument("--against", type=Path, help="require a matching receipt and recheck")
             p.add_argument("--timeout", type=float, default=90, help="seconds per proof phase")
     opts = parser.parse_args()
+    if opts.command == "check-air":
+        from compiler import air_check
+        return air_check.run(opts, ROOT, FLAGS, ZIG, LEAN, tool, publish)
     if opts.command == "check-regions":
         from compiler import regions
         return regions.run(opts, ROOT, ZIG, LEAN, tool, publish)
@@ -525,7 +539,7 @@ def main():
 
 
 def fail(message, status="failed"):
-    if "--json" in sys.argv and len(sys.argv) > 1 and sys.argv[1] in ("build", "check", "check-regions"):
+    if "--json" in sys.argv and len(sys.argv) > 1 and sys.argv[1] in ("build", "check", "check-regions", "check-air"):
         print(json.dumps({"status": status, "error": str(message)}))
     else:
         print(f"zag: {message}", file=sys.stderr)

@@ -1,0 +1,428 @@
+"""Modular safety conditions for resolved, structured Zig AIR.
+
+Scalar expressions are exact on defined executions or replaced by arbitrary
+values of their type. No aliasing between distinct mutable root regions.
+A summary is usable only after visiting every return and loop backedge of
+its definition. All resulting implications are mandatory in a single replay.
+"""
+import ast
+from dataclasses import dataclass, replace
+from itertools import count
+import re
+
+from .air_graph import _signature, _type
+from .capture import require, Unsupported
+from .regions import Obligation, comparison, term, variables
+
+CMP = dict(cmp_eq="==", cmp_neq="!=", cmp_lt="<", cmp_lte="<=", cmp_gt=">", cmp_gte=">=")
+NEG = {"==": "!=", "!=": "==", "<": ">=", ">=": "<", ">": "<=", "<=": ">"}
+MAX = 2**64 - 1
+
+
+def bits(t):
+    return 1 if t == "bool" else int(t[1:])
+
+
+def subst(expr, env, predicate=True):
+    require(isinstance(expr, str) and re.fullmatch(r"[a-z0-9_ +*/()=!<>-]+", expr),
+            "expected an ASCII arithmetic formula")
+    parsed = comparison(expr) if predicate else term(ast.parse(expr, mode="eval").body)
+    require(variables(parsed) <= env.keys(), f"unbound contract variable in {expr}")
+    return re.sub(r"\b[a-z][a-z_0-9]*\b", lambda m: "(" + env[m[0]] + ")", expr)
+
+
+@dataclass(frozen=True)
+class Ptr:
+    origin: int
+    offset: str = "0"
+    local: bool = False
+    length: str | None = None
+
+
+@dataclass
+class State:
+    facts: tuple
+    values: dict
+    cells: dict
+    slots: dict
+
+    def fork(self, *facts):
+        return State(self.facts + facts, self.values.copy(), self.cells.copy(), self.slots.copy())
+
+
+@dataclass(frozen=True)
+class Predicate:
+    yes: str
+    no: str
+
+
+def branch(v):
+    return v if isinstance(v, Predicate) else Predicate(f"{v} != 0", f"{v} == 0")
+
+
+def plus(a, b):
+    if a.isdecimal() and b.isdecimal():
+        return str(int(a) + int(b))
+    return b if a == "0" else a if b == "0" else f"({a} + {b})"
+
+
+class Contract:
+    def __init__(self, rec, spec):
+        self.params, self.ret = _signature(rec)
+        require(not isinstance(self.ret, tuple), "pointer escape is unsupported")
+        require(isinstance(spec, dict) and not spec.keys() - {
+            "track", "slots", "writes", "requires", "either", "ensures", "when", "sizes", "loops"},
+            "unknown AIR contract field")
+        self.track = spec.get("track")
+        n = spec.get("slots", 0)
+        self.slots = range(n)
+        self.writes = spec.get("writes", [])
+        self.requires = spec.get("requires", [])
+        self.either = spec.get("either", [])
+        self.ensures = spec.get("ensures", [])
+        self.when = spec.get("when", [])
+        self.loops = spec.get("loops", {})
+        require(type(n) is int and 0 <= n <= 256 and
+                (self.track is None if not n else type(self.track) is int and
+                 0 <= self.track < len(self.params) and isinstance(self.params[self.track], tuple)
+                 and self.params[self.track][0] == "many"), "invalid tracked region")
+        require(all(isinstance(a, list) for a in (self.writes, self.requires, self.either,
+                self.ensures, self.when)) and all(type(i) is int and i in self.slots for i in self.writes)
+                and len(set(self.writes)) == len(self.writes), "invalid contract or writes")
+        require(not self.either or (len(self.either) >= 2 and all(isinstance(x, str) for x in self.either)),
+                "either must be a disjunction of comparisons")
+        require(all(isinstance(a, list) and len(a) == 2 and isinstance(a[0], list)
+                    and a[0] and isinstance(a[1], list) and a[1] for a in self.when), "invalid conditional postcondition")
+        require(isinstance(self.loops, dict) and self.loops.keys() <= {
+            str(i["index"]) for i in rec["instructions"] if i["tag"] == "loop" and i["payloadVisited"]
+        }, "unmatched loop spec")
+        sizes = spec.get("sizes", {})
+        self.sizes = {}
+        self.names = {f"r{j}" for j in self.slots}
+        for i, t in enumerate(self.params):
+            if isinstance(t, tuple):
+                require(isinstance(t[2], str), "nested pointer parameter")
+                if t[0] == "one":
+                    self.sizes[i] = "1"
+                elif i == self.track:
+                    self.sizes[i] = str(n)
+                else:
+                    self.sizes[i] = sizes.get(str(i), f"n{i}")
+                    if str(i) not in sizes:
+                        self.names.add(f"n{i}")
+            else:
+                self.names.add(f"p{i}")
+        require(isinstance(sizes, dict) and all(str(i) not in sizes or
+                (i != self.track and self.params[i][0] == "many") for i in self.sizes)
+                and sizes.keys() <= set(map(str, self.sizes)), "invalid region size binding")
+
+
+class Proof:
+    def __init__(self):
+        self.goals = {}
+        self.sites = []
+        self.serial = count()
+        self.contracts = {}
+        self.calls = {}
+        self.loops = {}
+        self.budget = 250000
+
+    def graph(self, records, contracts):
+        require(isinstance(contracts, dict) and contracts.keys() <= records.keys(),
+                "unused AIR contract")
+        self.contracts = {}
+        for name, r in records.items():
+            self.name, self.idx, self.rec = name, 0, r
+            try:
+                self.c = Contract(r, contracts.get(name, {}))
+                self.verify()
+                self.contracts[name] = self.c
+            except (KeyError, ValueError, TypeError, IndexError, SyntaxError, AttributeError) as e:
+                raise Unsupported(f"{name} AIR %{self.idx}: {e}") from e
+
+    def need(self, s, label, goal, *extra):
+        facts = s.facts + extra
+        vc = Obligation.make(facts, goal)
+        idx = self.goals.setdefault(vc, len(self.goals))
+        self.sites.append(dict(file=self.rec["sourceFile"], method=self.name, line=self.idx,
+                               kind=label, goal=goal, goals=[idx]))
+        return idx
+
+    def fresh(self, s, t):
+        v = f"x{next(self.serial)}"
+        s.facts += (f"{v} <= {2**bits(t)-1}",)
+        return v
+
+    def verify(self):
+        c = self.c
+        env = self.entry = {k: k for k in sorted(c.names)}
+        self.sizes = {i: subst(v, env, False) for i, v in c.sizes.items()}
+        self.args = {}
+        s = State((), {}, {}, {i: f"r{i}" for i in c.slots})
+        for i, t in enumerate(c.params):
+            if isinstance(t, tuple):
+                cap = self.sizes[i]
+                self.args[i] = Ptr(i, length=cap if t[0] == "slice" else None)
+                s.facts += (f"({cap}) * {bits(t[2])//8} <= {MAX}",)
+            else:
+                self.args[i] = f"p{i}"
+                s.facts += (f"p{i} <= {2**bits(t)-1}",)
+        for i in c.slots:
+            s.facts += (f"r{i} <= {2**bits(c.params[c.track][2])-1}",)
+        s.facts += tuple(subst(f, env) for f in c.requires)
+        paths = [s.fork(subst(f, env)) for f in c.either] if c.either else [s]
+        for target, val, path, idx in self.body(paths, self.rec["body"]):
+            self.idx = idx
+            require(target == "ret", "unresolved control transfer")
+            out = {**env, **{f"o{i}": v for i, v in path.slots.items()}}
+            if val is not None:
+                out["result"] = self.scalar(path, val)
+            for formula in c.ensures:
+                self.need(path, "return", subst(formula, out))
+            for guards, goals in c.when:
+                for goal in goals:
+                    self.need(path, "conditional return", subst(goal, out), *(subst(g, out) for g in guards))
+
+    def scalar(self, s, val):
+        if isinstance(val, Predicate):
+            return self.fresh(s, "bool")
+        require(isinstance(val, str), "expected scalar")
+        return val
+
+    def value(self, s, ref):
+        if ref["kind"] == "unit":
+            return None
+        if ref["kind"] == "constant":
+            return str(ref["value"] % (2**bits(_type(ref["type"]))))
+        return s.values[ref["index"]]
+
+    def address(self, s, p, label, count="1"):
+        i = p.origin
+        require(not p.local, "cannot index local storage")
+        self.need(s, label + f" p{i}", f"{p.offset} + ({count}) <= ({self.sizes[i]})")
+
+    def access(self, s, p, t, writing=False, value=None):
+        if p.local:
+            if writing:
+                s.cells[p.origin] = value
+                return
+            require(p.origin in s.cells, "local load without initialization")
+            return s.cells[p.origin]
+        self.address(s, p, "write" if writing else "read")
+        if p.origin == self.c.track:
+            require(p.offset.isdecimal() and int(p.offset) in self.c.slots, "dynamic tracked index")
+            k = int(p.offset)
+            if writing:
+                require(k in self.c.writes, f"undeclared effect on slot {k}")
+                s.slots[k] = self.scalar(s, value)
+            else:
+                return s.slots[k]
+        elif not writing:
+            return self.fresh(s, t)
+
+
+    def call(self, s, ins):
+        name = ins["callee"]["identity"]["name"]
+        c = self.contracts[name]
+        args = [self.value(s, v) for v in ins["arguments"]]
+        env, owners = {}, {}
+        first = len(self.sites)
+        for i, (arg, ty) in enumerate(zip(args, c.params, strict=True)):
+            if isinstance(arg, Ptr):
+                require(not arg.local, "local address passed to call")
+                j = arg.origin
+                require(j not in owners or (owners[j] and ty[1]), "aliased mutable arguments")
+                owners[j] = ty[1]
+                if i == c.track:
+                    require(j == self.c.track and arg.offset == "0" and
+                            len(c.slots) <= len(self.c.slots) and set(c.writes) <= set(self.c.writes),
+                            "unmatched tracked argument or effect")
+                    env.update({f"r{k}": s.slots[k] for k in c.slots})
+                elif j == self.c.track:
+                    require(ty[1], "untracked write through call")
+                if f"n{i}" in c.names:
+                    env[f"n{i}"] = arg.length or f"(({self.sizes[j]}) - {arg.offset})"
+            else:
+                env[f"p{i}"] = self.scalar(s, arg)
+        for i, size in c.sizes.items():
+            self.address(s, args[i], f"requires {name} capacity {i}", subst(size, env, False))
+        for goal in c.requires:
+            self.need(s, f"requires {name}", subst(goal, env))
+        if c.either:
+            self.need(s, f"requires {name} alternative", subst(c.either[-1], env),
+                      *(negate(subst(f, env)) for f in c.either[:-1]))
+        for i, t in enumerate(c.params):
+            if not isinstance(t, tuple):
+                self.need(s, f"requires {name} argument {i}", f"{env[f'p{i}']} < {2**bits(t)}")
+        key = (self.name, self.idx, name)
+        self.calls.setdefault(key, set()).update(x["goals"][0] for x in self.sites[first:])
+        # No post-state symbols or hypotheses exist until all input obligations
+        # above have been emitted. Keep only the explicitly framed cells.
+        for k in c.writes:
+            s.slots[k] = self.fresh(s, c.params[c.track][2])
+        env.update({f"o{k}": s.slots[k] for k in c.slots})
+        if c.ret != "void":
+            env["result"] = self.fresh(s, c.ret)
+        s.facts += tuple(subst(g, env) for g in c.ensures)
+        paths = [s]
+        for guards, conclusions in c.when:
+            xs = []
+            for path in paths:
+                for guard in guards:
+                    f = subst(guard, env)
+                    xs.append(path.fork(negate(f)))
+                    path = path.fork(f)
+                xs.append(path.fork(*(subst(g, env) for g in conclusions)))
+            paths = xs
+        return [(p, env.get("result")) for p in paths]
+
+    def loop(self, s, ins):
+        k = self.idx
+        spec = self.c.loops.get(str(k), {})
+        require(isinstance(spec, dict) and spec.keys() <= {"locals", "writes", "invariant"},
+                "invalid loop contract")
+        touched = spec.get("locals", [j for j, v in s.cells.items() if not isinstance(v, Ptr)])
+        writes = spec.get("writes", [])
+        invariants = spec.get("invariant", [])
+        require(isinstance(invariants, list) and all(type(j) is int and j in s.cells and
+                not isinstance(s.cells[j], Ptr) for j in touched) and
+                all(type(j) is int and j in self.c.writes for j in writes), "invalid loop frame")
+
+        def predicates(path):
+            env = {**self.entry, **{f"o{j}": v for j, v in path.slots.items()},
+                   **{f"l{j}": v for j, v in path.cells.items() if isinstance(v, str)}}
+            return [subst(g, env) for g in invariants]
+
+        for pred in predicates(s):
+            self.need(s, "loop entry", pred)
+        head = s.fork()
+        for j in touched:
+            head.cells[j] = self.fresh(head, _type(self.rec["instructions"][j]["type"])[2])
+        for j in writes:
+            head.slots[j] = self.fresh(head, self.c.params[self.c.track][2])
+        head.facts += tuple(predicates(head))
+        counts = self.loops.setdefault((self.name, k), [0, 0])
+        counts[0] += 1
+        for target, val, p, idx in self.body([head], ins["body"]):
+            if target != k:
+                yield target, val, p, idx
+                continue
+            counts[1] += 1
+            self.idx = idx
+            for j in s.cells.keys() - set(touched):
+                require(p.cells[j] == s.cells[j], f"loop %{k} changed framed local {j}")
+            for j in s.slots.keys() - set(writes):
+                require(p.slots[j] == s.slots[j], f"loop %{k} changed framed register {j}")
+            for pred in predicates(p):
+                self.need(p, f"loop %{k} preservation", pred)
+
+    def body(self, paths, body):
+        for idx in body:
+            i = self.rec["instructions"][idx]
+            tag = i["tag"]
+            more = []
+            for s in paths:
+                self.idx = idx
+                self.budget -= 1
+                require(self.budget >= 0, "AIR symbolic execution path limit")
+                if tag in ("br", "repeat", "ret"):
+                    val = self.value(s, i["operand"]) if tag != "repeat" else None
+                    yield i.get("target", "ret"), val, s, idx
+                elif tag == "block":
+                    for target, val, p, end in self.body([s], i["body"]):
+                        if target == idx:
+                            p.values[idx] = val
+                            more.append(p)
+                        else:
+                            yield target, val, p, end
+                elif tag == "loop":
+                    yield from self.loop(s, i)
+                elif tag == "cond_br":
+                    value = self.value(s, i["condition"])
+                    test = branch(value)
+                    if value != "0":
+                        yield from self.body([s.fork(test.yes)], i["thenBody"])
+                    if value != "1":
+                        yield from self.body([s.fork(test.no)], i["elseBody"])
+                elif tag == "switch_br":
+                    x = self.value(s, i["operand"])
+                    for case in i["cases"]:
+                        for lo, hi in case["ranges"]:
+                            a, b = lo["value"], hi["value"]
+                            require(a >= 0 and b >= 0, "negative switch range")
+                            cond = [f"{x} == {a}"] if a == b else [f"{x} >= {a}", f"{x} <= {b}"]
+                            yield from self.body([s.fork(*cond)], case["body"])
+                    # Weakening. Even inputs matched above must be safe here.
+                    yield from self.body([s.fork()], i["elseBody"])
+                elif tag == "call":
+                    for p, v in self.call(s, i):
+                        p.values[idx] = v
+                        more.append(p)
+                else:
+                    s.values[idx] = self.eval(s, i)
+                    more.append(s)
+            paths = more
+        require(not paths, "control fell through AIR body")
+
+    def eval(self, s, i):
+        tag, t = i["tag"], _type(i["type"])
+        if tag == "arg":
+            return self.args[i["zirParameterIndex"]]
+        if tag == "alloc":
+            s.cells.pop(i["index"], None)
+            return Ptr(i["index"], local=True)
+        if "operand" in i:
+            a = self.value(s, i["operand"])
+            if tag == "load":
+                return self.access(s, a, t)
+            if tag in ("ptr_cast", "bit_cast", "int_cast"):
+                return a
+            if tag == "slice_len":
+                return a.length
+            if tag == "not":
+                p = branch(a)
+                return Predicate(p.no, p.yes)
+            raise Unsupported(f"unmodeled unary {tag}")
+        a, b = (self.value(s, i[k]) for k in ("lhs", "rhs"))
+        if tag == "store":
+            return self.access(s, a, t, True, b)
+        if tag == "slice":
+            self.address(s, a, "slice", b)
+            return replace(a, length=b)
+        if tag in ("ptr_add", "ptr_elem_ptr", "slice_elem_val"):
+            p = replace(a, offset=plus(a.offset, b))
+            if tag == "slice_elem_val":
+                self.need(s, "slice index", f"{b} < {a.length}")
+                return self.access(s, p, t)
+            self.address(s, p, "address", "0" if tag == "ptr_add" else "1")
+            return p
+        if tag in CMP:
+            ref = i["lhs"]
+            operand = ref.get("type") or self.rec["instructions"][ref["index"]]["type"]
+            if operand.get("signedness") == "signed" and tag not in ("cmp_eq", "cmp_neq"):
+                return self.fresh(s, "bool")
+            op = CMP[tag]
+            return Predicate(f"{a} {op} {b}", f"{a} {NEG[op]} {b}")
+        if tag == "add":
+            return plus(a, b)
+        if tag == "sub":
+            if a.isdecimal() and b.isdecimal():
+                return str(max(0, int(a) - int(b)))
+            return f"({a} - {b})"
+        if tag == "mul" and (a.isdecimal() or b.isdecimal()):
+            return f"({a} * {b})"
+        if tag in ("shr", "div_trunc") and b.isdecimal():
+            d = int(b) if tag == "div_trunc" else 1 << int(b)
+            if d > 0:
+                return str(int(a) // d) if a.isdecimal() else f"({a} // {d})"
+        if tag == "bit_and" and b.isdecimal():
+            unit = (1 << bits(t)) - int(b)
+            if unit > 0 and unit & (unit - 1) == 0:
+                return f"(({a} // {unit}) * {unit})"
+        require(tag in ("add_wrap", "mul_wrap", "sub_wrap", "min", "mul", "shr", "shl",
+                        "bit_and", "bit_or", "xor", "div_trunc"), f"unmodeled AIR {tag}")
+        return self.fresh(s, t)
+
+
+def negate(expr):
+    return re.sub(r"==|!=|>=|<=|>|<", lambda m: NEG[m[0]], expr, count=1)

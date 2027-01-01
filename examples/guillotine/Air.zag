@@ -1,0 +1,103 @@
+//! All nine upstream verification roots. Names are resolved Zig identities.
+//! Each entry has disjoint, aligned, live, initialized storage for its extent.
+const core = .{
+    "src/core/verified_evm.zig", "src/core/verified_evm_mem.zig",
+    "src/core/verified_evm_ops.zig", "src/core/verified_ops.zig",
+};
+
+fn unit(comptime root: []const u8, comptime exports: anytype, comptime contracts: anytype) @TypeOf(.{
+    .file = "verify/zean/" ++ root ++ ".zig", .imports = core, .exports = exports, .contracts = contracts,
+}) {
+    return .{ .file = "verify/zean/" ++ root ++ ".zig", .imports = core, .exports = exports, .contracts = contracts };
+}
+
+const mutable = .{ 0, 1, 2, 3, 8, 9 };
+const pre = .{ "r1 <= 1024", "r3 <= r4", "r4 <= 16777215", "r5 <= 16777215",
+    "r6 <= 4294967295", "r7 <= 4294967295" };
+const post = .{ "o1 <= 1024", "o3 <= r4" };
+const frameSizes = .{ .@"1" = "1024", .@"2" = "r4", .@"3" = "r5", .@"4" = "r5", .@"5" = "r6", .@"6" = "r7" };
+const frame = .{ .track = 0, .slots = 10, .writes = mutable, .requires = pre, .ensures = post, .sizes = frameSizes };
+const arithmetic = .{ .track = 1, .slots = 10, .writes = mutable, .requires = pre, .ensures = post, .sizes = .{ .@"2" = "1024" } };
+
+const interpreter = .{
+    .@"evm_step.evm_step" = frame,
+    .@"evm_step.evm_run" = frame,
+    .@"verified_evm.evmStep" = frame,
+    .@"verified_evm.evmRun" = .{
+        .track = 0, .slots = 10, .writes = mutable, .requires = pre, .ensures = post, .sizes = frameSizes,
+        .loops = .{ .@"8" = .{ .writes = mutable, .invariant = post } },
+    },
+    .@"verified_evm.opExpByteLen" = .{ .ensures = .{"result <= 32"} },
+    .@"verified_evm.stepArithBasic" = arithmetic,
+    .@"verified_evm.stepArithExt" = arithmetic,
+    .@"verified_evm.stepCmpBitwise" = arithmetic,
+    .@"verified_evm.stepControlFlow" = .{
+        .track = 1, .slots = 10, .writes = mutable, .requires = pre, .ensures = post,
+        .sizes = .{ .@"2" = "1024", .@"3" = "r5" },
+    },
+    .@"verified_evm.stepStack" = .{
+        .track = 1, .slots = 10, .writes = mutable, .ensures = post,
+        .requires = pre ++ .{ "p0 <= 159", "r0 < r5" }, .either = .{ "p0 == 80", "p0 >= 95" },
+        .sizes = .{ .@"2" = "1024", .@"3" = "r5" },
+    },
+    .@"verified_evm_mem.stepMcopy" = .{
+        .track = 0, .slots = 10, .writes = mutable, .requires = pre, .ensures = post,
+        .sizes = .{ .@"1" = "1024", .@"2" = "r4" },
+    },
+    .@"verified_evm_mem.stepMemory" = .{
+        .track = 1, .slots = 10, .writes = mutable, .requires = pre, .ensures = post,
+        .sizes = .{ .@"2" = "1024", .@"3" = "r4" },
+    },
+    .@"verified_evm_mem.stepDataOps" = .{
+        .track = 1, .slots = 10, .writes = mutable, .requires = pre, .ensures = post,
+        .sizes = .{ .@"2" = "1024", .@"3" = "r4", .@"4" = "r5", .@"5" = "r6", .@"6" = "r7" },
+    },
+    .@"verified_evm_mem.chargeGas" = .{ .track = 0, .slots = 10, .writes = .{2} },
+    .@"verified_evm_mem.haltError" = .{ .track = 0, .slots = 10, .writes = .{2}, .ensures = .{"result == p1"} },
+    .@"verified_evm_mem.chargeGasAndGrowMem" = .{
+        .track = 0, .slots = 10, .writes = .{ 2, 3 }, .requires = pre, .ensures = post,
+        .sizes = .{ .@"1" = "r4" },
+        .when = .{.{ .{ "result == 0", "p4 != 0" }, .{"p3 + p4 <= o3"} }},
+        .loops = .{ .@"125" = .{ .locals = .{119} } },
+    },
+    .@"verified_evm_mem.loadBeWord" = .{ .sizes = .{ .@"0" = "p1" }, .requires = .{"p3 <= 32"} },
+    .@"verified_evm_mem.storeBeWord" = .{ .requires = .{"p1 + 32 <= n0"} },
+    .@"verified_evm_mem.memmoveBytes" = .{
+        .requires = .{ "p1 + p3 <= n0", "p2 + p3 <= n0" },
+        .loops = .{ .@"51" = .{ .invariant = .{"l48 <= p3"} } },
+    },
+    .@"verified_evm_mem.copyFromBufZeroPadded" = .{
+        .sizes = .{ .@"2" = "p3" }, .requires = .{"p1 + p5 <= n0"},
+    },
+};
+
+pub const units = .{
+    unit("evm_step", .{ "evm_step", "evm_run" }, interpreter),
+    unit("memory_copy", .{"copy_evm_bytes"}, .{
+        .@"memory_copy.copy_evm_bytes" = .{ .sizes = .{ .@"0" = "p2", .@"1" = "p2" } },
+    }),
+    unit("bytecode_jumpdest", .{"is_valid_jumpdest_bytes"}, .{
+        .@"bytecode_jumpdest.is_valid_jumpdest_bytes" = .{ .sizes = .{ .@"0" = "p1" } },
+    }),
+    unit("jump_bsearch", .{"bsearch_jump_table_u32"}, .{
+        .@"jump_bsearch.bsearch_jump_table_u32" = .{
+            .sizes = .{ .@"0" = "p1" }, .loops = .{ .@"12" = .{ .invariant = .{"l9 <= p1"} } },
+        },
+    }),
+    unit("evm_loop_ops", .{ "evm_exp", "evm_mulmod", "mark_jump_dests" }, .{
+        .@"evm_loop_ops.mark_jump_dests" = .{ .sizes = .{ .@"0" = "p1", .@"2" = "p1" } },
+    }),
+    unit("stack_ops", .{ "stack_push_add_top", "stack_push_and_top", "stack_push_mul_top",
+        "stack_push_sub_top", "stack_push_xor_top", "stack_swap1_top" }, .{
+        .@"stack_ops.stack_swap1_top" = .{ .sizes = .{ .@"0" = "2" } },
+    }),
+    unit("scalar_ops", .{ "align_up_32", "block_stack_guard_fast", "block_stack_guard_ref",
+        "memory_gas_cost", "memory_word_count_fast" }, .{}),
+    unit("word256_ops", .{ "abs_two_comp", "byte_ref", "check_memory_bounds_byte1_fast",
+        "check_memory_bounds_fast", "check_memory_bounds_word32_fast", "dense_jump_bounds_fast",
+        "dense_jump_bounds_u16_ref", "dense_jump_bounds_u32_ref", "sdiv_sign_apply", "smod_sign_apply" }, .{}),
+    unit("evm_word_ops", .{ "evm_add", "evm_addmod", "evm_and", "evm_byte", "evm_clz", "evm_div",
+        "evm_eq", "evm_exp_byte_len", "evm_gt", "evm_iszero", "evm_lt", "evm_memory_expansion_cost",
+        "evm_mod", "evm_mul", "evm_not", "evm_or", "evm_sar", "evm_sdiv", "evm_sgt", "evm_shl",
+        "evm_shr", "evm_signextend", "evm_slt", "evm_smod", "evm_sub", "evm_xor" }, .{}),
+};

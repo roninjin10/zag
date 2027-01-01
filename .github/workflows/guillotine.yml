@@ -58,6 +58,8 @@ jobs:
       - name: Read the real modules and generate obligations
         run: |
           set -euo pipefail
+          python3 tests/air_graph.py
+          python3 tests/air_contracts.py
           for suite in tests/*regions.py; do python3 "$suite" "$GUILLOTINE"; done
           ./zag check-regions "$GUILLOTINE" --plan --explain src/core/verified_evm.zig:344
           if ./zag check-regions "$GUILLOTINE" --plan --require-complete 2>"$RUNNER_TEMP/gaps"; then
