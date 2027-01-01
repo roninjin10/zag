@@ -1,5 +1,12 @@
 # Unreleased
 
+The new [caller checks](docs/caller-regions.md) instantiate callee entry
+conditions at real calls, track exit evidence and cover selected dispatch
+and C ABI requirements. `StackPrefixes` proves operand availability and
+result capacity by induction over an arbitrary modeled block. Use
+`--callers` to inspect the implications. Regenerate older region receipts
+for the new `zag.regions.2` format. Whole-project checks remain incomplete.
+
 [Guillotine region checks](docs/regions.md) read unchanged upstream sources.
 Use `zag check-regions PATH --plan` to see scope or omit `--plan` to run
 the proofs. The command checks conditional memory obligations, overlapping

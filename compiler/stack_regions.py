@@ -121,6 +121,7 @@ class Proof:
         self.s = source
         self.origins = origins
         self.obligations = obligations
+        self.contracts = []
 
     def begin(self, header, facts=FRAME):
         self.s.take(header + " {")
@@ -144,6 +145,9 @@ class Proof:
     def call(self, callee, takes_value):
         call = f"self.{callee}(value);" if takes_value else f"return self.{callee}();"
         self.s.take(call)
+        self.contracts.append(dict(caller=self.name, callee=callee, line=self.s.line,
+                                   checks=["call_" + callee], same_line=True,
+                                   requirement=" and ".join(NEED[callee])))
         for pre in NEED[callee]:
             self.prove("call_" + callee, pre)
 
@@ -427,6 +431,7 @@ def analyze(raw: bytes, emit, verified_ops: bytes) -> dict:
         emit(*obligation)
     return {
         "methods": list(origins),
+        "caller_contracts": p.contracts,
         "sources": origins,
         "requirements": {name: list(facts) for name, facts in NEED.items()},
         "external_preconditions": [

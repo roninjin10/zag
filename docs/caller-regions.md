@@ -1,0 +1,94 @@
+# Proving requirements at the caller
+
+The [Guillotine guide](regions.md) pins the source checkout. Set `G` to that
+checkout. Start with the caller in upstream Zig and inspect the obligations
+that must hold before a callee can use its arguments.
+
+```sh
+./zag check-regions "$G" --plan --explain src/core/verified_evm.zig:344
+./zag check-regions "$G" --plan --explain src/instructions/handlers_jump.zig:148
+./zag check-regions "$G" --plan --explain src/preprocessor/dispatch.zig:1376
+```
+
+These commands only construct a plan. To check the entire batch, create a
+fresh receipt and an offline report.
+
+```sh
+out="$(mktemp -d)"
+./zag check-regions "$G" --callers --html "$out/regions.html" --record "$out/regions.json"
+./zag check-regions "$G" --against "$out/regions.json"
+```
+
+Search the report for `verified_evm.zig:344` and open **Caller requirements**.
+Expand an entry goal to see the exact arithmetic. A return goal belongs to
+the callee body. The two directions matter when a call changes how many
+bytes the next operation may read.
+
+## The flat interpreter
+
+[The upstream test](https://github.com/evmts/guillotine/blob/2cf86f4ffcdb82a450870753c1ccde5cf079e673/src/core/verified_evm.zig#L325-L349)
+is one concrete caller. It declares a 1,024-word stack and a 1,024-byte
+memory array with undefined contents. The local reader takes the actual
+initializer list, array sizes, address arguments and statement order from
+the test. Neither array starts with any readable elements. The initial
+stack height and memory length must both be zero. The call to
+`markJumpDests` establishes the initialized extent of the bitmap. The two
+views of `empty` must both have length zero. The final `loadBeWord` uses the
+memory prefix established on return from `evmRun`. No expected value from
+a test assertion is an input to a proof.
+
+The [frame reader](../compiler/frame_regions.py) instantiates each
+pointer-bearing function's own entry predicates at its internal call sites.
+It substitutes the current registers, actual formal arguments, physical
+lengths and initialized prefixes. This happens before the state transition.
+When a step cannot access memory, the transition preserves the caller's
+memory length and initialization knowledge.
+
+A separate count over the function tokens must match the caller, line and
+target of all 61 direct pointer-bearing calls in the selected core. The
+three calls in the upstream test have their own profile, `local_frame`.
+For each modeled exit the driver checks the kind and multiplicity of the
+return obligations before deduplication. It rejects a missing exit record.
+The source reader still determines which paths exist. The kernel checks
+the resulting statements. A branch excluded by its path condition can
+have a vacuous arithmetic proof.
+
+## Production dispatch
+
+| Link | Checked property | Remaining premise |
+| --- | --- | --- |
+| [Accumulator](accum-regions.md) | Updates describe each prefix's operand demand and peak. The Zag induction covers any number of modeled steps. | The signed accumulator stays in its checked code-length envelope. |
+| [Schedule](schedule-regions.md) | Construction, first-block metadata, skipped guard conditions and selected jump-resolution paths | Valid append and lookup behavior, quick and fused instruction ranges |
+| [Entry guards](entry-regions.md) | The accepted height has the required operands and headroom. Selected failures cannot reach dispatch. | Live frame, initialized backing, matching metadata and hooks |
+| [Opcode bindings](operand-regions.md) | Table and factory assignments supply matching arities for 71 default opcode bindings. | The corresponding handler is executed without overrides or fusion. |
+| [Stack](stack-regions.md) | Checked wrappers establish specific unsafe primitive requirements. | Correct allocation, sentinel and initialization |
+| [Foreign interface](foreign-regions.md) | Four calls to `inputSlice`, null handling, length transfer, and an optional output | The host supplies valid live storage and respects ownership. |
+
+These proofs do not yet establish that every dynamically executed handler
+matches the logical instruction stream. In particular, proving the stack
+effect of a schedule does not prove that every indirect call uses it.
+
+## Reading the evidence
+
+A receipt has one `profiles[profile].caller_contracts` entry per selected
+implication. Each includes a source, line, caller, callee, requirement,
+and the arithmetic goal IDs grouped by check. A single call can need
+several implications. The number of entries is not a count of all calls.
+The flat frame also exposes `exit_counts`, `return_paths`, and the relevant
+`return_evidence` on calls. IDs are local to a receipt.
+
+`scope.open_premises` lists conditions that remain at each profile boundary.
+The numbers include shared premises. A local caller can satisfy a condition
+without establishing it for every client of the same public function.
+`scope.blockers` drives the whole-project gate. The source inventory records
+other Zig paths under `src` and the Git index counts paths outside that
+inventory, including sparse paths, tests and tooling. A missing Git index
+is reported as unknown. The inventory supplies no call graph or proof.
+
+To see why a project-wide guarantee needs a host model, consider
+[`guillotine_execution_options_default`](https://github.com/evmts/guillotine/blob/2cf86f4ffcdb82a450870753c1ccde5cf079e673/src/evm_c_api.zig#L923-L926).
+The Zig body decides whether an optional pointer is present. Only the
+calling program can establish that a present pointer designates a live,
+aligned, writable object for the duration of that call. The foreign
+interface, allocator and native execution assumptions remain explicit.
+`--require-complete` therefore rejects this checkout.

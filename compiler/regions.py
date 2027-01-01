@@ -17,7 +17,8 @@ import re
 import subprocess
 import tempfile
 
-from . import (baseline_regions, bounds_regions, bytecode_regions, depth_regions, frame_regions, guard_regions,
+from . import (frame_entry, caller_contracts, accum_regions, entry_regions, operand_regions, foreign_regions, schedule_regions,
+               baseline_regions, bounds_regions, bytecode_regions, depth_regions, frame_regions, guard_regions,
                handler_regions, pool_regions, reservation_regions, search_regions, stack_regions,
                fusion_regions, stackops_regions, view_regions, word_regions)
 from .capture import require
@@ -38,7 +39,9 @@ STACKOPS = "src/instructions/handlers_stack.zig"
 VIEW_ABI = "src/preprocessor/handler_abi.zig"
 FUSION = "src/instructions/handlers_memory_synthetic.zig"
 FILES = (*(CORE + n for n in frame_regions.CORE), MEMORY, STACK, POOL, RESERVATION, HANDLER, EVM,
-         BYTECODE, BASELINE, STACKOPS, VIEW_ABI, FUSION)
+         BYTECODE, BASELINE, STACKOPS, VIEW_ABI, FUSION,
+         entry_regions.METADATA, entry_regions.HANDLERS, entry_regions.FRAME_FILE,
+         operand_regions.OPCODE, operand_regions.INFO, operand_regions.HANDLERS, foreign_regions.API, schedule_regions.DISPATCH)
 OPS = {ast.Add: "add", ast.Sub: "sub", ast.Mult: "mul", ast.FloorDiv: "div",
        ast.Eq: "eq", ast.NotEq: "ne", ast.Lt: "lt", ast.LtE: "le",
        ast.Gt: "gt", ast.GtE: "ge"}
@@ -164,6 +167,7 @@ class Obligation:
 
 def capture(files, *, explain=None, paths_by_site=None):
     obligations, sites, reports = {}, {}, {}
+    frame_checks = None
     core = {p: files[CORE + p] for p in frame_regions.CORE}
     shared = core["verified_ops.zig"]
     for profile, reader, raw, default, rest in (
@@ -182,6 +186,14 @@ def capture(files, *, explain=None, paths_by_site=None):
         ("bounds", bounds_regions, shared, CORE + "verified_ops.zig", ()),
         ("guards", guard_regions, shared, CORE + "verified_ops.zig", ()),
         ("kernels", search_regions, shared, CORE + "verified_ops.zig", ()),
+        ("accum", accum_regions, shared, CORE + "verified_ops.zig", (files[BYTECODE],)),
+        ("entry", entry_regions, files[entry_regions.METADATA], entry_regions.METADATA,
+         (files[entry_regions.HANDLERS], files[entry_regions.FRAME_FILE], shared)),
+        ("operands", operand_regions, files[BYTECODE], BYTECODE,
+         (files[operand_regions.OPCODE], files[operand_regions.INFO], files[operand_regions.HANDLERS])),
+        ("schedule", schedule_regions, files[schedule_regions.DISPATCH], schedule_regions.DISPATCH, (shared,)),
+        ("local_frame", frame_entry, core, frame_entry.PATH, ()),
+        ("foreign", foreign_regions, files[foreign_regions.API], foreign_regions.API, ()),
     ):
         pending = []
 
@@ -201,8 +213,10 @@ def capture(files, *, explain=None, paths_by_site=None):
         paths = {n: report.get("sources", {}).get(n, default)
                  for n in report["methods"] + report.get("scalar_dependencies", [])}
         if profile == "frame":
+            frame_checks = pending
             paths = {k: CORE + v for k, v in paths.items()}
-        reports[profile] = dict(report, sources=paths)
+        bound = caller_contracts.bind(files, profile, paths, pending, report.get("caller_contracts", ()))
+        reports[profile] = dict(report, sources=paths, caller_contracts=bound)
         for name, line, kind, n, witness in pending:
             file = paths.get(name)
             require(file in files and line > 0, f"{name}: missing source span {file}:{line}")
@@ -213,6 +227,7 @@ def capture(files, *, explain=None, paths_by_site=None):
             if paths_by_site is not None:
                 paths_by_site.setdefault(site, {}).setdefault(
                     (n, profile, tuple(witness["assumptions"]), witness["conclusion"]), None)
+    caller_contracts.bind_returns(reports, frame_checks)
     return reports, list(obligations), [
         dict(file=file, method=name, line=line, kind=kind, goals=sorted(indices))
         for (file, name, line, kind), indices in sorted(sites.items())
@@ -247,7 +262,9 @@ def inventory(files, profiles, sites):
         decls = []
         for i, (token, line) in enumerate(tokens[:-2]):
             name = tokens[i + 1][0]
-            if token != "fn" or name == "(" or tokens[i + 2][0] != "(":
+            if token == "test" and (path, "test " + name) in checked:
+                name = "test " + name
+            elif token != "fn" or name == "(" or tokens[i + 2][0] != "(":
                 continue
             candidates = [ref for ref in identifiers.get((path, name), ()) if pinned.get(ref, line) == line]
             require(len(candidates) <= 1, f"ambiguous region declaration: {path}:{line} {name}")
@@ -510,7 +527,14 @@ def location(files, spec):
 
 def explain_paths(detail, profiles):
     print(f"\n{detail['file']}:{detail['line']}  {detail['source'].strip()}")
-    print("Paths before simplification. Goal numbers index the obligation table.")
+    for edge in detail.get("contracts", []):
+        print(f"  {edge['caller']} → {edge['callee']} · {edge['profile']}")
+        print("    " + edge["requirement"])
+        print("    Entry goals " + ", ".join(map(str, edge["goals"])))
+        for fact, ids in edge.get("return_evidence", {}).items():
+            print("    Return · " + fact + " · " + ", ".join(map(str, ids)))
+    if detail["paths"]:
+        print("Paths before simplification. Goal numbers index the obligation table.")
     for path in detail["paths"]:
         print(f"  [{path['goal']}] {path['method']} · {path['kind']}")
         if path["assumptions"]:
@@ -557,18 +581,21 @@ def run(opts, root, zig_pin, lean_pin, tools, publish):
     modules = (Path(__file__), *(Path(m.__file__) for m in
                (frame_regions, stack_regions, word_regions, search_regions, pool_regions, reservation_regions,
                 handler_regions, depth_regions, bytecode_regions, guard_regions, bounds_regions,
-                stackops_regions, baseline_regions, view_regions, fusion_regions)),
+                stackops_regions, baseline_regions, view_regions, fusion_regions,
+                accum_regions, entry_regions, operand_regions, caller_contracts, frame_entry, foreign_regions, schedule_regions)),
                *(root / "compiler" / f for f in ("frame_syntax.py", "safe_policy.py", "comptime.py", "capture.py")),
                root / "zag")
     drivers = {str(p.relative_to(root)): digest(p.read_bytes()) for p in modules}
     detail = location(files, opts.explain)
     paths_by_site = {} if opts.html else None
     profiles, vcs, sites = capture(files, explain=detail, paths_by_site=paths_by_site)
+    edges = caller_contracts.all_edges(profiles)
     if detail is not None:
-        require(detail["paths"], f"{opts.explain}: no arithmetic obligations attributed to this line")
+        detail["contracts"] = [e for e in edges if e["file"] == detail["file"] and e["line"] == detail["line"]]
+        require(detail["paths"] or detail["contracts"], f"{opts.explain}: no obligations attributed to this line")
     index = source_index(opts.checkout)
     report = {
-        "format": "zag.regions.1", "profile": "guillotine", "whole_project": False,
+        "format": "zag.regions.2", "profile": "guillotine",
         "zig_inputs": {k: digest(v) for k, v in files.items()},
         "libraries": {k: digest(v) for k, v in libraries.items()}, "checker": drivers,
         "trace_theorems": TRACE, "declarations": inventory(files, profiles, sites),
@@ -578,16 +605,18 @@ def run(opts, root, zig_pin, lean_pin, tools, publish):
                     "scope-specific caller contracts, initialized live storage, target ABI",
                     "defined scalar operations, Zig semantics, compiler, allocator and Lean kernel"],
     }
-    if opts.require_complete and not report["whole_project"]:
-        raise ValueError("whole-project proof unavailable: conditional contracts remain and "
-                         f"{len(report['other_src_zig_files'])} other src Zig files are outside this profile")
+    scope = caller_contracts.scope(opts.checkout, index, files, report["declarations"], profiles)
+    report.update(scope=scope, whole_project=not scope["blockers"])
+    if opts.require_complete and scope["blockers"]:
+        raise ValueError("whole-project proof unavailable: " + " · ".join(scope["blockers"]))
     if previous is not None:
         receipt_preflight(json.loads(previous), report, zig_pin, lean_pin)
     if not opts.plan:
         with tempfile.TemporaryDirectory(prefix="zag-regions-") as temp:
             proof, replay = verify(Path(temp), files, vcs, tools, libraries, opts.timeout, zig_pin, lean_pin, sites)
         report.update(proof=proof, replay=replay, zig=zig_pin, lean=lean_pin)
-        require(files == snapshot(opts.checkout) and index == source_index(opts.checkout),
+        require(files == snapshot(opts.checkout) and index == source_index(opts.checkout)
+                and scope == caller_contracts.scope(opts.checkout, index, files, report["declarations"], profiles),
                 "source or inventory changed during region verification")
         require(all((root / "lib" / k).read_bytes() == v for k, v in libraries.items()),
                 "proof library changed during verification")
@@ -619,7 +648,13 @@ def run(opts, root, zig_pin, lean_pin, tools, publish):
           for k in ("obligations", "partial", "structural", "scalar-footprint", "uncovered")))
     print("Analysis only · no proofs checked" if opts.plan else report["replay"])
     print(f"{len(vcs)} arithmetic obligations + {len(TRACE)} trace claims · conditional on caller frames and trusted source extraction")
-    print(f"Partial coverage · {len(report['other_src_zig_files'])} other src Zig files outside the profile")
+    print(f"{len(edges)} caller implications · conditional on the enclosing profiles")
+    for reason in scope["blockers"]:
+        print(f"  Open · {reason}")
+    if opts.callers:
+        for edge in edges:
+            print(f"  {edge['file']}:{edge['line']} · {edge['caller']} → {edge['callee']}")
+            print(f"    {edge['requirement']} · goals " + ", ".join(map(str, edge["goals"])))
     if opts.html:
         print(f"Offline report · {opts.html}")
     print("Use --html PATH or --json to inspect coverage, --require-complete to reject partial coverage")

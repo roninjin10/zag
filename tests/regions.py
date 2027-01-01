@@ -96,7 +96,7 @@ class Regions(unittest.TestCase):
                 r.location(self.files, bad)
 
     def test_receipt_preflight(self):
-        current = dict(format="zag.regions.1", zig_inputs={"a.zig":"a"}, libraries={"b.zag":"b"},
+        current = dict(format="zag.regions.2", zig_inputs={"a.zig":"a"}, libraries={"b.zag":"b"},
                        checker={"c.py":"c"}, whole_project=False, obligations=[("gt", 1, 0)])
         receipt = json.loads(json.dumps(dict(current, zig="Z", lean="L", replay="kernel replay accepted 1")))
         r.receipt_preflight(receipt, current, "Z", "L")
@@ -151,7 +151,11 @@ class Regions(unittest.TestCase):
         report = plan["report"]
         self.assertNotIn("replay", report)
         self.assertFalse(report["whole_project"])
-        self.assertIn("src/evm_c_api.zig", report["other_src_zig_files"])
+        self.assertIn("src/evm_c_api.zig", report["zig_inputs"])
+        self.assertIn("src/evmc_c_api.zig", report["other_src_zig_files"])
+        self.assertTrue(report["scope"]["blockers"])
+        self.assertIn("foreign", report["scope"]["open_premises"])
+        self.assertTrue(report["profiles"]["frame"]["caller_contracts"])
         self.assertEqual(report["zig_inputs"], {k: r.digest(v) for k, v in self.files.items()})
         status, explained = cli("--explain", "src/core/verified_evm_mem.zig:153")
         self.assertEqual(0, status)
@@ -161,6 +165,7 @@ class Regions(unittest.TestCase):
         status, fail = cli("--require-complete")
         self.assertNotEqual(status, 0)
         self.assertIn("whole-project proof unavailable", fail["error"])
+        self.assertIn("external callers", fail["error"])
         with tempfile.TemporaryDirectory() as d:
             receipt = Path(d) / "receipt.json"
             self.assertNotEqual(0, cli("--record", receipt)[0])

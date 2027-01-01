@@ -32,7 +32,9 @@ and the inclusive interval length separately, including the narrowing cast.
 A successful guard places every input index below the entry height and
 bounds every peak up to the declared growth. This depends on accurate
 block metadata, a valid initialized stack and a caller that honors the
-guard. The translation leaves those caller obligations open.
+guard. The [entry reader](entry-regions.md) checks how the metadata
+initializer and selected dispatch callers meet these conditions. It assumes
+the schedule delivers the correct metadata for each block.
 
 ## Other scalar checks
 

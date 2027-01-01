@@ -5,6 +5,7 @@ gets its own body check. At calls we check the entry predicate before using
 the callee's frame condition. Integer payloads read from memory can be
 arbitrary on every read. No decoding, evaluation, or exploration of bytecode.
 """
+from collections import Counter
 from dataclasses import dataclass, field
 from itertools import count
 import re
@@ -145,12 +146,19 @@ def relation(a, op, b):
 class Checker:
     def __init__(self, files, emit):
         self.fs, self.const = load(files)
-        self.emit = emit
+        self._sink = emit
+        self._emitted = 0
+        self.return_spans = []
         self.calls = {}
         self.symbols = count()
         self.locations = {}
         self.returns = {}
         self.traces = {}
+        self.entries, self.contracts = {}, {}
+
+    def emit(self, *claim):
+        self._sink(*claim)
+        self._emitted += 1
 
     def need(self, s, line, kind, goal, *extra):
         self.emit(self.fn, line, kind, list(s.facts + extra), goal)
@@ -178,7 +186,9 @@ class Checker:
                 s.facts += (f"{key} <= {2**WIDTH[ty] - 1}",)
         s.initialized = {k: v.length for k, v in s.env.items() if isinstance(v, Region)}
         if "regs" in s.env:
-            s.initialized.update(stack="r1", mem="r3")
+            for region, size in (("stack", "r1"), ("mem", "r3")):
+                if region in s.env:
+                    s.initialized[region] = size
         if name == "markJumpDests":
             s.initialized["valid_jd"] = "0"
         # The same predicates are obligations at calls. r4..r7 are immutable.
@@ -208,6 +218,11 @@ class Checker:
 
     def finish(self, s, line, result):
         self.returns[self.fn] += 1
+        first = self._emitted
+        self.postconditions(s, line, result)
+        self.return_spans.append((self.fn, line, first, self._emitted))
+
+    def postconditions(self, s, line, result):
         if self.fn == "markJumpDests":
             self.need(s, line, "bitmap fully initialized", f"code_len <= {s.initialized['valid_jd']}")
         if "regs" not in s.env:
@@ -260,6 +275,62 @@ class Checker:
             return s.regs[key]
         return None if writing else self.fresh(s, 256 if region.ty == STACK else 8)
 
+    def instantiate(self, s, line, target, actuals):
+        """Instantiate the body's entry states, before applying any postcondition.
+
+        No fresh facts from a callee may justify its own invocation. Only the
+        current path, widths, frame and actual buffer extents are in scope.
+        """
+        name = target.split(".")[-1]
+        if name not in self.entries:
+            self.entries[name] = self.start(name)
+        templates = self.entries[name]
+        values = {f"r{i}": s.regs[k] for i, k in enumerate(REGS) if k in s.regs}
+        values.update((k, x) for k, x in actuals.items() if isinstance(x, str))
+        if "regs" not in actuals and "mem" in actuals:
+            values["r4"] = actuals["mem"].length
+        if "dst" in actuals:
+            values["dst_len"] = actuals["dst"].length
+
+        def subst(term):
+            def actual(m):
+                key = m[0]
+                require(key in values, f"{target}: unbound formal {key}")
+                return f"({values[key]})"
+            return re.sub(r"[a-z][a-z0-9_]*", actual, term)
+
+        kinds = self.contracts.setdefault((self.fn, line, target), set())
+
+        def check(kind, predicate, extra=()):
+            label = f"requires {name} {kind}"
+            kinds.add(label)
+            self.need(s, line, label, predicate, *extra)
+
+        # stepStack accepts POP or the contiguous PUSH0-through-SWAP16
+        # range. Prove the complement of POP implies the second branch.
+        entry = templates[0]
+        facts = entry.facts
+        if len(templates) > 1:
+            require(name == "stepStack" and len(templates) == 2 and facts[-1] == "op == 80"
+                    and templates[1].facts == facts[:-1] + ("op >= 95", "op <= 159"),
+                    f"{name}: unsupported alternative contract")
+            facts = facts[:-1]
+            for goal in templates[1].facts[-2:]:
+                check("opcode", subst(goal), (subst("op != 80"),))
+        for goal in facts:
+            check("input", subst(goal))
+        for key, prefix in entry.initialized.items():
+            arg = actuals[key]
+            check("capacity " + key, f"{subst(entry.env[key].length)} <= {arg.length}")
+            check("initialized " + key, f"{subst(prefix)} <= {s.initialized[arg.name]}")
+
+    def contract_rows(self):
+        return [dict(caller=caller, line=line, callee=target, checks=sorted(kinds),
+                     same_line=True, requirement="All arithmetic entry predicates, region extents "
+                     "and required initialized prefixes of the callee hold before the call.")
+                for (caller, line, target), kinds in sorted(self.contracts.items())]
+
+
     def invoke(self, s, line, target, args):
         name = target.split(".")[-1]
         f = self.fs[name]
@@ -298,25 +369,20 @@ class Checker:
                 need(f"{args[0]} <= {2**32-1}")
                 return [(s, f"(({args[0]} + 31) // 32)")]
             return [(s, self.fresh(s, WIDTH.get(f.result, 1)))]
-        if "regs" in a:
-            self.frame(s, line, "entry " + name)
-            for k, slot in (("stack", "sp"), ("mem", "mem_len")):
-                if k in a:
-                    self.need(s, line, "entry initialized " + k, f"{s.regs[slot]} <= {s.initialized[k]}")
-            need(f"{s.regs['pc']} <= r5 + 33")
-        if name in STEP:
-            need(f"{s.regs['pc']} < r5")
-            if name == "stepStack":
-                need(f"{a['op']} >= 95", f"{a['op']} != 80")
-                need(f"{a['op']} <= 159", f"{a['op']} != 80")
+        self.instantiate(s, line, target, a)
         if name in (*STEP, "evmStep"):
             require(self.fn in ("evmRun", "evmStep", "stepMemory"),
                     "unexpected call to a frame transition")
             status = self.fresh(s, 8)
-            for key in ("pc", "gas", "sp", "mem_len", "out_offset", "out_size"):
+            for key in ("pc", "gas", "sp", "out_offset", "out_size"):
                 s.regs[key] = self.fresh(s, 64)
+            # Only transitions receiving memory can call the growth helper.
+            # Other transitions cannot write mem_len or grant read credit.
+            if "mem" in a:
+                s.regs["mem_len"] = self.fresh(s, 64)
+                s.initialized["mem"] = s.regs["mem_len"]
             s.facts += (f"{s.regs['sp']} <= 1024", f"{s.regs['mem_len']} <= r4")
-            s.initialized.update(stack=s.regs["sp"], mem=s.regs["mem_len"])
+            s.initialized["stack"] = s.regs["sp"]
             output = f"{s.regs['out_offset']} + {s.regs['out_size']} <= {s.regs['mem_len']}"
             ret, revert = self.const["Status.ret"], self.const["Status.revert"]
             return [(s.fork(f"{status} == 0", f"{s.regs['pc']} <= r5 + 33"), "0"),
@@ -341,23 +407,10 @@ class Checker:
                 return [(s, a["status"])]
             return [(s, self.fresh(s, 1))]
         if name == "loadBeWord":
-            need(f"{a['buf_len']} <= {a['buf'].length}")
-            need(f"{a['buf_len']} <= {s.initialized[a['buf'].name]}")
-            need(f"{a['n']} <= 32")
             return [(s, self.fresh(s, 256))]
-        if name == "storeBeWord":
-            need(f"{a['offset']} + 32 <= {a['mem'].length}")
-        elif name == "memmoveBytes":
-            need(f"{a['src_off']} + {a['size']} <= {s.initialized['mem']}")
-            for key in ("src_off", "dst_off"):
-                need(f"{a[key]} + {a['size']} <= {a['mem'].length}")
-        elif name == "copyFromBufZeroPadded":
-            need(f"{a['src_len']} <= {s.initialized[a['src'].name]}")
+        if name == "copyFromBufZeroPadded":
             require(a['src'].name != a['dst'].name, "padded copy requires disjoint regions")
-            need(f"{a['dst_off']} + {a['size']} <= {a['dst'].length}")
-            need(f"{a['dst'].length} <= {LIMIT}")
-            need(f"{a['src_len']} <= {a['src'].length}")
-        else:
+        elif name not in ("storeBeWord", "memmoveBytes"):
             raise ValueError(f"no summary for {name}")
         return [(s, None)]
 
@@ -636,7 +689,18 @@ class Checker:
         for name in roots:
             visit(name)
         require(ABI.keys() <= done, "missing call edges for pointer helpers")
+        # Run a separate count over the original function tokens. A set of
+        # (caller, callee) pairs would miss an omitted repeated invocation.
+        # Two calls to the same target on a line need finer attribution.
+        observed = Counter((name, line, word) for name, fn in self.fs.items()
+                           for (word, line), (after, _) in zip(fn.body, fn.body[1:])
+                           if word in ABI and after == "(")
+        checked = Counter((name, line, t.split(".")[-1]) for name, line, t in self.contracts)
+        require(observed == checked, "missing or ambiguous frame call site")
         return {
+            "caller_contracts": self.contract_rows(),
+            "return_spans": self.return_spans,
+            "exit_counts": {name:self.returns[name] for name in sorted(ABI)},
             "entries": roots, "methods": sorted(ABI), "loop_traces": self.traces,
             "scalar_dependencies": sorted(done - ABI.keys()),
             "sources": {n: self.fs[n].file for n in sorted(done)},

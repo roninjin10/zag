@@ -59,7 +59,12 @@ jobs:
         run: |
           set -euo pipefail
           for suite in tests/*regions.py; do python3 "$suite" "$GUILLOTINE"; done
-          ./zag check-regions "$GUILLOTINE" --plan
+          ./zag check-regions "$GUILLOTINE" --plan --explain src/core/verified_evm.zig:344
+          if ./zag check-regions "$GUILLOTINE" --plan --require-complete 2>"$RUNNER_TEMP/gaps"; then
+            echo 'Incomplete project passed the whole-project gate'
+            exit 1
+          fi
+          grep -F 'external callers' "$RUNNER_TEMP/gaps"
       - name: Build the frame caller and exercise the real interpreter
         run: |
           set -euo pipefail
@@ -83,7 +88,7 @@ jobs:
         if: "${{ !cancelled() && env.GUILLOTINE != '' }}"
         run: |
           set -euo pipefail
-          ./zag check-regions "$GUILLOTINE" --record "$RUNNER_TEMP/regions.json" --html "$RUNNER_TEMP/regions.html"
+          ./zag check-regions "$GUILLOTINE" --callers --record "$RUNNER_TEMP/regions.json" --html "$RUNNER_TEMP/regions.html"
           test -z "$(git -C "$GUILLOTINE" status --porcelain)"
           python3 tools/install.py --prefix "$RUNNER_TEMP/installed"
           "$RUNNER_TEMP/installed/bin/zag" guide regions | cmp - docs/regions.md
@@ -95,19 +100,29 @@ jobs:
           from pathlib import Path
           with open(sys.argv[1]) as f:
               r = json.load(f)
-          assert r["whole_project"] is False
+          assert r["whole_project"] is False and r["scope"]["blockers"]
+          assert r["scope"]["tracked_zig_count"] == 3601
+          edges = [dict(profile=k, **c) for k, p in r["profiles"].items() for c in p["caller_contracts"]]
+          frame = r["profiles"]["frame"]
+          assert len(frame["caller_contracts"]) == 61
+          assert frame["exit_counts"] == {k:len(v) for k,v in frame["return_paths"].items()}
+          assert r["trace_theorems"][-1] == "StackPrefixes"
           for name in ("regions.html", "focus.html"):
               page = Path(sys.argv[1]).with_name(name).read_text()
               view = json.loads(page.split('id="report">')[1].split("</script>")[0])
               for key in ("proof", "replay", "declarations", "zig_inputs", "trace_theorems"):
                   assert r[key] == view[key], (name, key)
               assert len(view["obligations"]) == len(r["obligations"])
+              assert view["callers"] == edges and view["blockers"] == r["scope"]["blockers"]
               assert ("focus" in view) == (name == "focus.html")
           print("## Guillotine conditional proofs")
           print("Both source and installed checks passed.", r["replay"])
           print(len(r["zig_inputs"]), "input files,", len(r["other_src_zig_files"]), "other src Zig files.")
           print("Download guillotine-regions for the offline report and JSON receipt.")
-          print("Partial coverage. The proof assumes each profile's caller contracts.")
+          print(len(edges), "conditional caller implications, including 61 flat-frame pointer calls.")
+          print("Open obligations")
+          for item in r["scope"]["blockers"]:
+              print("-", item)
           print()
           for name, profile in r["profiles"].items():
               print("-", name, len(profile["methods"]), "selected declarations")

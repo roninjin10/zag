@@ -34,7 +34,7 @@ code{font:13px/1.65 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere}
 .goal{margin:10px 0;padding:2px 14px;border-left:3px solid var(--line)}.goal code{display:block}
 .goal b,.active{color:var(--accent)}.goal b{font:600 13px/1.6 var(--mono)}
 .missing{columns:2;column-gap:28px;font:12px/1.8 var(--mono)}.missing div{break-inside:avoid}
-footer{padding-top:24px;font-size:13px;color:var(--sub)}#theory{margin-top:12px}
+footer{padding-top:24px;font-size:13px;color:var(--sub)}#theory{margin-top:12px}#calls{margin:12px 0}#callList summary{font-family:var(--mono)}
 @media(max-width:730px){main{padding:18px 14px}.metrics{grid-template-columns:repeat(2,1fr);gap:12px}
 .fn>summary small,.file>summary small{display:block;float:none;margin:6px 0 0}.missing{columns:1}.inner{padding-inline:6px}.fn{margin-inline:8px}}
 </style>
@@ -46,12 +46,17 @@ footer{padding-top:24px;font-size:13px;color:var(--sub)}#theory{margin-top:12px}
 <details class="block" id="scope"><summary>Scope and trusted assumptions</summary><div class="inner" id="assumptions"></div></details>
 <details class="block" id="theory"><summary>Trace properties</summary><div class="inner" id="laws"></div></details>
 <div class="bar">
-<label>Find a function, line or goal<input type="search" id="query" placeholder="pushHandler, file.zig:153 or #158" autocomplete="off"></label>
+<label>Find a function, line or goal<input type="search" id="query" placeholder="evmRun, file.zig:153 or #171" autocomplete="off"></label>
 <label>Source file<select id="file"><option value="">All selected files</option></select></label>
 <label>Check type<select id="mode"><option value="">All check types</option></select></label>
 <button type="button" id="reset">Reset</button>
 </div>
 <div class="sub" id="count" aria-live="polite"></div>
+<details class="block" id="calls"><summary id="callCount">Caller requirements</summary>
+<div class="inner">
+<p>Each row covers one requirement under its listed assumptions. Expand it for the exact source and arithmetic goals. Multiple requirements can share a call site.</p>
+<div id="callList"></div>
+</div></details>
 <div id="results"></div>
 <footer><details><summary id="otherTitle">Other source files</summary><div class="missing" id="other"></div></details>
 <div id="stamp"></div></footer>
@@ -91,12 +96,21 @@ for(const [value,label] of [[selected+" / "+(selected+omitted),"Files under src"
 function list(parent,items){
   const ul=el("ul"); for(const item of items) ul.append(el("li",item)); parent.append(ul);
 }
+$("assumptions").append(el("h2","Open obligations"));
+list($("assumptions"),report.blockers);
+$("assumptions").append(el("h2","Trusted components"));
 list($("assumptions"),report.trusted);
+for(const [name,profile] of Object.entries(report.profiles)){
+  if(!profile.external_preconditions.length)continue;
+  const premises=section(name+" · "+profile.external_preconditions.length+" caller assumptions","site");
+  list(premises,profile.external_preconditions);
+  $("assumptions").append(premises);
+}
 $("assumptions").append(el("p","A declaration can have several goals or share a goal with another path. The counts describe the selected checks, not a percentage of safety."));
 const laws = {StackPrefixes:"Given entry demand and peak room, every instruction in the modeled block has enough operands and fits the stack, even for zero net growth.", Forward:"When dst < src, forward copy reads the original bytes.", Backward:"When dst > src, backward copy reads the original bytes.",
   ZeroFill:"All bytes in the interval are initialized to zero.",CopyEnds:"When width ≤ count ≤ 2 × width, loading both windows before either store copies the original bytes, including when the windows overlap."};
 list($("laws"),report.trace_theorems.map(t=>t+" · "+laws[t]));
-$("laws").append(el("p","The four heap properties preserve bytes outside the destination. These claims concern the modeled heap. Source translation and valid memory regions remain assumptions."));
+$("laws").append(el("p","The four heap properties preserve bytes outside the destination. The stack theorem concerns logical stack effects. Source translation and valid memory regions remain assumptions."));
 for(const [file] of entries) $("file").add(new Option(file.slice(4),file));
 for(const mode of modes) $("mode").add(new Option(labels[mode],mode));
 const ops={add:"+",sub:"−",mul:"×",div:"div",lt:"<",gt:">",le:"≤",ge:"≥",eq:"=",ne:"≠"};
@@ -161,6 +175,50 @@ function methodPanel(file,d,match,expandMatches) {
   if(show){details.open=true;fill()}
   return details;
 }
+function returnIds(edge) {
+  return Object.values(edge.return_evidence||{}).flat();
+}
+function callerPanel(edge) {
+  const title=edge.caller+" → "+edge.callee;
+  const row=section(title,"site");
+  row.firstChild.append(el("small"," · "+edge.file+":"+edge.line));
+  row.addEventListener("toggle",()=>{
+    if(!row.open||row.childElementCount>1)return;
+    const body=el("div",undefined,"inner");
+    body.append(el("code",report.source[edge.file+":"+edge.line],"source"),el("p",edge.requirement));
+    for(const [label,checks] of [["Caller",edge.evidence],["Callee return",edge.return_evidence||{}]]){
+      for(const [kind,ids] of Object.entries(checks)) {
+        const proof=section(label+" · "+kind+" · "+ids.map(id=>"#"+id).join(", "),"site");
+        proof.addEventListener("toggle",()=>{
+          if(proof.open&&proof.childElementCount===1)for(const id of ids) proof.append(renderGoal(id));
+        });
+        body.append(proof);
+      }
+    }
+    const limits=section("Assumptions and limits · "+edge.profile,"site");
+    const p=report.profiles[edge.profile];
+    list(limits,[...p.external_preconditions,...p.limits]);
+    body.append(limits);
+    row.append(body);
+  });
+  return row;
+}
+function renderCalls(filter,file,mode,goal,loc) {
+  const callers=report.callers.filter(e=>{
+    if(file&&file!==e.file)return false;
+    if(mode&&!report.declarations[e.file].some(d=>d.name===e.caller&&d.mode===mode))return false;
+    if(goal)return e.goals.includes(Number(goal[1]))||returnIds(e).includes(Number(goal[1]));
+    if(loc)return e.file.toLowerCase().endsWith(loc[1])&&e.line===Number(loc[2]);
+    return (e.file+" "+e.caller+" "+e.callee+" "+e.profile+" "+e.requirement).toLowerCase().includes(filter);
+  });
+  $("callCount").textContent="Caller requirements · "+callers.length+" of "+report.callers.length;
+  $("callList").replaceChildren();
+  for(const edge of callers)$("callList").append(callerPanel(edge));
+  $("calls").hidden=!callers.length;
+  $("calls").open=Boolean(callers.length && (loc||goal||filter));
+  if(callers.length===1 && $("calls").open)$("callList").firstChild.open=true;
+  return callers.length;
+}
 function render() {
   const filter=$("query").value.trim().toLowerCase();
   const mode=$("mode").value, file=$("file").value;
@@ -168,6 +226,7 @@ function render() {
   const loc=/^(.*):([0-9]+)$/.exec(filter);
   const match=goal ? s=>s[4].includes(Number(goal[1])) :
       loc ? s=>s[0].toLowerCase().endsWith(loc[1]) && s[2]===Number(loc[2]) : null;
+  const callers=renderCalls(filter,file,mode,goal,loc);
   const hits=match ? report.sites.filter(s=>(!file||s[0]===file)&&match(s)) : [];
   const methods=new Set(hits.map(s=>key(s[0],s[1])));
   let count=0, groups=0;
@@ -190,7 +249,7 @@ function render() {
     $("results").append(group);
   }
   $("count").textContent=count ? count+(count===1?" declaration in ":" declarations in ")+groups+" selected "+(groups===1?"file":"files") :
-      "No matching declarations. Change the file or check type, or reset.";
+      callers ? "Only caller requirements match this search." : "No matches. Change the file or check type, or reset.";
   if(count && match) $("count").textContent+=" · Only matching checks shown. Goal totals cover full declarations.";
 }
 for(const name of ["file","mode"]) $(name).addEventListener("change",()=>render());

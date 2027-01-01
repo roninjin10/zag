@@ -37,6 +37,12 @@ def render(report, files, paths_by_site, focus=None):
     ]
     data["facts"] = list(facts)
     data["source"] = {f"{p}:{n}": lines[p][n - 1].strip() for p, _, n, *_ in data["sites"]}
+    data["callers"] = [dict(profile=key, **edge) for key, profile in report["profiles"].items()
+                       for edge in profile.get("caller_contracts", ())]
+    for edge in data["callers"]:
+        path, line = edge["file"], edge["line"]
+        data["source"][f"{path}:{line}"] = lines[path][line-1].strip()
+    data["blockers"] = report.get("scope", {}).get("blockers", [])
     if focus:
         data["focus"] = [focus["file"], focus["line"]]
     payload = json.dumps(data, ensure_ascii=True, separators=(",", ":")).replace("<", "\\u003c")
