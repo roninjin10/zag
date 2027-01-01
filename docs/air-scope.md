@@ -77,7 +77,7 @@ python3 tools/guillotine_air.py "$GUILLOTINE" .zag/incoming-evmc \
 ```
 
 The EVMC replay checks 76 selected bodies and tracks 357 direct incoming
-sites from 166 functions. The kernel accepts 78 distinct goals.
+sites from 166 functions. The kernel accepts 80 distinct goals.
 
 | Target symbol | Incoming sites | Sites with proved numerical requirements | Open slice inputs |
 | --- | ---: | ---: | ---: |
@@ -144,7 +144,7 @@ incoming sites from 200 callers. All 389 width alternatives at
 `pushValueSlow` and four incoming requirements at `pushValuePadded`
 passed. For example, `fusionDataIn` passes the width from a successful
 `fusablePushSize` call. Two other sites use the wrapper contract. The kernel checks
-91 distinct goals. There are still 429 open slice inputs and four opaque
+93 distinct goals. There are still 429 open slice inputs and four opaque
 wrapper arguments.
 
 The `incoming.forwarding` entries link indices into `incoming.sites`.
@@ -183,6 +183,42 @@ live, readable and preserved. The `frameReview` index lists candidate
 effects in the entire caller, including alternative paths and operations
 after the use. It omits direct stores to stack allocations.
 An empty list is insufficient to establish preservation.
+
+### Check the effects before a call
+
+Each transfer has a `frame` field. A conditional frame establishes that
+defined sequential execution from entry to just before the call preserves
+the borrowed input under the listed premises. The slice must start live,
+initialized and readable, with ordinary memory, fresh stack allocations
+and no interference from outside the modeled execution. Validity of
+earlier loads, arithmetic and other operations remains a premise.
+The source region remains an open caller obligation.
+
+The structural checker follows AIR execution order, including nested
+blocks. Sibling branches start with the same state. Continuations after
+a join inherit possible writes from every arm. A store directly into a
+fresh stack allocation is local. A call to an independently verified
+scalar leaf with no calls, loads or writes preserves storage. Other
+calls, loops and unknown operations stop this analysis. An open frame
+identifies a blocking instruction and its tag. Earlier captures without
+the destination of a payload write leave that effect open.
+
+A `ret_ptr` can name storage provided by the caller. The analysis treats
+an optional payload initialization there as potentially overwriting the
+entire return area. The caller supplies its address `out` and its full
+writable extent `out_bytes`, including padding. One of two conditions
+must hold. The result ends at or before the input, or the input ends at
+or before the result. For each ordering the kernel proves that **every**
+byte in the forwarded slice differs in address from **every** byte in
+the result area. The exporter and structural checker connect these facts
+to AIR writes. The kernel does not infer the actual return address or
+its size.
+
+On the two pinned builds, all 15 EVMC and 8 shared-library calls from
+`staticJumpiAfter` to `pushValueSlow` have this conditional frame. The
+required return-area separation remains an obligation at the entry to
+`staticJumpiAfter`. Calls to other helpers prevent the same inference on
+the remaining transferred slices.
 
 Use `--require-complete` to reject partial results in automation.
 The report is written before the command fails. Both native examples

@@ -81,7 +81,9 @@ def emit_proof(opts, data):
               "with open region requirements")
         count = sum(len(s["regionTransfers"]) for s in sites)
         if count:
-            print(count, "slice transfers conditional on caller storage and preservation")
+            frames = [r["frame"] for s in sites for r in s["regionTransfers"]]
+            print(count, "conditional slice transfers ·",
+                  sum(f["status"] == "conditional" for f in frames), "with a conditional prefix frame")
         arms = sum(len(s["regionAlternatives"]) for s in sites)
         if arms:
             print(arms, "static empty branches · dynamic results remain open")

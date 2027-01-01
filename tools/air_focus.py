@@ -196,6 +196,11 @@ fn writeProjection(w: *Writer, air: *const Air, index: Air.Inst.Index, visited: 
     try w.print("{{\"index\":{d},\"tag\":", .{@backingInt(index)});
     try json(w, @tagName(inst.tag));
     if (inst.tag == .arg) try w.print(",\"zirParameterIndex\":{d}", .{inst.data.arg.zir_param_index});
+    if (inst.tag == .optional_payload_ptr_set) {
+        if (inst.data.ty_op.operand.toIndex()) |dst| {
+            try w.print(",\"destination\":{d}", .{@backingInt(dst)});
+        }
+    }
     if (inst.tag == .store) {
         if (inst.data.bin_op.lhs.toIndex()) |dst| {
             try w.print(",\"destination\":{d}", .{@backingInt(dst)});

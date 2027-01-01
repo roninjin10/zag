@@ -35,6 +35,25 @@ class Native(unittest.TestCase):
     def save(self, r):
         (self.air/(digest(r["name"].encode()) + ".json")).write_bytes(encoded(r))
 
+    def check_frames(self, sites, expected):
+        matched = []
+        for site in sites:
+            for r in site["regionTransfers"]:
+                frame = r["frame"]
+                if frame["status"] == "open":
+                    self.assertIn(frame["tag"], {"call", "loop"})
+                    continue
+                self.assertEqual(frame["status"], "conditional")
+                self.assertIn(".staticJumpiAfter#", site["caller"])
+                self.assertTrue(frame["localWrites"])
+                self.assertTrue(frame["scalarCalls"])
+                self.assertTrue(frame["resultWrites"])
+                self.assertEqual(len(frame["either"]), 2)
+                self.assertEqual(len(frame["goals"]), 2)
+                self.assertIn(r["argument"], site["unprovedRegions"])
+                matched.append(site)
+        self.assertEqual(len(matched), expected)
+
     def test_production_instantiations(self):
         out = self.work / "replay"
         subprocess.run([sys.executable, ROOT/"tools/guillotine_air.py", SRC.parent, out, "--target", "evmc",
@@ -46,9 +65,10 @@ class Native(unittest.TestCase):
         self.assertFalse(d["complete"])
         self.assertEqual(set(d["records"]), set(self.records))
         self.assertEqual(len(d["records"]), 76)
-        self.assertEqual(d["replay"], "kernel replay accepted 78")
+        self.assertEqual(d["replay"], "kernel replay accepted 80")
         calls = d["incoming"]["sites"]
         self.assertEqual(len(calls), 357)
+        self.check_frames(calls, 15)
         self.assertEqual(len({(s["callerId"], s["instruction"]) for s in calls}), 357)
         self.assertEqual(sum(bool(s["scalarGoals"]) for s in calls), 150)
         self.assertEqual(sum(bool(s["unprovedRegions"]) for s in calls), 180)
@@ -79,11 +99,12 @@ class Native(unittest.TestCase):
         self.assertFalse(d["complete"])
         self.assertEqual(d["capture"], "offline")
         self.assertEqual(len(d["records"]), 58)
-        self.assertEqual(d["replay"], "kernel replay accepted 91")
+        self.assertEqual(d["replay"], "kernel replay accepted 93")
         inc = d["incoming"]
         sites = inc["sites"]
         self.assertEqual(len(inc["projections"]), 200)
         self.assertEqual(len(sites), 755)
+        self.check_frames(sites, 8)
         self.assertEqual(len({(s["callerId"], s["instruction"]) for s in sites}), len(sites))
         self.assertEqual(sum(bool(s["scalarGoals"]) for s in sites), 393)
         self.assertEqual(sum(bool(s["unprovedRegions"]) for s in sites), 429)

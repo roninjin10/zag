@@ -1,5 +1,6 @@
 """Projection-level caller obligations, separate from the enclosing body's safety."""
 from copy import deepcopy
+from dataclasses import replace
 import json
 from pathlib import Path
 import tempfile
@@ -8,6 +9,7 @@ import unittest
 from air_contracts import NATIVE, U64, pointer, replay
 from air_graph import FILES, U8, identity, inst, lit, record, ref
 from compiler.air_arguments import Projection, present_facts, project
+from compiler.air_frame import prefixes, scalar_leaf
 from compiler.air_graph import _CONFIG
 from compiler.air_regions import alternatives, descriptor_input
 from compiler.air_proof import Contract, Proof
@@ -133,6 +135,100 @@ class Incoming(unittest.TestCase):
             self.record["body"] = [0, 2, 1]
             with self.assertRaisesRegex(ValueError, "incoming scalar requirement"):
                 replay(self.work, self.prove()[0])
+
+    def test_prefix_preserves_input_under_either_return_area_ordering(self):
+        view = pointer("slice", True)
+        view["layout"]["bytes"] = 16
+        self.callee["signature"]["parameters"] = [view]
+        self.contract = {}
+        table = self.record["instructions"] = [
+            dict(index=0, tag="arg", type=view, zirParameterIndex=0, opaque=True),
+            dict(index=1, tag="alloc", opaque=True),
+            dict(index=2, tag="store", destination=1, opaque=True),
+            dict(index=3, tag="ret_ptr", opaque=True),
+            dict(index=4, tag="optional_payload_ptr_set", destination=3, opaque=True),
+            inst(5, "call", U8, arguments=[ref(0)],
+                 callee=dict(kind="function", identity=identity("root.consume"))),
+            dict(index=6, tag="store", opaque=True),
+        ]
+        self.record["body"] = list(range(len(table)))
+
+        def result():
+            proof, data = self.prove()
+            site, = data["sites"]
+            self.assertEqual(site["unprovedRegions"], [0])
+            transfer, = site["regionTransfers"]
+            return proof, transfer["frame"]
+
+        proof, f = result()
+        self.assertEqual(f["status"], "conditional")
+        self.assertEqual(f["localWrites"], [2])
+        self.assertEqual(f["resultWrites"], [4])
+        self.assertEqual(f["either"], ["out + out_bytes <= base0", "base0 + n0 <= out"])
+        self.assertEqual(len(f["goals"]), 2)
+        if NATIVE:
+            replay(self.work, proof)
+            # Omit the ordering in both goals while keeping the address bounds.
+            # The equal-base case must no longer have a proof.
+            for index in f["goals"]:
+                bad = Proof()
+                goal = list(proof.goals)[index]
+                bad.goals[replace(goal, assumptions=goal.assumptions[:-1])] = 0
+                site = next(s for s in proof.sites if index in s["goals"])
+                bad.sites.append(dict(site, goals=[0]))
+                with self.assertRaisesRegex(ValueError, "incoming return storage separation"):
+                    replay(self.work, bad)
+        table[4].pop("destination")
+        self.assertEqual(result()[1]["barrier"], 4)
+        table[4]["destination"] = 0
+        self.assertEqual(result()[1]["barrier"], 4)
+        table[4]["destination"] = 1
+        self.assertEqual(result()[1]["localWrites"], [2, 4])
+        self.assertFalse(result()[1]["either"])
+        self.record["body"][-2:] = [6, 5]
+        self.assertEqual(result()[1]["barrier"], 6)
+
+    def test_prefix_joins_and_loop_backedges(self):
+        table = [
+            inst(0, "block", body=[1]),
+            inst(1, "cond_br", thenBody=[2], elseBody=[3]),
+            dict(index=2, tag="assembly", opaque=True),
+            inst(3, "call", callee=dict(identity=identity("leaf#1"))),
+            inst(4, "call", callee=dict(identity=identity("leaf#1"))),
+        ]
+        data = dict(instructions=table, body=[0, 4])
+        f = prefixes(data, {"leaf#1"})
+        self.assertIsNone(f[3].blocker)
+        self.assertEqual(f[4].blocker, 2)
+        table[2]["tag"] = "new_unmodeled_op"
+        self.assertEqual(prefixes(data, {"leaf#1"})[4].blocker, 2)
+        table[2]["tag"] = "load"
+        self.assertEqual(prefixes(data, {"leaf#1"})[4].pure, (3,))
+        self.assertEqual(prefixes(data, set())[4].blocker, 3)
+        table[0]["tag"] = "loop"
+        self.assertEqual(prefixes(data, {"leaf#1"})[3].blocker, 0)
+
+    def test_switch_prefixes_keep_branches_independent(self):
+        table = [
+            inst(0, "switch_br", cases=[dict(body=[1]), dict(body=[2])], elseBody=[3]),
+            dict(index=1, tag="call", opaque=True),
+            inst(2, "call", callee=dict(identity=identity("leaf#1"))),
+            inst(3, "call", callee=dict(identity=identity("leaf#1"))),
+            inst(4, "call", callee=dict(identity=identity("leaf#1"))),
+        ]
+        data = dict(instructions=table, body=[0, 4])
+        f = prefixes(data, {"leaf#1"})
+        self.assertIsNone(f[2].blocker)
+        self.assertIsNone(f[3].blocker)
+        self.assertEqual(f[4].blocker, 1)
+
+    def test_scalar_leaf_effect_summary_is_closed(self):
+        r = dict(schema="zag.air-focus.v2", instructions=[inst(0, "arg"), inst(1, "ret")])
+        self.assertTrue(scalar_leaf(r))
+        for tag in ("call", "store", "load", "assembly", "ret_ptr", "new_unmodeled_op"):
+            self.assertFalse(scalar_leaf(dict(r, instructions=[inst(2, tag)])))
+        self.assertFalse(scalar_leaf(dict(r, schema="zag.air-focus.v1")))
+
 
     def test_spill_requires_a_single_reaching_store(self):
         view, slot = pointer("slice", True), pointer("one")

@@ -107,9 +107,11 @@ def verify(src, directory, work, policy, timeout, *, prove_arguments=False):
             boundary.append("Forwarded conditions apply only along the listed direct paths into each wrapper. "
                             "Other entries and opaque arguments remain unverified.")
         if evidence["incoming"]["frameReview"]:
-            boundary.append("Region transfers prove spatial implications only. Each caller still owes the listed "
-                            "entry bounds, live readable storage, and preservation through the call. "
-                            "The frame review lists candidate effects and does not discharge them.")
+            boundary.append("Each slice transfer needs the listed entry bounds and live initialized storage. "
+                            "A conditional frame assumes defined sequential execution, fresh local storage, "
+                            "ordinary memory and any listed separation from the actual return area. "
+                            "An open frame also requires preservation across the caller prefix. "
+                            "The separate frame review is a diagnostic index.")
     return dict(format="zag/air-native/1", complete=False, status="conditional", boundary=boundary,
                 policy=regions.digest(policy), libraries={n: regions.digest(b) for n, b in libs.items()},
                 goals=[asdict(g) for g in proof.goals], sites=proof.sites, theory=theory, replay=replay,
@@ -179,6 +181,10 @@ def run(opts, publish):
             scalar = sum(bool(s["scalarGoals"]) for s in calls)
             pending = sum(len(s["unprovedRegions"]) for s in calls)
             print(f"Incoming calls {len(calls)} · with numerical requirements {scalar} · open regions {pending}")
+            frames = [t["frame"] for s in calls for t in s["regionTransfers"]]
+            if frames:
+                passed = sum(f["status"] == "conditional" for f in frames)
+                print(f"Caller prefixes · {passed} conditional frames · {len(frames) - passed} open")
         print("Conditional scope")
         for reason in data["boundary"]:
             print("  " + reason)

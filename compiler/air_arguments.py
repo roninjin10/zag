@@ -9,6 +9,7 @@ import json
 from types import SimpleNamespace
 
 from .air import digest
+from .air_frame import frame, prefixes, scalar_leaf
 from .air_graph import _object, _same, _type, DIRECT_CALLS
 from .air_regions import alternatives, frame_review, transfers
 from .air_proof import CMP, NEG, Contract, bits, negate, subst
@@ -264,6 +265,7 @@ def project(proof, src, directory, contracts, records, *, wrappers=None):
     projections = sorted(directory.glob("*.caller"))
     for path in projections:
         require(path.is_file() and not path.is_symlink() and path.stem.isdecimal(), "bad projection path")
+    leaves = {n for n, r in records.items() if scalar_leaf(r)}
     via = forwarded(projections, wrappers)
     incoming = {name: [] for name in via}
     outgoing = {name: [] for name in via}
@@ -297,6 +299,7 @@ def project(proof, src, directory, contracts, records, *, wrappers=None):
             if facts := present_facts(c):
                 summaries[ins["index"]] = facts
             calls.append((ins, guards, target, c))
+        frames_at = None
         for ins, guards, target, c in calls:
             args = ins["arguments"]
             if target in via:
@@ -325,6 +328,11 @@ def project(proof, src, directory, contracts, records, *, wrappers=None):
                                *(negate(subst(f, env)) for f in c.either[:-1]))
             goals = [x["goals"][0] for x in proof.sites[first:]]
             regions = transfers(proof, record, args, c)
+            if regions:
+                if frames_at is None:
+                    frames_at = prefixes(record, leaves)
+                for transfer in regions:
+                    transfer["frame"] = frame(proof, record, frames_at[proof.idx], transfer)
             branches = alternatives(proof, projection, args, c)
             for row in branches:
                 producer = row["returnedBy"]
