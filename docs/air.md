@@ -36,6 +36,13 @@ copy helpers. A successful growth of nonzero size must put the requested end
 within the new memory length. The caller can use that result only after
 establishing the callee's entry facts.
 
+The caller can supply unused stack and memory capacity without initializing it.
+The stack starts with the first `r1` words initialized and EVM memory with the
+first `r3` bytes. The run loop preserves those properties at the updated lengths.
+On RETURN or REVERT the published output interval must fit inside initialized
+memory. The destination in the byte-copy unit and the jump-destination bitmap
+can start empty. Both fill loops prove the initialized extent on exit.
+
 `--json` includes every goal, its use sites and root signatures. An AIR site
 uses an instruction index within a resolved function. The JSON field
 `sites[].line` is that index, not a Zig source line. Sites on multiple paths
@@ -43,6 +50,17 @@ can share one universally quantified theorem. Receipts bind source hashes,
 resolved bodies, policy, goals and the replayed theory. `--against` recaptures
 and replays before comparing the receipt. `--plan` performs capture and
 generates goals only. `--require-complete` rejects this conditional scope.
+
+### Replay the regression fixture with stock Zig
+
+Run `python3 tests/air_guillotine.py "$GUILLOTINE"` from the repository root.
+CI compiles the same Zag policy, checks the [captured AIR](../examples/guillotine/air-v3.json.gz)
+against the pinned source bytes, reconstructs all implications and replays
+them. This exercises an earlier compiler capture. Fresh verification of current
+code uses `check-air`. To reproduce the fixture, add `--capture new.json.gz` to
+a successful live check and compare the decompressed data. The fixture contains
+the structured exporter records under [Guillotine’s license](../examples/guillotine/LICENSE).
+A receipt binds the exact records that were used.
 
 ## Check another program
 
@@ -87,9 +105,10 @@ Indices start at zero.
 | --- | --- |
 | `sizes` | Required extent in elements for each many-pointer argument. Scalar parameter i is `pi`. By default a many pointer has an independent extent `ni`, a slice carries its length and a single pointer has extent one. |
 | `track`, `slots`, `writes` | Track a fixed-size scalar array by argument index. `ri` is the incoming value of slot i and `oi` its current or outgoing value. Only the listed slots can change. Ordinary buffers have no tracked contents. |
+| `initial`, `initialized` | Per-argument initialized prefix required on entry and guaranteed at return, in elements. The entry default is the full extent. Every store preserves the existing prefix. Writing exactly the next element extends it by one. |
 | `requires`, `either` | Every required comparison and at least one alternative if alternatives are present. Assumed for an external root, proved at each internal call. |
 | `ensures`, `when` | Unconditional exit facts and pairs of guard and conclusion lists. `result` denotes the scalar return. Every normal return has to establish these facts. |
-| `loops` | Contracts keyed by AIR loop index. `locals` lists scalar stack cells that may change, defaulting to all initialized scalar cells. `writes` lists changing tracked slots. Each `invariant` over cells `li`, slot values and inputs must hold at entry and every backedge. |
+| `loops` | Contracts keyed by AIR loop index. `locals` lists scalar stack cells that may change, defaulting to all initialized scalar cells. `writes` lists changing tracked slots. A loop can also specify `initialized` prefixes as induction hypotheses. Each `invariant` over cells `li`, slot values and inputs must hold at entry and every backedge. |
 
 ## What a successful replay means
 
@@ -109,7 +128,8 @@ goal. The kernel checks these implications. The mapping from AIR to implications
 the compiler and the exporter remain trusted.
 
 External callers must establish the entry formulas. Supplied regions must be
-live, aligned, initialized and accessible for the entire declared extent.
+live, aligned and accessible for the entire declared extent. Input prefixes
+must be initialized, defaulting to the entire extent.
 Each mutable argument must be writable and disjoint from every other argument,
 with no concurrent interference on any region. Stack storage must be sufficient
 and every one-past address must be representable. Scalar operations must have defined Zig

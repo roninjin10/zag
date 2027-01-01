@@ -366,6 +366,7 @@ def main():
     air.add_argument("--json", action="store_true", help="include roots, contracts and proof sites")
     air.add_argument("--callers", action="store_true", help="list resolved call sites")
     air.add_argument("--require-complete", action="store_true", help="reject conditional results")
+    air.add_argument("--capture", type=Path, help="save the checked AIR graph as compressed JSON after replay")
     air.add_argument("--record", type=Path, help="create a fresh receipt after replay")
     air.add_argument("--against", type=Path, help="require an identical receipt after replay")
     air.add_argument("--timeout", type=float, default=240, help="seconds per compiler or prover invocation")

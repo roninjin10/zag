@@ -45,9 +45,10 @@ class State:
     values: dict
     cells: dict
     slots: dict
+    prefix: dict
 
     def fork(self, *facts):
-        return State(self.facts + facts, self.values.copy(), self.cells.copy(), self.slots.copy())
+        return State(self.facts + facts, self.values.copy(), self.cells.copy(), self.slots.copy(), self.prefix.copy())
 
 
 @dataclass(frozen=True)
@@ -71,7 +72,8 @@ class Contract:
         self.params, self.ret = _signature(rec)
         require(not isinstance(self.ret, tuple), "pointer escape is unsupported")
         require(isinstance(spec, dict) and not spec.keys() - {
-            "track", "slots", "writes", "requires", "either", "ensures", "when", "sizes", "loops"},
+            "track", "slots", "writes", "requires", "either", "ensures", "when", "sizes", "loops",
+            "initial", "initialized"},
             "unknown AIR contract field")
         self.track = spec.get("track")
         n = spec.get("slots", 0)
@@ -116,6 +118,15 @@ class Contract:
                 (i != self.track and self.params[i][0] == "many") for i in self.sizes)
                 and sizes.keys() <= set(map(str, self.sizes)), "invalid region size binding")
 
+        self.initial = self.prefixes(spec.get("initial", {}))
+        self.initialized = self.prefixes(spec.get("initialized", {}))
+
+    def prefixes(self, clauses):
+        require(isinstance(clauses, dict) and clauses.keys() <= {
+            str(i) for i in self.sizes if i != self.track
+        }, "invalid initialized region")
+        return {int(i): value for i, value in clauses.items()}
+
 
 class Proof:
     def __init__(self):
@@ -158,7 +169,7 @@ class Proof:
         env = self.entry = {k: k for k in sorted(c.names)}
         self.sizes = {i: subst(v, env, False) for i, v in c.sizes.items()}
         self.args = {}
-        s = State((), {}, {}, {i: f"r{i}" for i in c.slots})
+        s = State((), {}, {}, {i: f"r{i}" for i in c.slots}, self.sizes.copy())
         for i, t in enumerate(c.params):
             if isinstance(t, tuple):
                 cap = self.sizes[i]
@@ -171,17 +182,26 @@ class Proof:
             s.facts += (f"r{i} <= {2**bits(c.params[c.track][2])-1}",)
         s.facts += tuple(subst(f, env) for f in c.requires)
         paths = [s.fork(subst(f, env)) for f in c.either] if c.either else [s]
+        for path in paths:
+            for i, expr in c.initial.items():
+                bound = path.prefix[i] = subst(expr, env, False)
+                self.need(path, f"initial extent p{i}", f"({bound}) <= ({self.sizes[i]})")
         for target, val, path, idx in self.body(paths, self.rec["body"]):
             self.idx = idx
             require(target == "ret", "unresolved control transfer")
             out = {**env, **{f"o{i}": v for i, v in path.slots.items()}}
             if val is not None:
                 out["result"] = self.scalar(path, val)
+            self.prefix_goals(path, "initialized return", c.initialized, out)
             for formula in c.ensures:
                 self.need(path, "return", subst(formula, out))
             for guards, goals in c.when:
                 for goal in goals:
                     self.need(path, "conditional return", subst(goal, out), *(subst(g, out) for g in guards))
+
+    def prefix_goals(self, s, label, clauses, env):
+        for i, expr in clauses.items():
+            self.need(s, f"{label} p{i}", f"({subst(expr, env, False)}) <= ({s.prefix[i]})")
 
     def scalar(self, s, val):
         if isinstance(val, Predicate):
@@ -209,6 +229,13 @@ class Proof:
             require(p.origin in s.cells, "local load without initialization")
             return s.cells[p.origin]
         self.address(s, p, "write" if writing else "read")
+        prefix = s.prefix[p.origin]
+        if not writing and prefix != self.sizes[p.origin]:
+            self.need(s, f"initialized read p{p.origin}", f"{p.offset} < ({prefix})")
+        if writing and ast.dump(ast.parse(p.offset, mode="eval")) == ast.dump(ast.parse(prefix, mode="eval")):
+            # Writing exactly the first uninitialized element extends the prefix.
+            # All other stores at least preserve it, even for overlapping copies.
+            s.prefix[p.origin] = plus(p.offset, "1")
         if p.origin == self.c.track:
             require(p.offset.isdecimal() and int(p.offset) in self.c.slots, "dynamic tracked index")
             k = int(p.offset)
@@ -245,7 +272,12 @@ class Proof:
             else:
                 env[f"p{i}"] = self.scalar(s, arg)
         for i, size in c.sizes.items():
-            self.address(s, args[i], f"requires {name} capacity {i}", subst(size, env, False))
+            p = args[i]
+            self.address(s, p, f"requires {name} capacity {i}", subst(size, env, False))
+            if s.prefix[p.origin] != self.sizes[p.origin]:
+                needed = subst(c.initial.get(i, size), env, False)
+                self.need(s, f"requires {name} initialized {i}",
+                          f"{p.offset} + ({needed}) <= ({s.prefix[p.origin]})")
         for goal in c.requires:
             self.need(s, f"requires {name}", subst(goal, env))
         if c.either:
@@ -263,6 +295,10 @@ class Proof:
         env.update({f"o{k}": s.slots[k] for k in c.slots})
         if c.ret != "void":
             env["result"] = self.fresh(s, c.ret)
+        for i, expr in c.initialized.items():
+            p = args[i]
+            if p.offset == "0" and s.prefix[p.origin] != self.sizes[p.origin]:
+                s.prefix[p.origin] = subst(expr, env, False)
         s.facts += tuple(subst(g, env) for g in c.ensures)
         paths = [s]
         for guards, conclusions in c.when:
@@ -279,7 +315,7 @@ class Proof:
     def loop(self, s, ins):
         k = self.idx
         spec = self.c.loops.get(str(k), {})
-        require(isinstance(spec, dict) and spec.keys() <= {"locals", "writes", "invariant"},
+        require(isinstance(spec, dict) and spec.keys() <= {"locals", "writes", "invariant", "initialized"},
                 "invalid loop contract")
         touched = spec.get("locals", [j for j, v in s.cells.items() if not isinstance(v, Ptr)])
         writes = spec.get("writes", [])
@@ -288,18 +324,25 @@ class Proof:
                 not isinstance(s.cells[j], Ptr) for j in touched) and
                 all(type(j) is int and j in self.c.writes for j in writes), "invalid loop frame")
 
-        def predicates(path):
-            env = {**self.entry, **{f"o{j}": v for j, v in path.slots.items()},
+        prefixes = self.c.prefixes(spec.get("initialized", {}))
+
+        def bindings(path):
+            return {**self.entry, **{f"o{j}": v for j, v in path.slots.items()},
                    **{f"l{j}": v for j, v in path.cells.items() if isinstance(v, str)}}
-            return [subst(g, env) for g in invariants]
+
+        def predicates(path):
+            return [subst(g, bindings(path)) for g in invariants]
 
         for pred in predicates(s):
             self.need(s, "loop entry", pred)
+        self.prefix_goals(s, "initialized loop entry", prefixes, bindings(s))
         head = s.fork()
         for j in touched:
             head.cells[j] = self.fresh(head, _type(self.rec["instructions"][j]["type"])[2])
         for j in writes:
             head.slots[j] = self.fresh(head, self.c.params[self.c.track][2])
+        for i, expr in prefixes.items():
+            head.prefix[i] = subst(expr, bindings(head), False)
         head.facts += tuple(predicates(head))
         counts = self.loops.setdefault((self.name, k), [0, 0])
         counts[0] += 1
@@ -313,6 +356,7 @@ class Proof:
                 require(p.cells[j] == s.cells[j], f"loop %{k} changed framed local {j}")
             for j in s.slots.keys() - set(writes):
                 require(p.slots[j] == s.slots[j], f"loop %{k} changed framed register {j}")
+            self.prefix_goals(p, f"initialized loop %{k} preservation", prefixes, bindings(p))
             for pred in predicates(p):
                 self.need(p, f"loop %{k} preservation", pred)
 

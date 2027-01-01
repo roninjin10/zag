@@ -86,6 +86,32 @@ class AirContracts(unittest.TestCase):
                 self.spec["root.fetch"] = spec
                 self.prove()
 
+    def test_initialized_extent_is_separate_from_capacity(self):
+        self.spec["root.run"]["initial"] = {"0": "7"}
+        p = self.prove()
+        kinds = {s["kind"] for s in p.sites}
+        self.assertIn("requires root.fetch initialized 0", kinds)
+        self.assertIn("requires root.fetch capacity 0 p0", kinds)
+        self.spec["root.fetch"]["initial"] = {"0": "p1"}
+        self.assertTrue(any(s["kind"] == "initialized read p0" for s in self.prove().sites))
+
+    def test_output_prefix_needs_a_write(self):
+        self.leaf["instructions"][2]["rhs"] = dict(lit(0), type=U64)
+        self.leaf["instructions"][3] = inst(3, "store", dict(kind="void"), lhs=ref(2), rhs=lit(1))
+        self.leaf["instructions"][4]["operand"] = lit(1)
+        self.spec["root.fetch"] = {"initial": {"0": "0"}, "initialized": {"0": "1"},
+                                   "requires": ["n0 >= 1"]}
+        self.spec["root.run"].update(initial={"0": "0"}, initialized={"0": "1"})
+        p = self.prove()
+        sites = [s for s in p.sites if s["kind"] == "initialized return p0"]
+        self.assertEqual([s["method"] for s in sites], ["root.fetch", "root.run"])
+        if NATIVE:
+            replay(self.dir, p)
+            self.leaf["instructions"][2]["rhs"] = dict(lit(1), type=U64)
+            self.spec["root.fetch"]["requires"] = ["n0 >= 2"]
+            with self.assertRaisesRegex(ValueError, "root.fetch initialized return"):
+                replay(self.dir, self.prove())
+
     def test_undeclared_tracked_effect(self):
         self.leaf["instructions"][3] = inst(3, "store", dict(kind="void"), lhs=ref(2), rhs=lit(1))
         self.leaf["instructions"][2]["rhs"] = dict(lit(0), type=U64)
@@ -107,6 +133,10 @@ class AirContracts(unittest.TestCase):
     def test_caller_kernel(self):
         p = self.prove()
         self.assertEqual(replay(self.dir, p), f"kernel replay accepted {len(p.goals)}")
+        self.spec["root.run"]["initial"] = {"0": "7"}
+        with self.assertRaisesRegex(ValueError, "root.run requires root.fetch initialized"):
+            replay(self.dir, self.prove())
+        del self.spec["root.run"]["initial"]
         self.spec["root.run"]["requires"] = ["p1 <= 8"]
         with self.assertRaisesRegex(ValueError, "root.run requires root.fetch"):
             replay(self.dir, self.prove())

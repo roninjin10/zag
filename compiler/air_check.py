@@ -1,5 +1,6 @@
 """Capture each compilation unit in isolation, then discharge the joint graph."""
 from dataclasses import asdict
+import gzip
 import json
 import math
 from pathlib import Path
@@ -15,7 +16,7 @@ from .comptime import plan_section
 BOUNDARY = [
     "Only the selected resolved bodies in the listed compilation units are in scope.",
     "External callers must establish all root requirements and at least one alternative where specified.",
-    "Regions stay live, aligned, initialized and accessible without interference. One-past addresses "
+    "Regions stay live, aligned and accessible without interference. Their declared input prefixes must be initialized (full extent by default). One-past addresses "
     "are representable. Each mutable region is writable and disjoint from every other argument.",
     "Sufficient live stack storage is available for each activation.",
     "Scalar evaluation is defined under Zig rules. AIR does not preserve all source validity conditions.",
@@ -50,7 +51,7 @@ def stage(base, work, unit):
 
 def run(opts, root, flags, zig_pin, lean_pin, tools, publish):
     require(math.isfinite(opts.timeout) and opts.timeout > 0, "expected positive timeout")
-    require(not (opts.plan and (opts.against or opts.record)), "receipts require proof replay")
+    require(not (opts.plan and (opts.against or opts.record or opts.capture)), "receipts require proof replay")
     base, policy = opts.checkout.resolve(strict=True), opts.policy.read_bytes()
     zig, air = tools("zig"), tools(opts.zig_air)
     libraries = {n: (root / "lib" / n).read_bytes() for n in
@@ -72,7 +73,7 @@ def run(opts, root, flags, zig_pin, lean_pin, tools, publish):
         units = plan_section((work / "plan.o").read_bytes())
         require(isinstance(units, list) and units, "empty AIR project")
         proof = Proof()
-        captures, names = [], set()
+        captures, names, records = [], set(), {}
         for j, unit in enumerate(units):
             here = work / str(j)
             here.mkdir()
@@ -84,6 +85,8 @@ def run(opts, root, flags, zig_pin, lean_pin, tools, publish):
             graph = air_graph.load(directory, files, roots)
             require(names.isdisjoint(graph), "duplicate resolved identity across compilation units")
             names.update(graph)
+            if opts.capture:
+                records.update(graph)
             require(all(graph[n]["signature"]["callingConvention"] == air_graph._C_ABI for n in roots),
                     "expected C ABI export")
             proof.graph(graph, {} if unit["contracts"] == [] else unit["contracts"])
@@ -110,8 +113,13 @@ def run(opts, root, flags, zig_pin, lean_pin, tools, publish):
             receipt.update(theory=digest, replay=replay)
             if opts.against:
                 require(opts.against.read_bytes() == encoded(receipt), "AIR receipt mismatch")
+            outputs = []
             if opts.record:
-                publish([(opts.record, encoded(receipt), False)])
+                outputs.append((opts.record, encoded(receipt), False))
+            if opts.capture:
+                outputs.append((opts.capture, gzip.compress(encoded(records), mtime=0), False))
+            if outputs:
+                publish(outputs)
         if opts.json:
             print(encoded(dict(receipt, sites=proof.sites, goals=[asdict(g) for g in proof.goals],
                                status="plan" if opts.plan else "conditional")).decode(), end="")
