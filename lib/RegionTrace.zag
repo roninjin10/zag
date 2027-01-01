@@ -214,17 +214,17 @@ fn height(comptime t: anytype) d.Term {
     return d.term(.{ "HSub.hSub", available(t), total("takes", t) });
 }
 
-fn fits(comptime t: anytype) d.Term {
+fn heightFits(comptime t: anytype) d.Term {
     return d.term(.{ "LE.le", height(t), "cap" });
 }
 
 fn stackPrefixes() d.Decl {
     const low = .{ "LE.le", .{ "demand", "takes", "gives", "n" }, "h" };
     const high = .{ "LE.le", .{ "HAdd.hAdd", "h", .{ "growth", "takes", "gives", "n" } }, "cap" };
-    const valid = d.both(.{ "LE.le", total("takes", "n"), available("n") }, fits("n"));
+    const valid = d.both(.{ "LE.le", total("takes", "n"), available("n") }, heightFits("n"));
     const enough = .{ "LE.le", .{ "takes", "i" }, height("i") };
     const balance = eq(.{ "HAdd.hAdd", height(after_i), .{ "takes", "i" } }, .{ "HAdd.hAdd", height("i"), .{ "gives", "i" } });
-    const every = all(.{idx}, imp(before, d.both(enough, d.both(fits("i"), d.both(balance, fits(after_i))))));
+    const every = all(.{idx}, imp(before, d.both(enough, d.both(heightFits("i"), d.both(balance, heightFits(after_i))))));
     const goal = all(streams ++ .{ .{ "h", "Nat" }, .{ "cap", "Nat" }, count }, imp(low, imp(high, d.both(valid, every))));
     return d.define("StackPrefixes", .{}, "Prop", goal);
 }
