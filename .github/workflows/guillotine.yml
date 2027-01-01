@@ -83,22 +83,41 @@ jobs:
         if: "${{ !cancelled() && env.GUILLOTINE != '' }}"
         run: |
           set -euo pipefail
-          ./zag check-regions "$GUILLOTINE" --record "$RUNNER_TEMP/regions.json"
+          ./zag check-regions "$GUILLOTINE" --record "$RUNNER_TEMP/regions.json" --html "$RUNNER_TEMP/regions.html"
           test -z "$(git -C "$GUILLOTINE" status --porcelain)"
           python3 tools/install.py --prefix "$RUNNER_TEMP/installed"
           "$RUNNER_TEMP/installed/bin/zag" guide regions | cmp - docs/regions.md
-          "$RUNNER_TEMP/installed/bin/zag" check-regions "$GUILLOTINE" --against "$RUNNER_TEMP/regions.json" --explain src/core/verified_evm_mem.zig:153
+          "$RUNNER_TEMP/installed/bin/zag" check-regions "$GUILLOTINE" --against "$RUNNER_TEMP/regions.json" --explain src/core/verified_evm_mem.zig:153 --html "$RUNNER_TEMP/focus.html"
+          node tests/region_report.mjs "$RUNNER_TEMP/regions.html" "$RUNNER_TEMP/focus.html"
           test -z "$(git -C "$GUILLOTINE" status --porcelain)"
           python3 - "$RUNNER_TEMP/regions.json" >> "$GITHUB_STEP_SUMMARY" <<'PY'
           import json, sys
+          from pathlib import Path
           with open(sys.argv[1]) as f:
               r = json.load(f)
           assert r["whole_project"] is False
+          for name in ("regions.html", "focus.html"):
+              page = Path(sys.argv[1]).with_name(name).read_text()
+              view = json.loads(page.split('id="report">')[1].split("</script>")[0])
+              for key in ("proof", "replay", "declarations", "zig_inputs", "trace_theorems"):
+                  assert r[key] == view[key], (name, key)
+              assert len(view["obligations"]) == len(r["obligations"])
+              assert ("focus" in view) == (name == "focus.html")
           print("## Guillotine conditional proofs")
           print("Both source and installed checks passed.", r["replay"])
           print(len(r["zig_inputs"]), "input files,", len(r["other_src_zig_files"]), "other src Zig files.")
+          print("Download guillotine-regions for the offline report and JSON receipt.")
           print("Partial coverage. The proof assumes each profile's caller contracts.")
           print()
           for name, profile in r["profiles"].items():
               print("-", name, len(profile["methods"]), "selected declarations")
           PY
+      - name: Save the replayed report and receipt
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: guillotine-regions
+          path: |
+            ${{ runner.temp }}/regions.html
+            ${{ runner.temp }}/regions.json
+          retention-days: 14
+          if-no-files-found: error

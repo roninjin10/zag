@@ -3,7 +3,12 @@
 [Guillotine region checks](docs/regions.md) read unchanged upstream sources.
 Use `zag check-regions PATH --plan` to see scope or omit `--plan` to run
 the proofs. The command checks conditional memory obligations, overlapping
-copies and initialization. It reports incomplete project coverage.
+copies and initialization. Checks now include StackView, generated stack
+opcodes, fused handlers and overlapping two-window vector copies.
+`--html report.html` creates a searchable offline report with source lines,
+caller assumptions, coverage gaps and exact goal bounds. Regenerate region
+receipts after upgrading. Stale receipts now identify changed inputs before
+starting a new proof.
 
 Safe builds now cross-check the resolved commands with an independent
 source reader and the Zig parser's rendered source. The [safe starter](docs/safe.md)

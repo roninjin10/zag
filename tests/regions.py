@@ -10,7 +10,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from compiler import regions as r
+from compiler import region_report, regions as r
 
 
 class Regions(unittest.TestCase):
@@ -83,6 +83,52 @@ class Regions(unittest.TestCase):
         for bad in ("a", "src/other.zig:1", spec + "123", spec[:-3] + "0"):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 r.location(self.files, bad)
+
+    def test_receipt_preflight(self):
+        current = dict(format="zag.regions.1", zig_inputs={"a.zig":"a"}, libraries={"b.zag":"b"},
+                       checker={"c.py":"c"}, whole_project=False, obligations=[("gt", 1, 0)])
+        receipt = json.loads(json.dumps(dict(current, zig="Z", lean="L", replay="kernel replay accepted 1")))
+        r.receipt_preflight(receipt, current, "Z", "L")
+        for key, changed, label in (("zig_inputs", {}, "a.zig"), ("libraries", {"b.zag":"x"}, "b.zag"),
+                                    ("checker", {"c.py":"x"}, "c.py"), ("zig", "x", "pins"),
+                                    ("whole_project", 0, "whole_project"), ("obligations", [], "obligations")):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, label):
+                r.receipt_preflight(dict(receipt, **{key: changed}), current, "Z", "L")
+
+    def test_report_excerpts(self):
+        src = b"omit this line\nconst line = \"</script><example>\";"
+        key = ("test.zig", "foo", 2, "index")
+        goal = r.Obligation.make(["n <= 18446744073709551615"], "n < 18446744073709551616")
+        report = dict(sites=[dict(file=key[0], method=key[1], line=key[2], kind=key[3], goals=[0])],
+                      profiles={}, obligations=[vars(goal)])
+        page = region_report.render(report, {"test.zig":src}, {key:[(0, "test", (), "x")]})
+        self.assertNotIn(b"omit this line", page)
+        self.assertNotIn(b"</script><example>", page)
+        self.assertIn(b'"18446744073709551615"', page)
+        self.assertIn(b'"18446744073709551616"', page)
+
+    def test_offline_plan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "plan.html"
+            cmd = [ROOT / "zag", "check-regions", project, "--plan", "--html", output, "--json",
+                   "--explain", "src/core/verified_evm_mem.zig:153"]
+            payload = json.loads(subprocess.check_output(cmd))
+            original = output.read_text()
+            report = json.loads(original.split('id="report">')[1].split("</script>")[0])
+            self.assertNotIn("replay", report)
+            self.assertEqual(report["focus"], ["src/core/verified_evm_mem.zig", 153])
+            self.assertEqual(len(report["sites"]), len(report["paths"]))
+            self.assertEqual(payload["report"]["sites"], self.sites)
+            self.assertEqual(payload["report"]["obligations"], json.loads(json.dumps([vars(v) for v in self.vcs])))
+            for site, paths in zip(report["sites"], report["paths"]):
+                self.assertEqual(set(site[4]), {p[0] for p in paths})
+            self.assertIn("dst_off + i", report["source"]["src/core/verified_evm_mem.zig:153"])
+            self.assertIn("already exists", subprocess.run(cmd, capture_output=True, text=True).stdout)
+            self.assertEqual(output.read_text(), original)
+            for args in (["--html", output, "--record", output], ["--timeout", "inf"], ["--timeout", "nan"]):
+                err = subprocess.run(cmd[:3] + args, capture_output=True, text=True)
+                self.assertNotEqual(err.returncode, 0)
+                self.assertTrue("separate paths" in err.stderr or "finite and positive" in err.stderr)
 
     def test_cli_scope(self):
         def cli(*args):

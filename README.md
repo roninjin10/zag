@@ -36,12 +36,13 @@ the interpreter dispatch loop and overlapping copies.
 
 ```sh
 ./zag check-regions "$GUILLOTINE" --plan
-./zag check-regions "$GUILLOTINE" --record regions.json
+./zag check-regions "$GUILLOTINE" --record regions.json --html regions.html
 ```
 
 The first command shows coverage. The second proves the generated claims
 under the [caller contracts](docs/regions.md#one-interpreter-frame).
-Coverage is partial. Add `--require-complete` to reject it in CI.
+Open `regions.html` offline to search by function, inspect Zig source lines
+and compare each path with the proof goals. Coverage is partial. Add `--require-complete` to reject it in CI.
 
 Try a [plain Zig function](examples/safe/bytes.zig) that takes a byte
 slice. `./zag run --safe examples/safe/bytes.zig --text abc` prints `294`.

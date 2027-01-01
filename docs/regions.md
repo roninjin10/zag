@@ -33,15 +33,17 @@ on Apple Silicon and run the following. Use `zag` in place of `./zag` with
 an installed copy.
 
 ```sh
-evidence="$(mktemp -d)/regions.json"
-./zag check-regions "$G" --record "$evidence"
+out="$(mktemp -d)"
+evidence="$out/regions.json"
+./zag check-regions "$G" --record "$evidence" --html "$out/regions.html"
 ./zag check-regions "$G" --against "$evidence"
 git -C "$G" status --short
 ```
 
 A successful check prints a kernel replay count. `--record` creates a new
-receipt and refuses an existing path. `--against` reruns the proof and
-compares the entire result. A stale receipt, unsupported source shape in a
+receipt and refuses an existing path. `--against` first identifies stale
+inputs, proof libraries, checker code or tool versions. Matching inputs
+still require a new kernel replay and full result comparison. A stale receipt, unsupported source shape in a
 required body, missing input or unproved goal stops the check. A timeout
 is reported as unknown. Use `--timeout SECONDS` to change the per-process
 limit. The receipt contains hashes, assumptions, goals and provenance. It
@@ -51,6 +53,30 @@ To refuse any partial result in automation, add `--require-complete`.
 **This fails on the pinned project** even if the conditional replay passes.
 It also fails on a sparse checkout with only the selected files. Use
 `--json` with either mode. Success is labeled `plan` or `proved-conditional`.
+
+## Explore the report
+
+Open `$out/regions.html` in a browser. It works offline and includes the
+original source lines attributed to checks. Consider those excerpts before
+sharing a report from a private checkout. Each successful
+[Guillotine CI run](https://github.com/roninjin10/zag/actions/workflows/guillotine.yml)
+also publishes a `guillotine-regions` artifact with the report and receipt
+for 14 days.
+
+1. Search for `pushHandler` and compare the two comptime factories. The
+   declaration lines disambiguate their implementations.
+2. Expand a source check to see its assumptions and conclusion. Expand
+   **Normalized arithmetic** to see the smaller goal checked by the kernel.
+   Goal numbers are zero-based. Multiple paths can share a goal.
+3. Reset and select **Uncovered** to see functions without checks in the
+   selected files. Expand the list at the bottom to see other source files.
+
+Use `--plan --html plan.html` for an explicitly unproved preview. Add
+`--explain src/core/verified_evm_mem.zig:153` to open the report on the
+reverse copy. These view options preserve the full scope of the check.
+Choose new, distinct paths for the report and receipt. A failed check
+publishes neither. The HTML is for inspection. Use the JSON receipt with
+`--against` for verification.
 
 ## Look up one access
 

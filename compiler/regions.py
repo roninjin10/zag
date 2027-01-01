@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 import hashlib
 import json
+import math
 import operator
 from pathlib import Path
 import re
@@ -161,7 +162,7 @@ class Obligation:
         return Obligation(tuple(names.values()), hyps, result)
 
 
-def capture(files, *, explain=None):
+def capture(files, *, explain=None, paths_by_site=None):
     obligations, sites, reports = {}, {}, {}
     core = {p: files[CORE + p] for p in frame_regions.CORE}
     shared = core["verified_ops.zig"]
@@ -187,10 +188,10 @@ def capture(files, *, explain=None):
         def emit(name, line, kind, facts, goal):
             vc = Obligation.make(facts, goal)
             n = obligations.setdefault(vc, len(obligations))
-            # Only retain the unnormalized path for a requested location.
+            # Explanations need original names before normalization.
             # Never filter the proof, even in explanation mode.
             witness = None
-            if explain is not None and line == explain["line"]:
+            if paths_by_site is not None or (explain is not None and line == explain["line"]):
                 witness = dict(profile=profile, method=name, kind=kind, goal=n,
                                assumptions=list(dict.fromkeys(facts)), conclusion=goal)
             pending.append((name, line, kind, n, witness))
@@ -205,10 +206,13 @@ def capture(files, *, explain=None):
         for name, line, kind, n, witness in pending:
             file = paths.get(name)
             require(file in files and line > 0, f"{name}: missing source span {file}:{line}")
-            if witness and file == explain["file"] and witness not in explain["paths"]:
+            if witness and explain and line == explain["line"] and file == explain["file"] and witness not in explain["paths"]:
                 explain["paths"].append(witness)
             site = (file, name, line, kind)
             sites.setdefault(site, set()).add(n)
+            if paths_by_site is not None:
+                paths_by_site.setdefault(site, {}).setdefault(
+                    (n, profile, tuple(witness["assumptions"]), witness["conclusion"]), None)
     return reports, list(obligations), [
         dict(file=file, method=name, line=line, kind=kind, goals=sorted(indices))
         for (file, name, line, kind), indices in sorted(sites.items())
@@ -484,9 +488,36 @@ def explain_paths(detail, profiles):
             print("    - " + fact)
 
 
+def source_index(root):
+    return sorted(p.relative_to(root).as_posix() for p in (root / "src").rglob("*.zig") if p.is_file())
+
+
+def receipt_preflight(expected, report, zig_pin, lean_pin):
+    """Reject stale evidence cheaply. A match always requires a full replay."""
+    require(type(expected) is dict and expected.get("format") == report["format"],
+            "expected a Zag region receipt from --record")
+    for category in ("zig_inputs", "libraries", "checker"):
+        old, new = expected.get(category), report[category]
+        require(isinstance(old, dict), f"stale region receipt: missing {category}")
+        changed = [k for k in sorted(old.keys() | new.keys()) if old.get(k) != new.get(k)]
+        require(not changed, f"stale region receipt: {category} changed: " + ", ".join(changed))
+    require(expected.get("zig") == zig_pin and expected.get("lean") == lean_pin,
+            "stale region receipt: toolchain pins changed")
+    # JSON equality in Python otherwise considers true and 1 interchangeable.
+    for k in report:
+        require(k in expected and json.dumps(expected[k], sort_keys=True) == json.dumps(report[k], sort_keys=True),
+                f"stale region receipt: {k} changed")
+
+
 def run(opts, root, zig_pin, lean_pin, tools, publish):
-    require(opts.timeout > 0, "timeout must be positive")
+    require(math.isfinite(opts.timeout) and opts.timeout > 0, "timeout must be finite and positive")
     require(not (opts.plan and (opts.record or opts.against)), "--plan cannot produce or validate receipts")
+    outputs = [p for p in (opts.html, opts.record) if p is not None]
+    require(len(set(p.resolve() for p in outputs)) == len(outputs), "choose separate paths for the report and receipt")
+    for path in outputs:
+        require(not path.exists() and not path.is_symlink(), f"output already exists: {path}")
+        require(path.parent.is_dir(), f"missing output directory: {path.parent}")
+    previous = opts.against.read_bytes() if opts.against else None
     files = snapshot(opts.checkout)
     libraries = {n: (root / "lib" / n).read_bytes() for n in ("Regions.zag", "RegionTrace.zag", "Derive.zag", "Replay.lean")}
     modules = (Path(__file__), *(Path(m.__file__) for m in
@@ -497,10 +528,11 @@ def run(opts, root, zig_pin, lean_pin, tools, publish):
                root / "zag")
     drivers = {str(p.relative_to(root)): digest(p.read_bytes()) for p in modules}
     detail = location(files, opts.explain)
-    profiles, vcs, sites = capture(files, explain=detail)
+    paths_by_site = {} if opts.html else None
+    profiles, vcs, sites = capture(files, explain=detail, paths_by_site=paths_by_site)
     if detail is not None:
         require(detail["paths"], f"{opts.explain}: no arithmetic obligations attributed to this line")
-    index = sorted(p.relative_to(opts.checkout).as_posix() for p in (opts.checkout / "src").rglob("*.zig") if p.is_file())
+    index = source_index(opts.checkout)
     report = {
         "format": "zag.regions.1", "profile": "guillotine", "whole_project": False,
         "zig_inputs": {k: digest(v) for k, v in files.items()},
@@ -515,19 +547,30 @@ def run(opts, root, zig_pin, lean_pin, tools, publish):
     if opts.require_complete and not report["whole_project"]:
         raise ValueError("whole-project proof unavailable: conditional contracts remain and "
                          f"{len(report['other_src_zig_files'])} other src Zig files are outside this profile")
+    if previous is not None:
+        receipt_preflight(json.loads(previous), report, zig_pin, lean_pin)
     if not opts.plan:
         with tempfile.TemporaryDirectory(prefix="zag-regions-") as temp:
             proof, replay = verify(Path(temp), files, vcs, tools, libraries, opts.timeout, zig_pin, lean_pin, sites)
         report.update(proof=proof, replay=replay, zig=zig_pin, lean=lean_pin)
-        require(files == snapshot(opts.checkout), "source changed during region verification")
+        require(files == snapshot(opts.checkout) and index == source_index(opts.checkout),
+                "source or inventory changed during region verification")
         require(all((root / "lib" / k).read_bytes() == v for k, v in libraries.items()),
                 "proof library changed during verification")
         require(all(digest((root / k).read_bytes()) == v for k,v in drivers.items()),
                 "checker changed during verification")
         if opts.against:
-            require(json.loads(opts.against.read_text()) == json.loads(json.dumps(report)), "stale region receipt")
-        if opts.record:
-            publish([(opts.record, (json.dumps(report, indent=2) + "\n").encode(), False)])
+            require(previous == opts.against.read_bytes(), "receipt changed during verification")
+            require(json.dumps(json.loads(previous), sort_keys=True) == json.dumps(report, sort_keys=True),
+                    "stale region receipt: replay result changed")
+    artifacts = []
+    if opts.html:
+        from . import region_report
+        artifacts.append((opts.html, region_report.render(report, files, paths_by_site, detail), False))
+    if opts.record:
+        artifacts.append((opts.record, (json.dumps(report, indent=2) + "\n").encode(), False))
+    if artifacts:
+        publish(artifacts)
     if opts.json:
         output = {"status": "plan" if opts.plan else "proved-conditional", "report": report}
         if detail is not None:
@@ -543,6 +586,8 @@ def run(opts, root, zig_pin, lean_pin, tools, publish):
     print("Analysis only · no proofs checked" if opts.plan else report["replay"])
     print(f"{len(vcs)} arithmetic obligations + {len(TRACE)} trace claims · conditional on caller frames and trusted source extraction")
     print(f"Partial coverage · {len(report['other_src_zig_files'])} other src Zig files outside the profile")
-    print("Use --json for contracts and coverage, --require-complete to reject partial coverage")
+    if opts.html:
+        print(f"Offline report · {opts.html}")
+    print("Use --html PATH or --json to inspect coverage, --require-complete to reject partial coverage")
     if detail is not None:
         explain_paths(detail, profiles)

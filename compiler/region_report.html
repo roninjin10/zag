@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Guillotine · Zag memory checks</title>
+<style>
+:root{color-scheme:light dark;--paper:#f5f6f4;--card:#fff;--ink:#172625;--sub:#576865;--line:#d9dfdd;--accent:#006655;--wash:#e1f3eb;--gold:#8d4c0b;--glow:#fff0d6;--mono:ui-monospace,SFMono-Regular,Consolas,monospace}
+@media(prefers-color-scheme:dark){:root{--paper:#121818;--card:#192121;--ink:#eaf3ef;--sub:#adbdba;--line:#34413f;--accent:#77e0be;--wash:#183e35;--gold:#f3c689;--glow:#432f18}}
+*{box-sizing:border-box}body{margin:0;font:15px/1.5 system-ui,sans-serif;background:var(--paper);color:var(--ink);overflow-wrap:anywhere}
+main{max-width:1130px;margin:auto;padding:32px 4vw 60px}
+header,.row,.bar{display:flex;align-items:center;flex-wrap:wrap;gap:10px}header{justify-content:space-between}
+.brand{font:700 18px var(--mono);letter-spacing:-1px}.brand b{color:var(--accent)}
+h1{font-size:clamp(26px,4vw,40px);letter-spacing:-.045em;margin:28px 0 4px;line-height:1.18}
+h2{font-size:17px;margin:0}p,ul{margin:6px 0 12px}ul{padding-left:22px}small,.sub{color:var(--sub);font-size:13px}
+.tag{color:var(--accent);background:var(--wash);padding:3px 9px;border-radius:6px;font-size:12px;font-weight:600}
+.warn{color:var(--gold);background:var(--glow)}.muted{color:var(--sub);background:var(--paper)}
+.metrics{display:grid;grid-template-columns:repeat(4,1fr);border-block:1px solid var(--line);gap:20px;padding:18px 0;margin:20px 0}
+.metrics strong{font:600 23px var(--mono);letter-spacing:-1px;display:block}
+.bar{align-items:flex-end;margin:22px 0 10px}.bar label{flex:1 1 175px;min-width:0;font-size:13px;font-weight:550}.bar label:first-child{flex-grow:1.6}
+input,select,button{background:var(--card);color:var(--ink);font:inherit;border:1px solid var(--line);border-radius:8px;padding:10px 11px;height:44px}
+input,select{display:block;width:100%;font-size:16px;margin-top:4px;min-width:0}
+button,summary{cursor:pointer}button:hover,summary:hover{color:var(--accent)}
+:focus-visible{outline:3px solid var(--accent);outline-offset:1px}
+#results{display:grid;gap:10px;margin-top:14px}details.block{border:1px solid var(--line);border-radius:12px;background:var(--card);overflow:hidden}
+summary{padding:12px 15px;font-weight:600}summary small{font-weight:400}
+.file>summary{padding-block:16px}.file>summary span{font-family:var(--mono);font-size:14px}
+.fn{margin:0 12px;border-top:1px solid var(--line)}.fn>summary{font-size:14px;padding:11px 4px;font-family:var(--mono)}
+.fn .tag{font-family:system-ui,sans-serif;margin-left:8px}.fn>summary small,.file>summary small{float:right;margin-left:8px}
+.inner{padding:2px 16px 12px;color:var(--sub)}.inner p{font-size:14px}
+.site{padding:8px 0;border-top:1px dashed var(--line)}.site>summary{padding:5px 0;color:var(--ink);font-size:14px}
+code{font:13px/1.65 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere}
+.source{display:block;padding:10px 12px;border-radius:7px;background:var(--paper);color:var(--ink);margin:4px 0}
+.goal{margin:10px 0;padding:2px 14px;border-left:3px solid var(--line)}.goal code{display:block}
+.goal b,.active{color:var(--accent)}.goal b{font:600 13px/1.6 var(--mono)}
+.missing{columns:2;column-gap:28px;font:12px/1.8 var(--mono)}.missing div{break-inside:avoid}
+footer{padding-top:24px;font-size:13px;color:var(--sub)}#theory{margin-top:12px}
+@media(max-width:730px){main{padding:18px 14px}.metrics{grid-template-columns:repeat(2,1fr);gap:12px}
+.fn>summary small,.file>summary small{display:block;float:none;margin:6px 0 0}.missing{columns:1}.inner{padding-inline:6px}.fn{margin-inline:8px}}
+</style>
+<main>
+<header><div class="brand"><b>◢</b> Zag <small> / Guillotine</small></div><span id="status" class="tag warn"></span></header>
+<h1>Memory verification</h1>
+<div class="sub" id="description"></div>
+<div class="metrics" id="metrics"></div>
+<details class="block" id="scope"><summary>Scope and trusted assumptions</summary><div class="inner" id="assumptions"></div></details>
+<details class="block" id="theory"><summary>Heap properties</summary><div class="inner" id="laws"></div></details>
+<div class="bar">
+<label>Find a declaration<input type="search" id="query" placeholder="Method or source path" autocomplete="off"></label>
+<label>Source file<select id="file"><option value="">All selected files</option></select></label>
+<label>Check type<select id="mode"><option value="">All check types</option></select></label>
+<button type="button" id="reset">Reset</button>
+</div>
+<div class="sub" id="count" aria-live="polite"></div>
+<div id="results"></div>
+<footer><details><summary id="otherTitle">Other source files</summary><div class="missing" id="other"></div></details>
+<div id="stamp"></div></footer>
+<noscript>Enable JavaScript to inspect this local report. No network access is required.</noscript>
+</main>
+<script type="application/json" id="report">{{REPORT}}</script>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const report = JSON.parse($("report").textContent);
+const el = (tag, text, cls) => {
+  const x = document.createElement(tag);
+  if (text !== undefined) x.textContent = text;
+  if (cls) x.className = cls;
+  return x;
+};
+const entries = Object.entries(report.declarations).sort(([a],[b])=>a.localeCompare(b));
+const selected = entries.length, omitted = report.other_src_zig_files.length;
+const proved = Boolean(report.replay);
+const labels = {"obligations":"With obligations","partial":"Partial caller","structural":"Structural",
+                "scalar-footprint":"Scalar footprint","uncovered":"Uncovered"};
+const modes = Object.keys(labels);
+const sites = new Map();
+const key = (path,name) => path + "#" + name;
+for (const [i,site] of report.sites.entries()) {
+  const id = key(site[0],site[1]);
+  if (!sites.has(id)) sites.set(id,[]);
+  sites.get(id).push([...site, report.paths[i]]);
+}
+$("status").textContent = proved ? "Kernel replayed · conditional" : "Plan only · no proofs checked";
+if(proved) $("status").className = "tag";
+$("description").textContent = "Partial coverage. The selected checks assume valid caller contracts. Whole-project memory safety remains open.";
+for(const [value,label] of [[selected+" / "+(selected+omitted),"Files under src"],[report.sites.length,"Attributed checks"],
+  [report.obligations.length,"Arithmetic goals"],[report.trace_theorems.length,"Heap properties"]]){
+  const cell=el("div"); cell.append(el("strong",value.toLocaleString("en-US")),el("small",label)); $("metrics").append(cell);
+}
+function list(parent,items){
+  const ul=el("ul"); for(const item of items) ul.append(el("li",item)); parent.append(ul);
+}
+list($("assumptions"),report.trusted);
+$("assumptions").append(el("p","A declaration can have several goals or share a goal with another path. The counts describe the selected checks, not a percentage of safety."));
+const laws = {Forward:"Forward copy reads the original bytes.", Backward:"Backward copy reads the original bytes.",
+  ZeroFill:"All bytes in the interval are initialized to zero.",CopyEnds:"The two vector stores copy a snapshot, including when the windows overlap."};
+list($("laws"),report.trace_theorems.map(t=>t+" · "+laws[t]));
+$("laws").append(el("p","Each property includes preservation outside the destination."));
+for(const [file] of entries) $("file").add(new Option(file.slice(4),file));
+for(const mode of modes) $("mode").add(new Option(labels[mode],mode));
+const ops={add:"+",sub:"−",mul:"×",div:"div",lt:"<",gt:">",le:"≤",ge:"≥",eq:"=",ne:"≠"};
+function term(t) {
+  if(!Array.isArray(t)) return String(t);
+  const s=term(t[1])+" "+ops[t[0]]+" "+term(t[2]);
+  return ["add","sub","mul","div"].includes(t[0]) ? "("+s+")" : s;
+}
+function section(title,cls){
+  const d=el("details",undefined,cls);
+  d.append(el("summary",title)); return d;
+}
+function renderGoal(id) {
+  const v=report.obligations[id], div=el("div",undefined,"goal");
+  div.append(el("small","Goal "+id+(v.variables.length ? " · for all "+v.variables.join(", ")+" in ℕ" : "")));
+  for(const h of v.assumptions) div.append(el("code","Given "+term(h)));
+  div.append(el("b","Show "+term(v.conclusion))); return div;
+}
+function methodPanel(file,d,focus) {
+  const details=section(d.name,"fn");
+  const band=d.mode==="obligations"?"":d.mode==="uncovered"?" muted":" warn";
+  const amount=d.goals.length===1?"1 goal":d.goals.length+" goals";
+  details.firstChild.append(el("span",labels[d.mode],"tag"+band),
+      el("small","L"+d.line+(d.goals.length?" · "+amount:"")));
+  const rows=d.goals.length ? sites.get(key(file,d.name))||[] : [];
+  const show=rows.some(s=>s[2]===focus);
+  function fill(){
+    if(details.childElementCount>1)return;
+    const box=el("div",undefined,"inner");
+    if(!rows.length) box.append(el("p",d.mode==="uncovered"?"Outside the current proof scope.":"This check has no arithmetic goals."));
+    if(rows.length) box.append(el("small","Normalized goals use natural numbers. Subtraction stops at zero. Division rounds down. Names are local to each goal."));
+    for(const [, ,line,kind,ids,paths] of rows) {
+      const group=section("L"+line+" · "+kind+" ("+ids.length+")","site");
+      function expand(){
+        if(group.childElementCount>1)return;
+        group.append(el("code",report.source[file+":"+line],"source"));
+        for(const [id,profile,assumptions,conclusion] of paths) {
+          const body=el("div",undefined,"goal");
+          body.append(el("small",profile+" · source path → goal "+id));
+          for(const index of assumptions) body.append(el("code","Given "+report.facts[index]));
+          body.append(el("b","Show "+conclusion));
+          group.append(body);
+        }
+        const normalized=section("Normalized arithmetic · "+ids.length+" distinct in this check","site");
+        for(const id of ids) normalized.append(renderGoal(id));
+        group.append(normalized);
+      }
+      group.addEventListener("toggle",()=>{if(group.open)expand()});
+      if(line===focus){group.open=true;expand()}
+      box.append(group);
+    }
+    for(const name of d.profiles) {
+      const prof=report.profiles[name];
+      const limits=section("Assumptions and limits · "+name,"site");
+      list(limits,[...prof.external_preconditions,...prof.limits]);
+      box.append(limits);
+    }
+    details.append(box);
+  }
+  details.addEventListener("toggle",()=>{if(details.open)fill()});
+  if(show){details.open=true;fill()}
+  return details;
+}
+function render(focus) {
+  const filter=$("query").value.trim().toLowerCase();
+  const mode=$("mode").value, file=$("file").value;
+  let count=0, groups=0;
+  $("results").replaceChildren();
+  for(const [path,items] of entries){
+    if(file && path!==file)continue;
+    const rows=items.filter(d=>(!mode||d.mode===mode) &&
+      (path+" "+d.name).toLowerCase().includes(filter));
+    if(!rows.length)continue;
+    groups++;
+    count+=rows.length;
+    const group=section("","block file");
+    group.open=Boolean(file||filter);
+    const unique=new Set(rows.flatMap(d=>d.goals));
+    group.firstChild.append(el("span",path),el("small",rows.length+" listed · "+unique.size+" goals"));
+    const bySource=rows.toSorted ? rows.toSorted((a,b)=>a.line-b.line) : rows;
+    for(const row of bySource) group.append(methodPanel(path,row,focus));
+    const hash=el("code","SHA-256  "+report.zig_inputs[path],"source");
+    group.append(hash);
+    $("results").append(group);
+  }
+  $("count").textContent=count ? count+" declarations in "+groups+" selected "+(groups===1?"file":"files") :
+      "No matching declarations. Change the file or check type, or reset.";
+}
+for(const name of ["file","mode"]) $(name).addEventListener("change",()=>render());
+$("query").addEventListener("input",()=>render());
+$("reset").addEventListener("click",()=>{
+  for(const id of ["query","file","mode"])$(id).value="";
+  render();
+});
+$("otherTitle").textContent=omitted+" other Zig files under src";
+$("otherTitle").parentElement.addEventListener("toggle",()=>{
+  if(!$("other").childElementCount)for(const name of report.other_src_zig_files)$("other").append(el("div",name));
+});
+$("stamp").textContent=proved ? report.replay+" · Zig "+report.zig+" · "+report.lean+" · Generated proof SHA-256 "+report.proof :
+   "Analysis only. No kernel proof was requested.";
+if(report.focus){
+  $("file").value=report.focus[0];
+  const selectedSite=report.sites.find(s=>s[0]===report.focus[0]&&s[2]===report.focus[1]);
+  if(selectedSite)$("query").value=selectedSite[1];
+}
+render(report.focus?.[1]);
+</script>
+</html>
