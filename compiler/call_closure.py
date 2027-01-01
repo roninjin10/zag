@@ -122,6 +122,36 @@ def scalar_paths(graph, counts):
     return {name: ("scalar", steps, None) for steps, name in traces.items()}
 
 
+def loan_paths(data):
+    """Partition all observed direct calls to the counter endpoints."""
+    if "countedLoans" not in data:
+        return {}
+    counters, records = data["counterOperations"], data["records"]
+    proofs = {"LoanBalance": ("loan", None, None)}
+    observed = [(k, pc, dst) for k, rec in records.items() for pc, dst in rec["calls"] if dst in counters]
+    sites = set(observed)
+    require(len(sites) == len(observed), "duplicate direct counter call")
+    for k, path in sorted(data["countedLoans"].items()):
+        a, r = path["acquire"], path["release"]
+        acq, rel = counters[a], counters[r]
+        require(acq["action"] == "add" and rel["action"] == "sub" and
+                path["receiver"] == acq["receiver"] == rel["receiver"], "inconsistent loan counter")
+        claim = (k, path["acquireAt"], a)
+        require(claim in sites and path["exits"], "missing loan acquisition")
+        sites.remove(claim)
+        args, returns = [], set()
+        for site, end, token in path["exits"]:
+            require((k, site, r) in sites and end not in returns, "unmatched release or return")
+            sites.remove((k, site, r))
+            returns.add(end)
+            args.append(token)
+        require(not any(key == k and dst in (a, r) for key, _, dst in sites), "unpaired loan call")
+        ids = acq["field"], rel["field"], path["token"]
+        proofs[f"Loan{k}At{path['acquireAt']}From{a}To{r}"] = ("loan", ids, args)
+    require(sorted(sites) == sorted(map(tuple, data["otherCounterCalls"])), "missing counter call")
+    return proofs
+
+
 def bindings(data):
     """Independently reconstruct each renaming from the checked graph."""
     graph = data["records"]
@@ -197,6 +227,7 @@ def bindings(data):
     require(len(result) == counts["withPermissionTransfer"] + counts["prefixTransfers"], "transfer count mismatch")
     result.update(spans)
     result.update(scalar_paths(graph, counts))
+    result.update(loan_paths(data))
     for k in sorted(graph):
         rec = graph[k]
         if "open" in rec:
@@ -286,6 +317,38 @@ def statement(rows):
 
     if isinstance(rows, tuple):
         kind, pos, length = rows
+        if kind == "loan":
+            if pos is not None:
+                enter, leave, token = pos
+                args = "List.nil"
+                for arg in reversed(length):
+                    args = app("List.cons", arg, args)
+                same = mk("lambda", app("actual"), app("Nat.beq", "actual", token))
+                paired = mk("eq", app("List.all", args, same), "true")
+                return mk("both", "LoanBalance", mk("both", mk("eq", enter, leave), paired))
+
+            def arrow(*xs):
+                term = xs[-1]
+                for x in reversed(xs[:-1]):
+                    term = mk("implies", x, term)
+                return term
+
+            series = arrow("Nat", "Nat")
+            args = app(app("initial", "Nat"), app("pending", series), app("spent", series),
+                       app("useAt", series), app("n", "Nat"))
+            idx, nxt = app(app("i", "Nat")), app("Nat.succ", "i")
+            left, used = app("pending", "i"), app("spent", "i")
+            debit = mk("eq", left, app("HAdd.hAdd", app("pending", nxt), app("useAt", "i")))
+            credit = mk("eq", app("spent", nxt), app("HAdd.hAdd", used, app("useAt", "i")))
+            steps = mk("all", idx, arrow(app("LT.lt", "i", "n"), mk("both", debit, credit)))
+            space = app("LT.lt", "initial", 2**64-1)
+            fits = app("LE.le", app("Nat.succ", "initial"), 2**64-1)
+            restored = mk("eq", app("HSub.hSub", app("Nat.succ", "initial"), used), "initial")
+            done = arrow(mk("eq", left, 0), mk("both", mk("eq", used, 1), restored))
+            goal = mk("both", mk("eq", app("HAdd.hAdd", left, used), 1), mk("both", fits, done))
+            summary = mk("all", idx, arrow(app("LE.le", "i", "n"), goal))
+            return mk("all", args, arrow(space, mk("eq", app("pending", 0), 1),
+                                         mk("eq", app("spent", 0), 0), steps, summary))
         if kind == "scalar":
             checked = "true"
             for op, x, y, z, left, right in pos:
@@ -385,10 +448,20 @@ def instantiate(groups):
     if not groups:
         return "program()"
     expr = []
-    rule = None
+    rule = loan = None
     for i, (label, rows) in enumerate(groups.items(), start=len(CLAIMS)):
         if isinstance(rows, tuple):
             kind, x, n = rows
+            if kind == "loan":
+                if x is None:
+                    require(label == "LoanBalance" and loan is None, "duplicate loan rule")
+                    loan = i
+                    expr.append(f'loanBalance("{label}",{i})')
+                else:
+                    require(loan is not None and len(x) == 3 and n and
+                            all(type(z) is int and 0 <= z < 2**64 for z in (*x, *n)), "invalid loan binding")
+                    expr.append(f'loanAt("{label}",{i},{loan},{x[0]},{x[1]},{x[2]},&.{{' + ",".join(map(str, n)) + "})")
+                continue
             if kind == "scalar":
                 steps = []
                 require(0 < len(x) <= 48, "invalid scalar path length")

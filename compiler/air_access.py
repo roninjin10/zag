@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import zlib
 
-from . import access_capture, access_request, access_result, access_scalar, air_host, call_closure
+from . import access_capture, access_loan, access_request, access_result, access_scalar, air_host, call_closure
 from .access_body import analyze, READ, WRITE, STORE, Origin, counted
 from .access_graph import solve, reachable, prefixes
 from .air_graph import _object
@@ -57,7 +57,7 @@ def propagate_results(bodies, saved):
         if old.scalar_sites:
             r = access_capture.decode(zlib.decompress(saved[k]))
             b = analyze(r, old.record, specialized=old.scalar_sites)
-            b.request, b.scalar_code = old.request, old.scalar_code
+            b.request, b.scalar_code, b.loan = old.request, old.scalar_code, old.loan
             bodies[k] = b
         for e in bodies[k].calls:
             users[e.target].add(k)
@@ -74,7 +74,7 @@ def propagate_results(bodies, saved):
             current = analyze(r, old.record, summaries, old.scalar_sites)
             current.scalar_code = old.scalar_code
             require(old.post is None or old.post == current.post, "nonmonotone result inference")
-            current.request = old.request
+            current.request, current.loan = old.request, old.loan
             bodies[k] = current
             if k not in summaries and current.post is not None:
                 summaries[k] = current.params, current.post
@@ -119,6 +119,7 @@ def read_graph(project, path):
             body = bodies[key] = analyze(r, digest(raw))
             body.scalar_code = access_scalar.program(r, body)
             body.request = access_request.recognize(r)
+            body.loan = access_loan.recognize(r)
             access_result.recognize(r, body)
             if body.calls and (body.prefix or body.barrier is None):
                 saved[key] = zlib.compress(raw, 1)
@@ -317,6 +318,7 @@ def report(bodies, bound, entries):
         records[k] = row
     result = dict(counts=metrics, entries=roots, barriers=dict(Counter(reason for _, reason in stopped.values())),
                   conditionalBodies=sorted(active), records=records)
+    result.update(access_loan.link(bodies))
     if "scalarSites" in metrics["all"]:
         result["scalarBoundary"] = (
             "The kernel checks the arithmetic for literal scalar paths. The structural checker binds calculations "
@@ -405,6 +407,12 @@ def run(opts, publish):
                   f"{d['admittedDirectSites']} complete-body and {d['prefixDirectSites']} prefix calls of "
                   f"{d['directSites']} direct calls · {d['unresolvedSites']} unresolved")
             print(f"Foreign entries with access requirements supplied · {bound} of {len(data['entries'])}")
+        if "countedLoans" in data:
+            rows = data["countedLoans"].values()
+            print(f"Counted loans · caller bodies {len(rows)} · paired returns {sum(len(q['exits']) for q in rows)} · "
+                  f"unmatched direct calls to these endpoints {len(data['otherCounterCalls'])} · "
+                  f"{sum(len(q['unresolved']) for q in rows)} unreachable instructions open")
+            print("  " + data["loanBoundary"])
         if "scalarSites" in c:
             print(f"Scalar invocations · {c['scalarSites']} · included in complete bodies {c['admittedScalarSites']} · "
                   f"in prefixes {c['prefixScalarSites']}")

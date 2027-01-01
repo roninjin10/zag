@@ -144,6 +144,59 @@ structural checker maps AIR to these calculations and re-evaluates the
 paths during audit. Replay with `--against` rebuilds those bindings.
 The kernel has no independent semantics for the raw AIR instruction stream.
 
+## Check a counted loan on every normal exit
+
+```sh
+./zag check-access tests/loan-example --air tests/loan-example/air \
+  --record /tmp/loans.json
+```
+
+In [the Zig example](../tests/loan-example/src/root.zig), `inspect` borrows
+an object through an optional result. A `defer` releases it. Zig emits three
+separate cleanup calls, including a return inside a loop. The checker finds
+all three and verifies the exact object passed at every site. The examples
+`missing`, `twice` and `unrelated` leave seven direct calls to the same two
+functions outside the proof. A call into `inspect` still needs its other
+memory obligations checked. Regenerate the V5 records using the command
+below in `tests/loan-example/src`.
+
+The [structural checker](../compiler/access_loan.py) identifies a unit
+increment on a field of an object returned as an optional pointer. It
+matches a unit decrement on the same field of the same receiver type in
+another function. It uses the actual direct call identities and complete
+instruction sequences for the updates. The top-level caller block tests
+the optional result. Its null arm returns immediately. Its other arm
+forwards the payload as the value of that block.
+
+Starting at the successful continuation, every normal return must immediately
+follow an ordinary direct call of the same cleanup function with that block
+value as its only argument. There may be no other direct call to either
+endpoint in the caller. Branches must target an enclosing block, and a
+repeat must target an enclosing loop. Neither can enter a sequence between
+the call and return. Every arm is inspected. `unreach` is listed separately
+and stays open. Unsupported control flow prevents a pairing.
+
+The Zag theorem `LoanBalance` proves by induction that the number of
+pending releases plus the number spent is one at every finite prefix.
+Provided the initial counter has room for the increment, at zero pending
+releases there is exactly one decrement and the two unit changes cancel.
+The structural checker assigns one pending release after the payload
+branch, preserves it on ordinary edges and consumes it at the matched
+cleanup. It establishes that all normal exits have zero pending releases.
+The kernel checks the recurrence theorem and the equality of the field
+numbers and all cleanup arguments for each matched caller. Translating
+the control flow to these premises remains trusted.
+
+Inspect `countedLoans`, `counterOperations` and `otherCounterCalls`.
+Each exit triple lists the cleanup call, return and actual SSA argument.
+The unmatched count covers direct calls to endpoints with at least one
+proved pairing. Functions with no matched caller remain in the ordinary
+inventory. The claim concerns direct operations by one caller activation.
+It provides no permission to dereference an object. Concurrent or nested
+changes to the real counter, overflow, deallocation, registry behavior,
+unreachable branches and whether the called functions are themselves
+safe remain separate obligations.
+
 ## Trace an allocation request
 
 ```sh

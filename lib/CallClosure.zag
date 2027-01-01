@@ -439,3 +439,62 @@ pub fn scalarPath(comptime label: []const u8, comptime id: usize, comptime steps
         d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, d.refl)),
     };
 }
+
+// After the successful acquisition there is one pending direct release.
+// A normal terminal has none. For every finite prefix the number already
+// spent and the number still pending must sum to one, even across loops.
+pub fn loanBalance(comptime label: []const u8, comptime id: usize) [2]d.Decl {
+    const series = imp("Nat", "Nat");
+    const vars = .{ .{ "initial", "Nat" }, .{ "pending", series }, .{ "spent", series }, .{ "useAt", series }, .{ "n", "Nat" } };
+    const when = .{ "LT.lt", "i", "n" };
+    const debit = d.eq(.{ "pending", "i" }, .{ "HAdd.hAdd", .{ "pending", next }, .{ "useAt", "i" } });
+    const credit = d.eq(.{ "spent", next }, .{ "HAdd.hAdd", .{ "spent", "i" }, .{ "useAt", "i" } });
+    const steps = all(.{index}, imp(when, d.both(debit, credit)));
+    const room = .{ "LT.lt", "initial", 18446744073709551615 };
+    const increased = .{ "Nat.succ", "initial" };
+    const fits = .{ "LE.le", increased, 18446744073709551615 };
+    const balance = d.eq(.{ "HAdd.hAdd", .{ "pending", "i" }, .{ "spent", "i" } }, 1);
+    const once = d.eq(.{ "spent", "i" }, 1);
+    const restored = d.eq(.{ "HSub.hSub", increased, .{ "spent", "i" } }, "initial");
+    const normal = imp(d.eq(.{ "pending", "i" }, 0), d.both(once, restored));
+    const summary = all(.{index}, imp(.{ "LE.le", "i", "n" }, d.both(balance, d.both(fits, normal))));
+    const goal = all(vars, imp(room, imp(d.eq(.{ "pending", 0 }, 1), imp(d.eq(.{ "spent", 0 }, 0), imp(steps, summary)))));
+    const proof = d.seq(.{
+        d.unfold(label),
+        d.intro(.{ "initial", "pending", "spent", "useAt", "n", "room", "start", "empty", "steps", "i" }),
+        d.induction("i", .{}),
+        d.branch(.{"zero"}, d.seq(.{ d.intro(.{"bound"}), d.arithmetic })),
+        d.branch(.{ "succ", "i", "ih" }, d.seq(.{
+            d.intro(.{"bound"}),
+            d.obtain("prior", .{ "ih", d.by(d.arithmetic) }),
+            d.obtain("now", .{ "steps", "i", "bound" }),
+            d.obtain("previous", "prior.1"),
+            d.obtain("decrease", "now.1"),
+            d.obtain("increase", "now.2"),
+            d.simp(.{"Nat.succ_eq_add_one"}, "decrease"),
+            d.simp(.{"Nat.succ_eq_add_one"}, "increase"),
+            d.simp(.{"Nat.succ_eq_add_one"}, null),
+            d.arithmetic,
+        })),
+    });
+    return .{
+        d.define(label, .{}, "Prop", goal),
+        d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),
+    };
+}
+
+// The caller's result slot and the two field identities come from
+// independent AIR instructions. Check every release argument.
+pub fn loanAt(comptime label: []const u8, comptime id: usize, comptime rule: usize, comptime addField: u64, comptime subField: u64, comptime token: u64, comptime actuals: []const u64) [2]d.Decl {
+    const fmt = @import("std").fmt.comptimePrint;
+    var args = d.term("List.nil");
+    for (0..actuals.len) |i| args = d.term(.{ "List.cons", actuals[actuals.len - 1 - i], args });
+    const same = d.lambda(.{"actual"}, .{ "Nat.beq", "actual", token });
+    const paired = d.eq(.{ "List.all", args, same }, "true");
+    const goal = d.both("LoanBalance", d.both(d.eq(addField, subField), paired));
+    const witness = .{ "And.intro", fmt("Zag.checked{d}", .{rule}), .{ "And.intro", "rfl", "rfl" } };
+    return .{
+        d.define(label, .{}, "Prop", goal),
+        d.theorem(fmt("Zag.checked{d}", .{id}), d.claim(label, d.exact(witness))),
+    };
+}

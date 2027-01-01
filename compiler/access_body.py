@@ -93,6 +93,7 @@ class Body:
     instantiations: dict = field(default_factory=dict)
     bounds: list = field(default_factory=list)
     request: dict | None = None
+    loan: dict | None = None
     construction: dict | None = None
     minimum_sites: list = field(default_factory=list)
     minima: dict = field(default_factory=dict)
