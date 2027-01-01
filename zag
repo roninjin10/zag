@@ -364,6 +364,8 @@ def main():
     air.add_argument("--zig-air", default=os.getenv("ZAG_AIR_ZIG", "zig"), help="compiler from tools/build-air")
     air.add_argument("--plan", action="store_true", help="capture and report without proving")
     air.add_argument("--json", action="store_true", help="include roots, contracts and proof sites")
+    air.add_argument("--check-arithmetic", action="store_true",
+                     help="also prove unsigned casts, ordinary add/sub/mul, division and shift bounds")
     air.add_argument("--callers", action="store_true", help="list resolved call sites")
     air.add_argument("--require-complete", action="store_true", help="reject conditional results")
     air.add_argument("--capture", type=Path, help="save the checked AIR graph as compressed JSON after replay")

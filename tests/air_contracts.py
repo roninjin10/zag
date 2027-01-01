@@ -245,6 +245,45 @@ pub const units = .{.{
         self.assertNotEqual(bad.returncode, 0)
         self.assertIn("decreases cycle.", bad.stderr)
 
+    @unittest.skipUnless(AIR, "requires ZAG_AIR_ZIG")
+    def test_recursive_borrow_initializes_at_base_case(self):
+        source = self.dir / "output.zig"
+        source.write_text("""
+noinline fn even(out: *u8, n: usize) void {
+    if (n == 0) { out.* = 2; return; }
+    odd(out, n - 1);
+}
+noinline fn odd(out: *u8, n: usize) void {
+    if (n == 0) { out.* = 3; return; }
+    even(out, n - 1);
+}
+export fn read(n: usize) u8 {
+    var out: u8 = undefined;
+    even(&out, n);
+    return out;
+}
+""")
+        policy = self.dir / "Output.zag"
+        policy.write_text("""
+const step = .{
+    .initial = .{ .@"0" = "0" }, .initialized = .{ .@"0" = "1" }, .decreases = "p1",
+};
+pub const units = .{.{
+    .file = "output.zig", .imports = .{}, .exports = .{"read"},
+    .contracts = .{ .@"output.even" = step, .@"output.odd" = step },
+}};
+""")
+        def run():
+            return subprocess.run([sys.executable, str(ZAG), "check-air", str(self.dir),
+                                   "--policy", str(policy)], capture_output=True, text=True, timeout=180)
+        good = run()
+        self.assertEqual(good.returncode, 0, good.stderr)
+        source.write_text(source.read_text().replace("out.* = 3;", ""))
+        bad = run()
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("output.odd initialized return", bad.stderr)
+
+
     def test_initialized_extent_is_separate_from_capacity(self):
         self.spec["root.run"]["initial"] = {"0": "7"}
         p = self.prove()
@@ -329,6 +368,11 @@ pub const units = .{.{
         self.assertEqual(data["calls"][0]["callee"], "source.pick")
         self.assertFalse(data["complete"])
         self.assertEqual(invoke("--against", str(receipt)).returncode, 0)
+        strict = invoke("--check-arithmetic", "--json")
+        self.assertEqual(strict.returncode, 0, strict.stderr)
+        checked = json.loads(strict.stdout)
+        self.assertTrue(checked["checkArithmetic"])
+        self.assertIn("subtraction", {s["kind"] for s in checked["sites"]})
         policy.write_text(policy.read_text().replace("p1 < n0", "p1 + 1 < n0"))
         failed = invoke()
         self.assertNotEqual(failed.returncode, 0)

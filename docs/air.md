@@ -97,6 +97,13 @@ may overlap. This check uses the actual pointer offsets and instantiated sizes
 before applying any result facts. The direct `call`, `call_never_tail` and
 `call_never_inline` forms share this rule.
 
+A nonescaping call may borrow a local scalar cell. For an output pointer the
+callee can require an empty prefix and promise one initialized element.
+For a formerly uninitialized local scalar the guarantee must use the literal
+`"1"` in the `initialized` map. The caller may read that cell only once the
+guarantee has been checked. An explicit Zig `undefined` store is accepted
+only on a private scalar allocation and removes its initialization state. A mutable call invalidates the cell’s old scalar value.
+
 The body of `pick` needs an index strictly below the available length.
 At the call in `last`, the remaining path has `n != 0`. Substitution produces
 the goal `n - 1 < n`. Strengthening the callee requirement to
@@ -114,17 +121,67 @@ Indices start at zero.
 | `track`, `slots`, `writes` | Track a fixed-size scalar array by argument index. `ri` is the incoming value of slot i and `oi` its current or outgoing value. Only the listed slots can change. Ordinary buffers have no tracked contents. |
 | `initial`, `initialized` | Per-argument initialized prefix required on entry and guaranteed at return, in elements. The entry default is the full extent. Every store preserves the existing prefix. Writing exactly the next element extends it by one. |
 | `requires`, `either` | Every required comparison and at least one alternative if alternatives are present. Assumed for an external root, proved at each internal call. |
+| `decreases` | Natural number expression over entry values. Required on both sides of a recursive call, including mutual recursion. |
 | `ensures`, `when` | Unconditional exit facts and pairs of guard and conclusion lists. `result` denotes the scalar return. Every normal return has to establish these facts. |
 | `loops` | Contracts keyed by AIR loop index. `locals` lists scalar stack cells that may change, defaulting to all initialized scalar cells. `writes` lists changing tracked slots. A loop can also specify `initialized` prefixes as induction hypotheses. Each `invariant` over cells `li`, slot values and inputs must hold at entry and every backedge. |
+
+## Byte transfers and arithmetic
+
+For `memcpy` and `memmove` the checker requires a byte-slice destination
+and a source lowered from a byte slice. It binds both length instructions to
+their original operands, checks equal lengths, proves both ranges fit and
+requires an initialized source. For `memcpy`, slices sharing an allocation
+also need a disjointness proof. A copy at the end of an initialized prefix
+extends it. Bulk writes into tracked scalar registers are unsupported.
+
+Add `--check-arithmetic` to ask for additional goals on unsigned integer
+conversions, ordinary addition, subtraction, multiplication, division and
+shifts. For a symbolic product of two variables, Zag requires each to fit
+half the result width (the right operand gets the extra bit on odd widths).
+This sufficient condition can reject valid products. Wrapping arithmetic
+still produces an arbitrary value of the result type. The option cannot
+recover source conditions that disappeared during lowering. Policies can select additional contracts with
+`@hasDecl(@import("root"), "check_arithmetic")`. A receipt records this mode.
+
+For the pinned Guillotine units the stronger run uses the same 55 entries,
+81 bodies and 72 internal calls. It checks 2,255 distinct implications. The
+default run checks 758. The sets overlap. Reproduce the stronger run with
+
+```sh
+./zag check-air "$GUILLOTINE" --policy examples/guillotine/Air.zag --check-arithmetic --record strict.json
+```
+
+The stronger policy adds three external entry bounds.
+
+| Entry | Additional input requirement |
+| --- | --- |
+| `evm_step` and `evm_run` | Initial PC below the maximum u64, leaving room for the increment at stop. |
+| `align_up_32` | Input at most 2³² − 32. |
+| `memory_gas_cost` | Word count below 2³². |
+
+Dispatch proves the PC is inside the code for internal handlers. A running
+step preserves space for the next increment. Loop contracts can use `vi`
+for an immutable scalar AIR value already available before loop entry. The
+two modular multiplication loops use this or an input parameter to bound
+the running operand. The front end recognizes the unsigned remainder
+pattern from a checked division, and splits on the order of consecutive
+unsigned squares. These inference rules remain part of the trusted front end.
 
 ## What a successful replay means
 
 The driver checks the target, record identities, source hashes, scopes,
 operand types, direct-call signatures and structured transfers. It visits
-callees before callers. It preserves facts about unchanged locations and
+callees before callers outside recursive groups. Within a strongly connected
+group each call must strictly decrease the entry measure before the caller
+can use the callee’s guarantees. For a countdown, both functions can use
+`.decreases = "p1"` if the second parameter decreases on each call. This
+justifies induction over call depth. Available stack space remains an
+assumption, and loops can still diverge.
+
+The checker preserves facts about unchanged locations and
 replaces modified ones with arbitrary values constrained by checked contracts.
 Local cells must be initialized before a load. Unsupported graph shapes, missing
-bodies, indirect calls, recursion, escaping pointers, unmodeled effects or an
+bodies, indirect calls, unranked recursion, escaping pointers, unmodeled effects or an
 unproved goal fail the run. Scalar operations can lose precision when their
 results are abstracted to arbitrary typed values.
 

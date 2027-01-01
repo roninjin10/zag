@@ -68,11 +68,12 @@ def run(opts, root, flags, zig_pin, lean_pin, tools, publish):
         for exe in (zig, air):
             require(invoke(work, [exe, "version"]) == zig_pin, "expected Zig " + zig_pin)
         (work / "policy.zig").write_bytes(policy)
-        (work / "plan.zig").write_bytes(libraries["Air.zag"])
+        mode = b"\npub const check_arithmetic = true;\n" if opts.check_arithmetic else b""
+        (work / "plan.zig").write_bytes(libraries["Air.zag"] + mode)
         invoke(work, [zig, "build-obj", "plan.zig", *flags])
         units = plan_section((work / "plan.o").read_bytes())
         require(isinstance(units, list) and units, "empty AIR project")
-        proof = Proof()
+        proof = Proof(check_arithmetic=opts.check_arithmetic)
         captures, names, records = [], set(), {}
         for j, unit in enumerate(units):
             here = work / str(j)
@@ -106,6 +107,8 @@ def run(opts, root, flags, zig_pin, lean_pin, tools, publish):
                        units=captures, calls=calls, loops=loops, complete=False, boundary=BOUNDARY,
                        goalCount=len(proof.goals), sitesDigest=regions.digest(encoded(proof.sites)),
                        goalDigest=regions.digest(encoded([asdict(g) for g in proof.goals])))
+        if opts.check_arithmetic:
+            receipt["checkArithmetic"] = True
         if opts.require_complete:
             raise ValueError("whole-project safety unproved. " + " ".join(BOUNDARY))
         if not opts.plan:

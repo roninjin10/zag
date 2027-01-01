@@ -1,8 +1,8 @@
 """Admit a closed graph of structured AIR, in DFS postorder.
 
 The exporter is trusted to describe the compiled bodies. Source hashes bind
-records to inputs, but sourceValidity (including slice metadata) is diagnostic
-only. No source-level preservation or memory safety claim follows from admission.
+records to inputs. Copy operations require anchored lengths. Other source
+validity metadata is diagnostic. Admission alone makes no safety claim.
 """
 import json
 from pathlib import Path
@@ -28,13 +28,15 @@ _BINARY = {"add", "sub", "mul", "add_wrap", "sub_wrap", "mul_wrap", "div_trunc",
 DIRECT_CALLS = {"call", "call_never_tail", "call_never_inline"}
 _TERMINATORS = {"cond_br", "switch_br", "loop", "repeat", "br", "ret"}
 _PAYLOAD = {
+    "memcpy": "lhs rhs copyLengths", "memmove": "lhs rhs copyLengths",
     "arg": "zirParameterIndex", "alloc": "allocationKind", **dict.fromkeys(DIRECT_CALLS, "callee arguments"),
     "block": "body", "loop": "body", "repeat": "target", "br": "target operand",
     "cond_br": "condition thenBody elseBody", "switch_br": "operand cases elseBody",
-    **dict.fromkeys(("ret", "bit_cast", "int_cast", "ptr_cast", "not", "load", "slice_len"),
+    **dict.fromkeys(("ret", "bit_cast", "int_cast", "ptr_cast", "not", "load", "slice_len",
+                    "slice_ptr", "ptr_slice_len_ptr", "byte_swap"),
                     "operand"),
     **dict.fromkeys(_COMPARE | _BINARY | {"store", "ptr_elem_ptr", "ptr_add", "slice",
-                                          "slice_elem_val"}, "lhs rhs"),
+                                          "slice_elem_val", "slice_elem_ptr"}, "lhs rhs"),
 }
 
 
@@ -75,6 +77,12 @@ def _type(raw):
         require(type(bits) is int and 1 <= bits <= 256
                 and raw["signedness"] in ("signed", "unsigned"), "unsupported AIR integer")
         return raw["signedness"][0] + str(bits)
+    if kind == "array":
+        _fields(raw, "kind length child layout sentinel")
+        n = raw["length"]
+        require(type(n) is int and 0 < n <= 4096 and _type(raw["child"]) == "u8" and
+                raw["sentinel"] is None and _same(raw["layout"], _layout(n, 1)), "unsupported AIR array")
+        return "array", n, "u8"
     require(kind == "pointer", "unsupported AIR type")
     _fields(raw, "kind child flags layout pointeeLayout sentinel")
     f = raw["flags"]
@@ -85,13 +93,16 @@ def _type(raw):
                               hostSizeBytes=0, bitOffset=0)) and raw["sentinel"] is None,
             "unsupported AIR pointer flags")
     if isinstance(child, tuple):
-        require(size == "one" and child[0] == "many", "unsupported nested AIR pointer")
-        n = 8
+        require(size == "one" and child[0] in ("many", "slice", "array"),
+                "unsupported nested AIR pointer")
+        n = {"many": 8, "slice": 16, "array": child[1]}[child[0]]
+        alignment = 1 if child[0] == "array" else 8
     else:
         require(child in ("u8", "u16", "u32", "u64", "u128", "u256"), "unsupported pointee")
         n = int(child[1:]) // 8
+        alignment = min(n, 16)
     require(_same(raw["layout"], _layout(16 if size == "slice" else 8, 8))
-            and _same(raw["pointeeLayout"], _layout(n, min(n, 16))), "wrong AIR pointer layout")
+            and _same(raw["pointeeLayout"], _layout(n, alignment)), "wrong AIR pointer layout")
     return size, const, child
 
 
@@ -112,6 +123,12 @@ def _ref(v, scope):
     if v["kind"] == "unit":
         _fields(v, "kind")
         return "void"
+    if v["kind"] == "bytes":
+        _fields(v, "kind type data")
+        t, data = _type(v["type"]), _array(v["data"])
+        require(_pointer(t, "array") and len(data) == t[1] and
+                all(type(b) is int and 0 <= b <= 255 for b in data), "invalid AIR byte literal")
+        return t
     _fields(v, "kind type value")
     t, n = _type(v["type"]), v["value"]
     require(v["kind"] == "constant" and type(n) is int and (t == "bool" or _integer(t)),
@@ -128,12 +145,24 @@ def _operation(tag, t, a, b=None):
     if tag == "store":
         return a == ("one", False, b) and t == "void"
     if tag == "ptr_cast":
-        return isinstance(a, tuple) and t == (a[0], True, a[2])
+        if _pointer(a, "one") and _pointer(a[2], "array") and _pointer(t, "many"):
+            return (not a[1] or t[1]) and t[2] == "u8"
+        return isinstance(a, tuple) and a[0] != "array" and t == (a[0], True, a[2])
+    if tag == "ptr_slice_len_ptr":
+        return _pointer(a, "one") and _pointer(a[2], "slice") and t == ("one", True, "u64")
+    if tag == "slice_ptr":
+        return _pointer(a, "slice") and t == ("many", a[1], a[2])
+    if tag == "bit_cast" and _pointer(a, "array"):
+        return t == f"u{8*a[1]}"
+    if tag == "byte_swap":
+        return _integer(t) and t == a and int(t[1:]) % 8 == 0
     if tag in ("ptr_elem_ptr", "ptr_add", "slice"):
         size = {"ptr_elem_ptr": "one", "ptr_add": "many", "slice": "slice"}[tag]
         return _pointer(a, "many") and b == "u64" and t == (size, a[1], a[2])
     if tag == "slice_len":
         return _pointer(a, "slice") and t == "u64"
+    if tag == "slice_elem_ptr":
+        return _pointer(a, "slice") and b == "u64" and t == ("one", a[1], a[2])
     if tag == "slice_elem_val":
         return _pointer(a, "slice") and b == "u64" and a[2] == t
     if tag == "not":
@@ -160,6 +189,7 @@ def _signature(d):
             "unsupported AIR signature")
     params = [_type(p) for p in _array(sig["parameters"])]
     result = _type(sig["returnType"])
+    require(all(not _pointer(t, "array") for t in [*params, result]), "array across AIR function boundary")
     require("noreturn" not in [*params, result] and "void" not in params
             and not _pointer(result, "one"), "unsupported AIR parameter or result")
     return params, result
@@ -232,6 +262,25 @@ def _check_body(d, visit):
                 args, ret = _signature(target)
                 require([_ref(v, scope) for v in _array(i["arguments"])] == args and t == ret,
                         "AIR call signature mismatch")
+            elif tag in ("memcpy", "memmove"):
+                # Both source lengths must still be attached to the exact
+                # slices consumed by this operation, even after AIR lowering.
+                lengths = i["copyLengths"]
+                _fields(lengths, "destination source")
+                lhs, rhs = _ref(i["lhs"], scope), _ref(i["rhs"], scope)
+                require(t == "void" and lhs == ("slice", False, "u8") and
+                        _pointer(rhs, "many") and rhs[2] == "u8" and
+                        d["sourceValidity"].get("copyLengthsAnchored") is True,
+                        "unsupported AIR copy or missing length anchor")
+                src = table[i["rhs"]["index"]]
+                require(src["tag"] == "slice_ptr", "expected a slice-backed copy source")
+                for side, original in (("destination", i["lhs"]), ("source", src["operand"])):
+                    ref = lengths[side]
+                    require(_ref(ref, scope) == "u64" and ref["kind"] == "instruction",
+                            "expected AIR slice length")
+                    length = table[ref["index"]]
+                    require(length["tag"] == "slice_len" and _same(length["operand"], original),
+                            "copy length does not belong to operand")
             elif tag == "alloc":
                 require(i["allocationKind"] == "stack" and _pointer(t, "one") and not t[1],
                         "unsupported AIR allocation")
@@ -258,12 +307,21 @@ def _check_body(d, visit):
                     "unexpected AIR outside body closure")
 
 
-def load(directory: Path, files: dict[str, bytes], roots: list[str], *, allow_cycles=False) -> dict[str, dict]:
+def load(directory: Path, files: dict[str, bytes], roots: list[str], *,
+         allow_cycles=False, focus_config=None) -> dict[str, dict]:
     """Read only the named roots and their direct/transitive call targets."""
     graph, active, declarations = {}, {}, set()
+    focused = focus_config is not None
+    config = _CONFIG
+    if focused:
+        # No CPU-specific primitives are admitted. ABI, integer widths,
+        # endianness and each memory layout remain checked independently.
+        config = {**_CONFIG, **{k: focus_config[k] for k in ("cpu", "cpuFeatures", "osVersionRange")}}
+        require(_same(focus_config, config), "unsupported focused AIR target")
 
     def visit(name):
-        require(isinstance(name, str) and re.fullmatch(r"(?:[\w-]+\.)+[A-Za-z_]\w*", name, re.ASCII),
+        pattern = r".+\.[A-Za-z_]\w*" if focused else r"(?:[\w-]+\.)+[A-Za-z_]\w*"
+        require(isinstance(name, str) and name.isprintable() and re.fullmatch(pattern, name, re.ASCII),
                 "invalid AIR function name")
         if name in graph:
             return graph[name]
@@ -279,7 +337,7 @@ def load(directory: Path, files: dict[str, bytes], roots: list[str], *, allow_cy
         _fields(d, "schema capturePoint name sourceFile sourceSha256 sourceDeclarationNode "
                 "configuration signature sourceOperationTags sourceValidityConditionsPreserved "
                 "sourceValidity body bodyTraversal instructions")
-        require(d["schema"] == "oksolc.fresh-air.v3" and d["name"] == name
+        require(d["schema"] == ("zag.air-focus.v1" if focused else "oksolc.fresh-air.v3") and d["name"] == name
                 and d["capturePoint"] == "after-sema-before-legalize"
                 and d["bodyTraversal"] == "supported-structured-containers-only",
                 "wrong AIR schema, phase or identity")
@@ -290,9 +348,13 @@ def load(directory: Path, files: dict[str, bytes], roots: list[str], *, allow_cy
         require(type(node) is int and node > 0 and (source, node) not in declarations,
                 "invalid or duplicate AIR declaration")
         declarations.add((source, node))
-        require(_same(d["configuration"], _CONFIG), "unexpected AIR configuration")
+        require(_same(d["configuration"], config), "unexpected AIR configuration")
         validity = d["sourceValidity"]
-        _fields(validity, "schema coverage complete slices")
+        if "copyLengthsAnchored" in validity:
+            require(validity["copyLengthsAnchored"] is True, "unanchored copy lengths")
+            _fields(validity, "schema coverage complete slices copyLengthsAnchored")
+        else:
+            _fields(validity, "schema coverage complete slices")
         require(validity["schema"] == "oksolc.source-validity.v1"
                 and validity["coverage"] == "runtime-slice-results"
                 and type(validity["complete"]) is bool and isinstance(validity["slices"], list)

@@ -15,19 +15,26 @@ const stackWrites = .{ 0, 1, 2 };
 const mutable = .{ 0, 1, 2, 3, 8, 9 };
 const pre = .{ "r1 <= 1024", "r3 <= r4", "r4 <= 16777215", "r5 <= 16777215",
     "r6 <= 4294967295", "r7 <= 4294967295" };
+const strict = @hasDecl(@import("root"), "check_arithmetic");
+// Step dispatch establishes the PC bound for internal handlers.
+// The host can also enter at a stop, where pc + 1 must be representable.
+const handlerPre = if (strict) pre ++ .{"r0 < r5"} else pre;
+const framePre = if (strict) pre ++ .{"r0 < 18446744073709551615"} else pre;
 const post = .{ "o1 <= 1024", "o3 <= r4" };
 // RETURN and REVERT publish a range inside initialized interpreter memory.
 const output = .{
     .{ .{"result == 2"}, .{"o8 + o9 <= o3"} },
     .{ .{"result == 3"}, .{"o8 + o9 <= o3"} },
 };
+const frameWhen = if (strict) output ++ .{.{ .{"result == 0"}, .{"o0 < 18446744073709551615"} }} else output;
+const runInvariant = if (strict) post ++ .{"o0 < 18446744073709551615"} else post;
 const frameSizes = .{ .@"1" = "1024", .@"2" = "r4", .@"3" = "r5", .@"4" = "r5", .@"5" = "r6", .@"6" = "r7" };
 const frameInput = .{ .@"1" = "r1", .@"2" = "r3" };
 const frameOutput = .{ .@"1" = "o1", .@"2" = "o3" };
 const stepInput = .{ .@"2" = "r1", .@"3" = "r3" };
 const stepOutput = .{ .@"2" = "o1", .@"3" = "o3" };
-const frame = .{ .initial = frameInput, .initialized = frameOutput, .track = 0, .slots = 10, .writes = mutable, .requires = pre, .ensures = post, .when = output, .sizes = frameSizes };
-const arithmetic = .{ .initial = .{ .@"2" = "r1" }, .initialized = .{ .@"2" = "o1" }, .track = 1, .slots = 10, .writes = stackWrites, .requires = pre, .ensures = post, .when = output, .sizes = .{ .@"2" = "1024" } };
+const frame = .{ .initial = frameInput, .initialized = frameOutput, .track = 0, .slots = 10, .writes = mutable, .requires = framePre, .ensures = post, .when = frameWhen, .sizes = frameSizes };
+const arithmetic = .{ .initial = .{ .@"2" = "r1" }, .initialized = .{ .@"2" = "o1" }, .track = 1, .slots = 10, .writes = stackWrites, .requires = handlerPre, .ensures = post, .when = frameWhen, .sizes = .{ .@"2" = "1024" } };
 
 const interpreter = .{
     .@"evm_step.evm_step" = frame,
@@ -35,37 +42,40 @@ const interpreter = .{
     .@"verified_evm.evmStep" = frame,
     .@"verified_evm.evmRun" = .{
         .initial = frameInput, .initialized = frameOutput,
-        .track = 0, .slots = 10, .writes = mutable, .requires = pre, .ensures = post, .when = output, .sizes = frameSizes,
-        .loops = .{ .@"8" = .{ .writes = mutable, .invariant = post, .initialized = frameOutput } },
+        .track = 0, .slots = 10, .writes = mutable, .requires = framePre, .ensures = post, .when = frameWhen, .sizes = frameSizes,
+        .loops = .{ .@"8" = .{ .writes = mutable, .invariant = runInvariant, .initialized = frameOutput } },
     },
+    .@"verified_evm.opMulmod" = if (strict) .{
+        .loops = .{ .@"38" = .{ .invariant = .{"l9 < p2"} } },
+    } else .{ .writes = .{} },
     .@"verified_evm.opExpByteLen" = .{ .ensures = .{"result <= 32"} },
     .@"verified_evm.stepArithBasic" = arithmetic,
     .@"verified_evm.stepArithExt" = arithmetic,
     .@"verified_evm.stepCmpBitwise" = arithmetic,
     .@"verified_evm.stepControlFlow" = .{
         .initial = .{ .@"2" = "r1" }, .initialized = .{ .@"2" = "o1" },
-        .track = 1, .slots = 10, .writes = stackWrites, .requires = pre, .ensures = post, .when = output,
+        .track = 1, .slots = 10, .writes = stackWrites, .requires = handlerPre, .ensures = post, .when = frameWhen,
         .sizes = .{ .@"2" = "1024", .@"3" = "r5" },
     },
     .@"verified_evm.stepStack" = .{
         .initial = .{ .@"2" = "r1" }, .initialized = .{ .@"2" = "o1" },
-        .track = 1, .slots = 10, .writes = stackWrites, .ensures = post, .when = output,
+        .track = 1, .slots = 10, .writes = stackWrites, .ensures = post, .when = frameWhen,
         .requires = pre ++ .{ "p0 <= 159", "r0 < r5" }, .either = .{ "p0 == 80", "p0 >= 95" },
         .sizes = .{ .@"2" = "1024", .@"3" = "r5" },
     },
     .@"verified_evm_mem.stepMcopy" = .{
         .initial = frameInput, .initialized = frameOutput,
-        .track = 0, .slots = 10, .writes = mutable, .requires = pre, .ensures = post, .when = output,
+        .track = 0, .slots = 10, .writes = mutable, .requires = handlerPre, .ensures = post, .when = frameWhen,
         .sizes = .{ .@"1" = "1024", .@"2" = "r4" },
     },
     .@"verified_evm_mem.stepMemory" = .{
         .initial = stepInput, .initialized = stepOutput,
-        .track = 1, .slots = 10, .writes = mutable, .requires = pre, .ensures = post, .when = output,
+        .track = 1, .slots = 10, .writes = mutable, .requires = handlerPre, .ensures = post, .when = frameWhen,
         .sizes = .{ .@"2" = "1024", .@"3" = "r4" },
     },
     .@"verified_evm_mem.stepDataOps" = .{
         .initial = stepInput, .initialized = stepOutput,
-        .track = 1, .slots = 10, .writes = mutable, .requires = pre, .ensures = post, .when = output,
+        .track = 1, .slots = 10, .writes = mutable, .requires = handlerPre, .ensures = post, .when = frameWhen,
         .sizes = .{ .@"2" = "1024", .@"3" = "r4", .@"4" = "r5", .@"5" = "r6", .@"6" = "r7" },
     },
     .@"verified_evm_mem.chargeGas" = .{ .track = 0, .slots = 10, .writes = .{2} },
@@ -108,6 +118,9 @@ pub const units = .{
         },
     }),
     unit("evm_loop_ops", .{ "evm_exp", "evm_mulmod", "mark_jump_dests" }, .{
+        .@"evm_loop_ops.evm_mulmod" = if (strict) .{
+            .loops = .{ .@"42" = .{ .invariant = .{"l13 < v6"} } },
+        } else .{ .writes = .{} },
         .@"evm_loop_ops.mark_jump_dests" = .{
             .initial = .{ .@"2" = "0" }, .initialized = .{ .@"2" = "p1" },
             .loops = .{ .@"13" = .{ .initialized = .{ .@"2" = "l10" } } }, .sizes = .{ .@"0" = "p1", .@"2" = "p1" } },
@@ -117,7 +130,10 @@ pub const units = .{
         .@"stack_ops.stack_swap1_top" = .{ .sizes = .{ .@"0" = "2" } },
     }),
     unit("scalar_ops", .{ "align_up_32", "block_stack_guard_fast", "block_stack_guard_ref",
-        "memory_gas_cost", "memory_word_count_fast" }, .{}),
+        "memory_gas_cost", "memory_word_count_fast" }, if (strict) .{
+        .@"scalar_ops.align_up_32" = .{ .requires = .{"p0 + 31 < 4294967296"} },
+        .@"scalar_ops.memory_gas_cost" = .{ .requires = .{"p0 < 4294967296"} },
+    } else .{}),
     unit("word256_ops", .{ "abs_two_comp", "byte_ref", "check_memory_bounds_byte1_fast",
         "check_memory_bounds_fast", "check_memory_bounds_word32_fast", "dense_jump_bounds_fast",
         "dense_jump_bounds_u16_ref", "dense_jump_bounds_u32_ref", "sdiv_sign_apply", "smod_sign_apply" }, .{}),

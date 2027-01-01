@@ -37,6 +37,14 @@ class Ptr:
     offset: str = "0"
     local: bool = False
     length: str | None = None
+    length_cell: bool = False
+    buffer_size: int | None = None
+
+
+@dataclass(frozen=True)
+class ByteArray:
+    # Only initialization is tracked. No byte value is reused after a write.
+    count: int
 
 
 @dataclass
@@ -46,9 +54,11 @@ class State:
     cells: dict
     slots: dict
     prefix: dict
+    last_square: tuple | None = None
 
     def fork(self, *facts):
-        return State(self.facts + facts, self.values.copy(), self.cells.copy(), self.slots.copy(), self.prefix.copy())
+        return State(self.facts + facts, self.values.copy(), self.cells.copy(), self.slots.copy(),
+                     self.prefix.copy(), self.last_square)
 
 
 @dataclass(frozen=True)
@@ -59,6 +69,10 @@ class Predicate:
 
 def branch(v):
     return v if isinstance(v, Predicate) else Predicate(f"{v} != 0", f"{v} == 0")
+
+
+def same_expression(x, y):
+    return ast.dump(ast.parse(x, mode="eval")) == ast.dump(ast.parse(y, mode="eval"))
 
 
 def plus(a, b):
@@ -160,7 +174,8 @@ def components(records):
 
 
 class Proof:
-    def __init__(self):
+    def __init__(self, *, check_arithmetic=False):
+        self.check_arithmetic = check_arithmetic
         self.goals = {}
         self.sites = []
         self.serial = count()
@@ -247,6 +262,8 @@ class Proof:
         return val
 
     def value(self, s, ref):
+        if ref["kind"] == "bytes":
+            return ByteArray(len(ref["data"]))
         if ref["kind"] == "unit":
             return None
         if ref["kind"] == "constant":
@@ -255,11 +272,21 @@ class Proof:
 
     def address(self, s, p, label, count="1"):
         i = p.origin
-        require(not p.local, "cannot index local storage")
+        if p.local:
+            require(p.buffer_size is not None, "cannot index scalar local storage")
+            self.need(s, label + f" local %{i}", f"{p.offset} + ({count}) <= {p.buffer_size}")
+            return
         self.need(s, label + f" p{i}", f"{p.offset} + ({count}) <= ({self.sizes[i]})")
 
     def access(self, s, p, t, writing=False, value=None):
         if p.local:
+            if p.length_cell:
+                require(not writing and p.origin in s.cells, "uninitialized slice length")
+                return s.cells[p.origin].length
+            if p.buffer_size is not None:
+                self.address(s, p, "write" if writing else "read")
+                self.check_buffer(s, p)
+                return None if writing else self.fresh(s, "u8")
             if writing:
                 s.cells[p.origin] = value
                 return
@@ -269,7 +296,7 @@ class Proof:
         prefix = s.prefix[p.origin]
         if not writing and prefix != self.sizes[p.origin]:
             self.need(s, f"initialized read p{p.origin}", f"{p.offset} < ({prefix})")
-        if writing and ast.dump(ast.parse(p.offset, mode="eval")) == ast.dump(ast.parse(prefix, mode="eval")):
+        if writing and same_expression(p.offset, prefix):
             # Writing exactly the first uninitialized element extends the prefix.
             # All other stores at least preserve it, even for overlapping copies.
             s.prefix[p.origin] = plus(p.offset, "1")
@@ -285,6 +312,34 @@ class Proof:
             return self.fresh(s, t)
 
 
+    def check_buffer(self, s, p):
+        require(p.buffer_size is not None and s.cells.get(p.origin) == ByteArray(p.buffer_size),
+                "byte buffer must be initialized before use")
+
+    def copy(self, s, i, dst, src):
+        # Graph validation binds slice_len operands to the exact slice
+        # values. Check both extents independently before granting writes.
+        lengths = i["copyLengths"]
+        n = self.value(s, lengths["destination"])
+        m = self.value(s, lengths["source"])
+        self.need(s, "copy lengths", f"{n} == {m}")
+        self.address(s, dst, "copy destination", n)
+        self.address(s, src, "copy source", n)
+        if src.local:
+            self.check_buffer(s, src)
+        else:
+            self.need(s, "copy initialized source", f"{src.offset} + ({n}) <= ({s.prefix[src.origin]})",
+                      f"({n}) != 0")
+        if i["tag"] == "memcpy" and (src.local, src.origin) == (dst.local, dst.origin):
+            self.need(s, "copy disjoint", f"{src.offset} + ({n}) <= {dst.offset}",
+                      f"{dst.offset} + ({n}) > {src.offset}", f"({n}) != 0")
+        if dst.local:
+            self.check_buffer(s, dst)
+        else:
+            require(dst.origin != self.c.track, "bulk write to tracked memory")
+            if same_expression(dst.offset, s.prefix[dst.origin]):
+                s.prefix[dst.origin] = plus(dst.offset, n)
+
     def call(self, s, ins):
         name = ins["callee"]["identity"]["name"]
         c = self.contracts[name]
@@ -298,7 +353,8 @@ class Proof:
                 if arg.local:
                     # This graph cannot retain the address. It admits no
                     # global stores, returning pointers or indirect calls.
-                    require(ty[0] == "one" and isinstance(ty[2], str) and arg.offset == "0",
+                    require(ty[0] == "one" and isinstance(ty[2], str) and arg.offset == "0"
+                            and not arg.length_cell and arg.buffer_size is None,
                             "expected a nonescaping scalar stack cell")
                     continue
                 if i == c.track:
@@ -390,17 +446,20 @@ class Proof:
         spec = self.c.loops.get(str(k), {})
         require(isinstance(spec, dict) and spec.keys() <= {"locals", "writes", "invariant", "initialized"},
                 "invalid loop contract")
-        touched = spec.get("locals", [j for j, v in s.cells.items() if not isinstance(v, Ptr)])
+        touched = spec.get("locals", [j for j, v in s.cells.items() if not isinstance(v, (Ptr, ByteArray))])
         writes = spec.get("writes", [])
         invariants = spec.get("invariant", [])
         require(isinstance(invariants, list) and all(type(j) is int and j in s.cells and
-                not isinstance(s.cells[j], Ptr) for j in touched) and
+                not isinstance(s.cells[j], (Ptr, ByteArray)) for j in touched) and
                 all(type(j) is int and j in self.c.writes for j in writes), "invalid loop frame")
 
         prefixes = self.c.prefixes(spec.get("initialized", {}))
 
         def bindings(path):
+            # SSA values at entry to the loop are immutable. Refer to
+            # these exact values at entry and at every repeat.
             return {**self.entry, **{f"o{j}": v for j, v in path.slots.items()},
+                   **{f"v{j}": v for j, v in s.values.items() if isinstance(v, str)},
                    **{f"l{j}": v for j, v in path.cells.items() if isinstance(v, str)}}
 
         def predicates(path):
@@ -478,6 +537,17 @@ class Proof:
                         more.append(p)
                 else:
                     s.values[idx] = self.eval(s, i)
+                    if self.check_arithmetic and tag == "mul" and i["lhs"] == i["rhs"]:
+                        operand, square = self.value(s, i["lhs"]), s.values[idx]
+                        earlier = s.last_square
+                        s.last_square = (operand, square)
+                        if earlier is not None:
+                            # Unsigned, non-wrapping squares are monotone.
+                            # Preserve both orders without guessing which holds.
+                            x, y = earlier
+                            more.append(s.fork(f"{x} <= {operand}", f"{y} <= {square}"))
+                            more.append(s.fork(f"{x} > {operand}", f"{y} > {square}"))
+                            continue
                     more.append(s)
             paths = more
         require(not paths, "control fell through AIR body")
@@ -493,6 +563,19 @@ class Proof:
             a = self.value(s, i["operand"])
             if tag == "load":
                 return self.access(s, a, t)
+            if tag == "ptr_slice_len_ptr":
+                require(a.local and not a.length_cell, "only local slice descriptors")
+                return replace(a, length_cell=True)
+            if tag == "slice_ptr":
+                return replace(a, length=None)
+            if tag == "ptr_cast" and t[0] == "many" and a.local and a.buffer_size is None:
+                # Only a *[N]u8 can yield a local many-pointer.
+                require(isinstance(s.cells.get(a.origin), ByteArray), "uninitialized byte array")
+                return replace(a, buffer_size=s.cells[a.origin].count)
+            if tag == "byte_swap" or (tag == "bit_cast" and isinstance(a, ByteArray)):
+                return self.fresh(s, t)
+            if tag == "int_cast" and self.check_arithmetic:
+                self.need(s, "integer cast", f"{a} < {2**bits(t)}")
             if tag in ("ptr_cast", "bit_cast", "int_cast"):
                 return a
             if tag == "slice_len":
@@ -507,16 +590,20 @@ class Proof:
             s.cells.pop(cell.origin, None)
             return
         a, b = (self.value(s, i[k]) for k in ("lhs", "rhs"))
+        if tag in ("memcpy", "memmove"):
+            return self.copy(s, i, a, b)
         if tag == "store":
             return self.access(s, a, t, True, b)
         if tag == "slice":
             self.address(s, a, "slice", b)
             return replace(a, length=b)
-        if tag in ("ptr_add", "ptr_elem_ptr", "slice_elem_val"):
+        if tag in ("ptr_add", "ptr_elem_ptr", "slice_elem_val", "slice_elem_ptr"):
             p = replace(a, offset=plus(a.offset, b))
-            if tag == "slice_elem_val":
+            if tag in ("slice_elem_val", "slice_elem_ptr"):
                 self.need(s, "slice index", f"{b} < {a.length}")
-                return self.access(s, p, t)
+                if tag == "slice_elem_val":
+                    return self.access(s, p, t)
+                p = replace(p, length=None)
             self.address(s, p, "address", "0" if tag == "ptr_add" else "1")
             return p
         if tag in CMP:
@@ -526,6 +613,43 @@ class Proof:
                 return self.fresh(s, "bool")
             op = CMP[tag]
             return Predicate(f"{a} {op} {b}", f"{a} {NEG[op]} {b}")
+        if self.check_arithmetic:
+            if tag == "add":
+                self.need(s, "addition", f"{a} + {b} < {2**bits(t)}")
+            elif tag == "sub":
+                self.need(s, "subtraction", f"{b} <= {a}")
+            elif tag == "mul":
+                if a.isdecimal() or b.isdecimal():
+                    self.need(s, "multiplication", f"({a}) * ({b}) < {2**bits(t)}")
+                else:
+                    # A sufficient pair of linear subgoals for a*b < 2^width.
+                    k = bits(t) // 2
+                    self.need(s, "multiplication left", f"{a} < {2**k}")
+                    self.need(s, "multiplication right", f"{b} < {2**(bits(t)-k)}")
+            elif tag == "div_trunc":
+                self.need(s, "division", f"{b} != 0")
+            elif tag in ("shr", "shl"):
+                self.need(s, "shift", f"{b} < {bits(t)}")
+                if tag == "shl" and a == "1":
+                    z = self.fresh(s, t)
+                    s.facts += (f"{z} >= 1",)
+                    return z
+            elif tag == "sub_wrap" and i["rhs"]["kind"] == "instruction":
+                # Recover x -% ((x / d) *% d). The dominating division
+                # already required d != 0. Both operands must match exactly.
+                table = self.rec["instructions"]
+                product = table[i["rhs"]["index"]]
+                if product["tag"] == "mul_wrap" and product["lhs"]["kind"] == "instruction":
+                    div = table[product["lhs"]["index"]]
+                    if div["tag"] == "div_trunc" and div["lhs"] == i["lhs"] and div["rhs"] == product["rhs"]:
+                        divisor = self.value(s, div["rhs"])
+                        z = self.fresh(s, t)
+                        s.facts += (f"{z} < {divisor}",)
+                        return z
+        if tag == "min" and self.check_arithmetic:
+            z = self.fresh(s, t)
+            s.facts += (f"{z} <= {a}", f"{z} <= {b}")
+            return z
         if tag == "add":
             return plus(a, b)
         if tag == "sub":
@@ -542,6 +666,10 @@ class Proof:
             unit = (1 << bits(t)) - int(b)
             if unit > 0 and unit & (unit - 1) == 0:
                 return f"(({a} // {unit}) * {unit})"
+            if self.check_arithmetic:
+                z = self.fresh(s, t)
+                s.facts += (f"{z} <= {b}",)
+                return z
         require(tag in ("add_wrap", "mul_wrap", "sub_wrap", "min", "mul", "shr", "shl",
                         "bit_and", "bit_or", "xor", "div_trunc"), f"unmodeled AIR {tag}")
         return self.fresh(s, t)
