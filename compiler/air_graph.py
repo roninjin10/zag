@@ -25,9 +25,10 @@ _C_ABI = {"aarch64_aapcs_darwin": {"incoming_stack_alignment": None}}
 _COMPARE = {"cmp_eq", "cmp_neq", "cmp_lt", "cmp_lte", "cmp_gt", "cmp_gte"}
 _BINARY = {"add", "sub", "mul", "add_wrap", "sub_wrap", "mul_wrap", "div_trunc",
            "bit_and", "bit_or", "xor", "shl", "shr", "min"}
+DIRECT_CALLS = {"call", "call_never_tail", "call_never_inline"}
 _TERMINATORS = {"cond_br", "switch_br", "loop", "repeat", "br", "ret"}
 _PAYLOAD = {
-    "arg": "zirParameterIndex", "alloc": "allocationKind", "call": "callee arguments",
+    "arg": "zirParameterIndex", "alloc": "allocationKind", **dict.fromkeys(DIRECT_CALLS, "callee arguments"),
     "block": "body", "loop": "body", "repeat": "target", "br": "target operand",
     "cond_br": "condition thenBody elseBody", "switch_br": "operand cases elseBody",
     **dict.fromkeys(("ret", "bit_cast", "int_cast", "ptr_cast", "not", "load", "slice_len"),
@@ -220,7 +221,7 @@ def _check_body(d, visit):
                 require(all(a[1] < b[0] for a, b in zip(ranges, ranges[1:])),
                         "overlapping AIR switch ranges")
                 walk(i["elseBody"], scope.copy(), targets)
-            elif tag == "call":
+            elif tag in DIRECT_CALLS:
                 callee = i["callee"]
                 _fields(callee, "kind identity")
                 require(callee["kind"] == "function", "expected direct AIR call")
@@ -263,6 +264,7 @@ def load(directory: Path, files: dict[str, bytes], roots: list[str]) -> dict[str
         active.add(name)
         path = directory / (digest(name.encode()) + ".json")
         require(path.is_file() and not path.is_symlink(), f"missing AIR definition for {name}")
+        require(path.stat().st_size, f"empty AIR record for {name}. Capture with fresh Zig caches")
         d = json.loads(path.read_bytes(), object_pairs_hook=_object)
         _fields(d, "schema capturePoint name sourceFile sourceSha256 sourceDeclarationNode "
                 "configuration signature sourceOperationTags sourceValidityConditionsPreserved "

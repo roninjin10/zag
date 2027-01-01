@@ -80,7 +80,10 @@ def run(opts, root, flags, zig_pin, lean_pin, tools, publish):
             files, hashes, roots = stage(base, here, unit)
             directory = here / "air"
             directory.mkdir()
+            # Reusing a ZIR cache can discard source bytes before the
+            # exporter hashes them, leaving empty or incomplete AIR.
             invoke(here, [air, "build-obj", Path(unit["file"]).name, *flags,
+                          "--cache-dir", str(here / "local"), "--global-cache-dir", str(here / "global"),
                           "-fno-incremental", "--semantic-export=" + str(directory), "-femit-bin=unit.o"])
             graph = air_graph.load(directory, files, roots)
             require(names.isdisjoint(graph), "duplicate resolved identity across compilation units")

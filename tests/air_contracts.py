@@ -86,6 +86,32 @@ class AirContracts(unittest.TestCase):
                 self.spec["root.fetch"] = spec
                 self.prove()
 
+    def test_shared_origin_needs_separation(self):
+        a = pointer("many")
+        self.leaf["signature"]["parameters"] = [a, a]
+        self.leaf["instructions"][1]["type"] = a
+        self.leaf["instructions"][2]["rhs"] = dict(lit(0), type=U64)
+        self.entry["body"] = list(range(5))
+        self.entry["instructions"][2:] = [
+            inst(2, "ptr_add", a, lhs=ref(0), rhs=ref(1)),
+            inst(3, "call_never_inline", U8, callee=dict(kind="function", identity=identity("root.fetch")),
+                 arguments=[ref(0), ref(2)]),
+            inst(4, "ret", operand=ref(3)),
+        ]
+        self.spec["root.fetch"] = {"sizes": {"0": "4", "1": "4"}}
+        self.spec["root.run"]["requires"] = ["p1 == 4"]
+        good = self.prove()
+        sites = [s for s in good.sites if "disjoint" in s["kind"]]
+        self.assertEqual(len(sites), 1)
+        self.assertIn(sites[0]["goals"][0], good.calls["root.run", 3, "root.fetch"])
+        self.entry["instructions"][3]["tag"] = "call_never_tail"
+        self.spec["root.run"]["requires"] = ["p1 == 3"]
+        bad = self.prove()
+        if NATIVE:
+            replay(self.dir, good)
+            with self.assertRaisesRegex(ValueError, "root.run requires root.fetch disjoint"):
+                replay(self.dir, bad)
+
     def test_initialized_extent_is_separate_from_capacity(self):
         self.spec["root.run"]["initial"] = {"0": "7"}
         p = self.prove()

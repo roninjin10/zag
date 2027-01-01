@@ -90,6 +90,13 @@ pub const units = .{.{
 }};
 ```
 
+Calls may pass two ranges of the same allocation. When either argument is
+writable the caller must prove that the two half-open intervals are disjoint.
+An empty interval is disjoint from every other range. Separate read-only views
+may overlap. This check uses the actual pointer offsets and instantiated sizes
+before applying any result facts. The direct `call`, `call_never_tail` and
+`call_never_inline` forms share this rule.
+
 The body of `pick` needs an index strictly below the available length.
 At the call in `last`, the remaining path has `n != 0`. Substitution produces
 the goal `n - 1 < n`. Strengthening the callee requirement to

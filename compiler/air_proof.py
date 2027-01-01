@@ -10,7 +10,7 @@ from dataclasses import dataclass, replace
 from itertools import count
 import re
 
-from .air_graph import _signature, _type
+from .air_graph import DIRECT_CALLS, _signature, _type
 from .capture import require, Unsupported
 from .regions import Obligation, comparison, term, variables
 
@@ -258,8 +258,7 @@ class Proof:
             if isinstance(arg, Ptr):
                 require(not arg.local, "local address passed to call")
                 j = arg.origin
-                require(j not in owners or (owners[j] and ty[1]), "aliased mutable arguments")
-                owners[j] = ty[1]
+                owners.setdefault(j, []).append(i)
                 if i == c.track:
                     require(j == self.c.track and arg.offset == "0" and
                             len(c.slots) <= len(self.c.slots) and set(c.writes) <= set(self.c.writes),
@@ -278,6 +277,19 @@ class Proof:
                 needed = subst(c.initial.get(i, size), env, False)
                 self.need(s, f"requires {name} initialized {i}",
                           f"{p.offset} + ({needed}) <= ({s.prefix[p.origin]})")
+        # Different incoming mutable regions are disjoint by the entry
+        # contract. For subregions sharing provenance we need a separate
+        # arithmetic separation proof for every pair with a writer.
+        for indices in owners.values():
+            for pos, i in enumerate(indices):
+                for j in indices[:pos]:
+                    if c.params[i][1] and c.params[j][1]:
+                        continue
+                    x, y = args[i].offset, args[j].offset
+                    a, b = subst(c.sizes[i], env, False), subst(c.sizes[j], env, False)
+                    self.need(s, f"requires {name} disjoint {j} {i}",
+                              f"{x} + ({a}) <= {y}", f"{y} + ({b}) > {x}",
+                              f"({a}) != 0", f"({b}) != 0")
         for goal in c.requires:
             self.need(s, f"requires {name}", subst(goal, env))
         if c.either:
@@ -398,7 +410,7 @@ class Proof:
                             yield from self.body([s.fork(*cond)], case["body"])
                     # Weakening. Even inputs matched above must be safe here.
                     yield from self.body([s.fork()], i["elseBody"])
-                elif tag == "call":
+                elif tag in DIRECT_CALLS:
                     for p, v in self.call(s, i):
                         p.values[idx] = v
                         more.append(p)
