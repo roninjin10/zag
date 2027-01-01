@@ -91,6 +91,7 @@ class Body:
     instantiations: dict = field(default_factory=dict)
     bounds: list = field(default_factory=list)
     request: dict | None = None
+    construction: dict | None = None
     barrier: tuple | None = None
     instructions: int = 0
 
@@ -174,7 +175,7 @@ def parameter_positions(tab, main, params):
 def analyze(r, checksum, results=None):
     params = tuple(map(kind, r["parameters"]))
     result = kind(r["result"])
-    v4 = r.get("schema") == "zag.air-access.v4"
+    v4 = r.get("schema") in {"zag.air-access.v4", "zag.air-access.v5"}
     extended = v4 or r.get("schema") == "zag.air-access.v3"
     scalar_result = result[1] in {"int", "bool", "enum", "float"}
     returns = []
@@ -574,9 +575,11 @@ def analyze(r, checksum, results=None):
                 if results and target in results and b.barrier is None:
                     signature, post = results[target]
                     edge = b.calls[-1]
-                    if post == "scalar":
+                    if post in ("scalar", "aggregate"):
+                        # A constructed result supplies a defined representation,
+                        # never the right to dereference an embedded pointer.
                         values.add(pc)
-                        b.instantiations[pc] = "scalar"
+                        b.instantiations[pc] = post
                     else:
                         p = post.root
                         base = edge.actual[p] if p < len(edge.actual) else None

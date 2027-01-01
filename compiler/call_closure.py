@@ -134,6 +134,14 @@ def bindings(data):
         rec = graph[k]
         if "open" in rec:
             rec = rec.get("prefix", {})
+        if "construction" in rec:
+            obj = rec["construction"]
+            require(rec.get("result") == "aggregate", "missing aggregate result summary")
+            result[f"Initialize{k}At{obj['load']}"] = ("leaves", obj["leaves"], [v[3] for v in obj["stores"]])
+            for pc, start, size, _ in obj["stores"]:
+                # Identical offsets and extents share a universal theorem.
+                label = f"Field{start}Size{size}In{obj['bytes']}"
+                result[label] = ("field", (start, size), obj["bytes"])
         for pc, kind, pos, length in rec.get("bounds", ()):
             require(kind in ("array", "guard", "bounded"), "unrecognised bound")
             name = f"Element{k}At{pc}"
@@ -154,6 +162,11 @@ def bindings(data):
                     graph[k]["calls"] == [[caller["multiplyAt"], mul], [transfer, dst]] and
                     graph[dst]["calls"] == [[raw, None]], "wrong byte request binding")
             result[f"Request{k}Mul{mul}At{transfer}To{dst}At{raw}"] = ("request", caller["scale"], None)
+        for k, view in sorted(data.get("requestedSlices", {}).items()):
+            dst, site = view["target"], view["callAt"]
+            factor = data["byteRequests"][dst]["caller"]["scale"]
+            require(graph[k]["calls"] == [[site, dst]], "wrong typed request binding")
+            result[f"Layout{k}At{site}To{dst}"] = ("layout", factor, view["stride"])
     return result
 
 
@@ -206,8 +219,30 @@ def statement(rows):
 
     if isinstance(rows, tuple):
         kind, pos, length = rows
+        if kind == "leaves":
+            def seq(items):
+                out = "List.nil"
+                for item in reversed(items):
+                    out = app("List.cons", item, out)
+                return out
+
+            def paths(items):
+                return seq([seq((0, *p)) for p in items])
+
+            prefix = app("List.isPrefixOf", "written", "leaf")
+            covered = app("List.any", paths(length), mk("lambda", app("written"), prefix))
+            initialized = app("List.all", paths(pos), mk("lambda", app("leaf"), covered))
+            return mk("eq", initialized, "true")
+        if kind == "field":
+            offset, width = pos
+            whole = app("HAdd.hAdd", "base", length)
+            end = app("HAdd.hAdd", app("HAdd.hAdd", "base", offset), width)
+            return mk("all", app(app("base", "Nat"), app("limit", "Nat")),
+                      mk("implies", app("LE.le", whole, "limit"), app("LE.le", end, "limit")))
         if kind == "request":
             return request_statement(pos)
+        if kind == "layout":
+            return mk("both", mk("eq", pos, length), request_statement(length))
         params = ["base", "width", "limit"]
         if kind == "count":
             def span(slot):
@@ -260,6 +295,24 @@ def instantiate(groups):
     for i, (label, rows) in enumerate(groups.items(), start=len(CLAIMS)):
         if isinstance(rows, tuple):
             kind, x, n = rows
+            if kind == "leaves":
+                def encode_paths(items):
+                    require(0 < len(items) <= 64 and all(len(p) <= 5 and all(
+                        type(k) is int and 0 <= k < 64 for k in p) for p in items), "invalid field paths")
+                    return "&.{" + ",".join("&.{" + ",".join(map(str, p)) + "}" for p in items) + "}"
+                expr.append(f'initialize("{label}",{i},{encode_paths(x)},{encode_paths(n)})')
+                continue
+            if kind == "field":
+                start, size = x
+                require(all(type(z) is int and 0 <= z < 2**64 for z in (start, size, n)),
+                        "invalid result layout")
+                expr.append(f'fieldEnd("{label}",{i},{start},{size},{n})')
+                continue
+            if kind == "layout":
+                require(rule is not None and all(type(z) is int and 0 < z < 2**64 for z in (x, n)),
+                        "invalid slice layout")
+                expr.append(f'layoutAt("{label}",{i},{rule},{x},{n})')
+                continue
             if kind == "request":
                 if x is None:
                     require(rule is None, "duplicate request rule")

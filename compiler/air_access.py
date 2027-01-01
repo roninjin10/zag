@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import zlib
 
-from . import access_capture, access_request, air_host, call_closure
+from . import access_capture, access_request, access_result, air_host, call_closure
 from .access_body import analyze, READ, WRITE, STORE, Origin, counted
 from .access_graph import solve, reachable, prefixes
 from .air_graph import _object
@@ -17,26 +17,30 @@ from .capture import require, Unsupported
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGETS = {"shared": {"evm_c_api.zig", "evm_c_api_chains.zig"}, "evmc": {"evmc_c_api.zig"}}
-BOUNDARY = [
-    "Typed-access results are conditional on valid initialized entry objects for reads, writable objects "
-    "for stores, separation from writers, and live ordinary memory without outside interference.",
-    "A read is of a live initialized typed object, including only active fields. Active union tags and "
-    "by-value argument validity are premises. An update requires initialized exclusive storage.",
-    "An optional region is required only when present. Slice permissions cover the full span. "
-    "For counted pointers the extent is in elements and must fit the address space. "
-    "Starting by-value arguments must be defined, including their active fields.",
-    "Stack slots are fresh and live throughout their lexical region and nested ordinary calls. "
-    "Stack capacity is sufficient. Scalar and register evaluations "
-    "are assumed defined. Only recorded scalar or formal-origin return summaries are available. Termination is open.",
-    "All records must be from one trusted compilation. sourceBound checks the named file only, "
-    "not imports, code generation, or build options.",
-    "Only the explicit operations supported by this projection are covered. Generation, record completeness, "
-    "Zig type and field semantics, SSA dominance, structural analysis and ABI lowering are trusted.",
-    "The kernel checks universal walk rules, element end bounds and nonempty permission implications. The structural checker "
-    "establishes their premises for the admitted subgraph.",
-    "Unresolved calls, open bodies and their callers receive no certificate from the host policy. "
-    "Uncompiled code, callback entry coverage, foreign implementations and the linked program remain outside this result.",
-]
+
+
+def boundary(constructed):
+    summaries = "scalar, initialized aggregate or formal-origin" if constructed else "scalar or formal-origin"
+    return [
+        "Typed-access results are conditional on valid initialized entry objects for reads, writable objects "
+        "for stores, separation from writers, and live ordinary memory without outside interference.",
+        "A read is of a live initialized typed object, including only active fields. Active union tags and "
+        "by-value argument validity are premises. An update requires initialized exclusive storage.",
+        "An optional region is required only when present. Slice permissions cover the full span. "
+        "For counted pointers the extent is in elements and must fit the address space. "
+        "Starting by-value arguments must be defined, including their active fields.",
+        "Stack slots are fresh and live throughout their lexical region and nested ordinary calls. "
+        "Stack capacity is sufficient. Scalar and register evaluations "
+        f"are assumed defined. Only recorded {summaries} return summaries are available. Termination is open.",
+        "All records must be from one trusted compilation. sourceBound checks the named file only, "
+        "not imports, code generation, or build options.",
+        "Only the explicit operations supported by this projection are covered. Generation, record completeness, "
+        "Zig type and field semantics, SSA dominance, structural analysis and ABI lowering are trusted.",
+        "The kernel checks universal walk rules, element end bounds and nonempty permission implications. The structural checker "
+        "establishes their premises for the admitted subgraph.",
+        "Unresolved calls, open bodies and their callers receive no certificate from the host policy. "
+        "Uncompiled code, callback entry coverage, foreign implementations and the linked program remain outside this result.",
+    ]
 
 
 def propagate_results(bodies, saved):
@@ -106,6 +110,7 @@ def read_graph(project, path):
         try:
             body = bodies[key] = analyze(r, digest(raw))
             body.request = access_request.recognize(r)
+            access_result.recognize(r, body)
             if body.calls and (body.prefix or body.barrier is None):
                 saved[key] = zlib.compress(raw, 1)
         except (ValueError, IndexError, KeyError, TypeError, AttributeError, RecursionError) as e:
@@ -259,6 +264,8 @@ def report(bodies, bound, entries):
                    sourceBound=k in bound, instructions=b.instructions,
                    calls=[[e.pc, e.target] for e in b.calls])
         if k in active:
+            if b.construction:
+                row["construction"] = b.construction
             row.update(**spans(b, active[k], b.calls), requires=active[k], local=b.events, bounds=b.bounds,
                        result=postcondition(b.post),
                        instantiations={pc: postcondition(post) for pc, post in b.instantiations.items()}, transfers=[
@@ -278,13 +285,29 @@ def report(bodies, bound, entries):
         records[k] = row
     result = dict(counts=metrics, entries=roots, barriers=dict(Counter(reason for _, reason in stopped.values())),
                   conditionalBodies=sorted(active), records=records)
+    fresh = sum(bodies[k].construction is not None for k in active)
+    if fresh:
+        result["constructedResults"] = fresh
+        result["resultBoundary"] = (
+            "Straight-line result constructors require a fresh ABI result slot. The structural checker "
+            "extracts runtime field paths and defined stores. The kernel checks path coverage and store "
+            "ends against the slot size. Padding and the targets of pointer fields receive no guarantee.")
     requests = dict(access_request.link(bodies, active))
     if requests:
         result["byteRequests"] = requests
+        layouts = dict(access_request.layout_paths(bodies, requests))
+        if layouts:
+            result["requestedSlices"] = layouts
+            result["sliceBoundary"] = (
+                "Slice evidence checks that the caller forwards its exact count, propagates an error out "
+                "of the success arm and constructs its slice at offset zero with that count. The kernel "
+                "compares element stride to the byte factor. The pointer, storage, alignment, initialized "
+                "contents and final ABI conversion remain open.")
+        other = "layout outside the listed slices" if layouts else "source element layout"
         result["requestBoundary"] = (
             "Each byte request checks the compiled multiplier, error branches, dispatch count and local "
             "undefined fill length on ordinary return. Scale is the literal factor in the caller. The zero-size "
-            "return value, source element layout, allocator identity, callback safety, alignment, storage, "
+            f"return value, {other}, allocator identity, callback safety, alignment, storage, "
             "lifetime and callers outside the matched path remain open. This grants no memory permissions.")
     return result
 
@@ -307,7 +330,7 @@ def verify(opts):
     with tempfile.TemporaryDirectory(prefix="zag-access-") as work:
         theorem = call_closure.verify(Path(work), opts.timeout, call_closure.bindings(data))
     return dict(format="zag/air-access/1", status="conditional", complete=False, scope=header,
-                host=host, population=population, configuration=config, boundary=BOUNDARY, induction=theorem, **data)
+                host=host, population=population, configuration=config, boundary=boundary("constructedResults" in data), induction=theorem, **data)
 
 
 def run(opts, publish):
@@ -337,9 +360,15 @@ def run(opts, publish):
                   f"{d['admittedDirectSites']} complete-body and {d['prefixDirectSites']} prefix calls of "
                   f"{d['directSites']} direct calls · {d['unresolvedSites']} unresolved")
             print(f"Foreign entries with access requirements supplied · {bound} of {len(data['entries'])}")
+        if "constructedResults" in data:
+            print(f"Initialized aggregate results · {data['constructedResults']}")
+            print("  " + data["resultBoundary"])
         if "byteRequests" in data:
             print(f"Checked byte request paths · {len(data['byteRequests'])} · allocator obligations remain open")
             print("  " + data["requestBoundary"])
+            if "requestedSlices" in data:
+                print(f"Slice counts and ABI strides matched to requests · {len(data['requestedSlices'])}")
+                print("  " + data["sliceBoundary"])
         print("Call paths, permissions and element bounds · " + data["induction"]["replay"])
         print("Whole-program memory safety · incomplete")
         for reason in data["boundary"]:

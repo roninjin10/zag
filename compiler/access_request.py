@@ -36,6 +36,14 @@ class Sequence:
         self.table = table
         self.it = iter(indices)
 
+    def peek(self, tag):
+        k = next(self.it, None)
+        if k is None:
+            return False
+        from itertools import chain
+        self.it = chain((k,), self.it)
+        return self.table[k][0] == tag
+
     def take(self, *expected):
         k = next(self.it, None)
         check(k is not None and matches(self.table[k], list(expected)))
@@ -119,7 +127,7 @@ def checked_request(seq, allocator):
     return dict(kind="checked", scale=width, multiply=target, multiplyAt=mul, bytes=destination, sendAt=send)
 
 
-def dispatch(seq, allocator, result):
+def dispatch(seq, allocator, result, layout):
     slot, n, address = arguments(seq, allocator)
     zero, first = seq.block()
     word = first.take("bit_cast", n, U64)
@@ -149,7 +157,7 @@ def dispatch(seq, allocator, result):
     raw = seq.table[base][2]
     saved = seq.spill(join, raw[0])
     loaded = seq.take("load", saved, raw)
-    start = seq.take("ptr_add", loaded, -4, raw, None)
+    start = seq.take("ptr_add", loaded, -4, raw, None, *([1] if layout else []))
     length = seq.take("sub", n, -4)
     span = seq.take("slice", start, length, [ANY, "slice", 2, False, False, True])
     seq.take("slice_len", span, WORD)
@@ -162,8 +170,54 @@ def dispatch(seq, allocator, result):
                 table=table, function=function, receiver=receiver)
 
 
+def allocate_slice(seq, allocator, result):
+    """Track the actual count to a call and a slice on its success arm."""
+    owner = seq.take("arg", allocator, ANY)
+    count = seq.take("arg", WORD, ANY)
+    context = seq.take("load", seq.spill(owner, allocator[0]), allocator)
+    address = seq.take("ret_addr")
+    block, body = seq.block()
+    local = body.take("load", body.spill(context, allocator[0]), allocator)
+    send = body.take("call", ANY, [local, count, address], -1)
+    target = seq.table[send][1]
+    check(integer(target))
+    unwrap = payload = body.take("try", ANY, send)
+    error = Sequence(seq.table, seq.table[payload][1])
+    code = error.take("unwrap_errunion_err", send, [ANY, "error_set"])
+    fail = error.take("wrap_errunion_err", code, [ANY, "error_union"])
+    union = seq.table[fail][2]
+    error.take("br", block, fail)
+    error.done()
+    if body.peek("ptr_cast"):
+        payload = body.take("ptr_cast", payload, [ANY, "many", ANY, False, False, ANY])
+    ptr = body.spill(payload)
+    whole = body.take("load", ptr, [seq.table[ptr][2][2], "many", ANY, False, False, ANY])
+    ty = seq.table[whole][2]
+    first = body.take("ptr_add", whole, -4, ty, None, ANY)
+    stride = seq.table[first][5]
+    check(integer(stride) and 0 < stride < 2**64)
+    length = body.take("sub", count, -4)
+    view = body.take("slice", first, length, [ANY, "slice", ty[2], False, False, ANY])
+    success = body.take("wrap_errunion_payload", view, union)
+    body.take("br", block, success)
+    body.done()
+    # The proof concerns the constructed slice before any ABI conversion.
+    # Still restrict the remainder to a return, possibly via a spill.
+    if seq.peek("alloc"):
+        scratch = seq.take("alloc", [ANY, "one", union[0], False, False, True])
+        seq.take("store_safe", scratch, block)
+        coerced = seq.take("ptr_cast", scratch, [ANY, "one", result[0], False, False, True])
+        block = seq.take("load", coerced, result)
+    else:
+        check(result == union)
+    seq.take("ret", block)
+    seq.done()
+    return dict(kind="slice", target=target, callAt=send, tryAt=unwrap, count=count, offsetAt=first, sliceAt=view, element=ty[2], stride=stride)
+
+
 def recognize(record):
-    if record.get("schema") != "zag.air-access.v4" or record["varargs"]:
+    layout = record.get("schema") == "zag.air-access.v5"
+    if not (layout or record.get("schema") == "zag.air-access.v4") or record["varargs"]:
         return None
     params, result = record["parameters"], record["result"]
     if result[1] != "error_union":
@@ -179,11 +233,13 @@ def recognize(record):
     try:
         if params == [WORD, WORD]:
             return product(Sequence(table, main), result)
+        if layout and len(params) == 2 and params[0][1] == "struct" and params[1] == WORD:
+            return allocate_slice(Sequence(table, main), params[0], result)
         if len(params) == 3 and params[0][1] == "struct" and params[1:] == [WORD, WORD]:
             try:
                 return checked_request(Sequence(table, main), params[0])
             except Different:
-                return dispatch(Sequence(table, main), params[0], result)
+                return dispatch(Sequence(table, main), params[0], result, layout)
     except Different:
         pass
     return None
@@ -201,3 +257,16 @@ def link(bodies, active):
                 target.params != b.params or not target.request or target.request["kind"] != "dispatch"):
             continue
         yield k, dict(caller=c, product=mul.request, dispatch=target.request)
+
+
+def layout_paths(bodies, requests):
+    """Match a successful slice to the exact byte request supplying it."""
+    for k, body in bodies.items():
+        view = body.request
+        if not view or view["kind"] != "slice" or view["target"] not in requests:
+            continue
+        target = view["target"]
+        factor = requests[target]["caller"]["scale"]
+        if body.params != bodies[target].params[:2] or view["stride"] != factor:
+            continue
+        yield k, view

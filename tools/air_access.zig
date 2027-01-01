@@ -78,6 +78,32 @@ fn accessRef(w: *Writer, ref: Air.Inst.Ref, zcu: *Zcu) Writer.Error!void {
     return w.writeAll(if (accessDefined(value, zcu, 0)) "-3" else "-1");
 }
 
+// This is only requested for an actual return slot with resolved layout.
+// Emit immediate subobjects, never padding or the referent of a pointer.
+// A leaf can still be initialized by a store of the entire value.
+fn accessLayout(w: *Writer, ty: Type, zcu: *Zcu, budget: *usize, depth: usize) Writer.Error!void {
+    const ip = &zcu.intern_pool;
+    try w.print("[{d},{d},", .{ @backingInt(ty.toIntern()), ty.abiSize(zcu) });
+    if (depth >= 5 or ip.indexToKey(ty.toIntern()) != .struct_type) return w.writeAll("null]");
+    const info = ip.loadStructType(ty.toIntern());
+    if (info.layout == .@"packed" or info.field_is_comptime_bits.len != 0 or
+        info.field_types.len > budget.*) return w.writeAll("null]");
+    budget.* -= info.field_types.len;
+    try w.writeByte('[');
+    for (info.field_types.get(ip), 0..) |id, i| {
+        if (i != 0) try w.writeByte(',');
+        const child = Type.fromInterned(id);
+        if (!child.hasRuntimeBits(zcu)) {
+            try w.writeAll("null");
+            continue;
+        }
+        try w.print("[{d},", .{ty.structFieldOffset(i, zcu)});
+        try accessLayout(w, child, zcu, budget, depth + 1);
+        try w.writeByte(']');
+    }
+    try w.writeAll("]]");
+}
+
 fn writeInstruction(w: *Writer, air: *const Air, index: Air.Inst.Index, visited: bool, zcu: *Zcu) Writer.Error!void {
     if (!visited) return w.writeAll(switch (air.instructions.get(@backingInt(index)).tag) {
         .call, .call_always_tail, .call_never_inline, .call_never_tail => "[\"opaque_call\"]",
@@ -101,6 +127,12 @@ fn writeInstruction(w: *Writer, air: *const Air, index: Air.Inst.Index, visited:
         .arg, .alloc, .ret_ptr => {
             try w.writeByte(',');
             try accessType(w, air.typeOfIndex(index, ip), zcu);
+            if (inst.tag == .ret_ptr) {
+                const slot = air.typeOfIndex(index, ip);
+                try w.writeByte(',');
+                var remaining: usize = 64;
+                try accessLayout(w, slot.childType(zcu), zcu, &remaining, 0);
+            }
             if (inst.tag == .arg) try w.print(",{d}", .{inst.data.arg.zir_param_index});
         },
         .call, .call_always_tail, .call_never_tail, .call_never_inline => {
@@ -272,6 +304,16 @@ fn writeInstruction(w: *Writer, air: *const Air, index: Air.Inst.Index, visited:
                 if (base.zigTypeTag(zcu) == .pointer and base.ptrInfo(zcu).flags.size == .one and base.childType(zcu).zigTypeTag(zcu) == .array) {
                     try w.print("{d}", .{base.childType(zcu).arrayLen(zcu)});
                 } else try w.writeAll("null");
+                // Zig's analyzePtrArithmetic has resolved the pointee layout.
+                // Preserve the stride even if the arithmetic offset is zero.
+                if (inst.tag == .ptr_add) {
+                    const elem = base.childType(zcu);
+                    try w.writeByte(',');
+                    switch (elem.zigTypeTag(zcu)) {
+                        .@"opaque" => try w.writeAll("null"),
+                        else => try w.print("{d}", .{elem.abiSize(zcu)}),
+                    }
+                }
                 if (inst.tag == .ptr_elem_ptr) {
                     try w.writeByte(',');
                     try accessMax(w, air, bin.rhs, zcu);

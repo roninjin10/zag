@@ -319,3 +319,54 @@ pub fn requestAt(comptime label: []const u8, comptime id: usize, comptime rule: 
         d.theorem(fmt("Zag.checked{d}", .{id}), d.claim(label, proof)),
     };
 }
+
+// The call supplies the multiplication factor. The slice supplies its
+// ABI stride. Relating these independent observations is essential.
+pub fn layoutAt(comptime label: []const u8, comptime id: usize, comptime rule: usize, comptime factor: u64, comptime stride: u64) [2]d.Decl {
+    const fmt = @import("std").fmt.comptimePrint;
+    const goal = d.both(d.eq(factor, stride), requestContract(stride));
+    const proof = d.exact(.{ "And.intro", "rfl", .{ fmt("Zag.checked{d}", .{rule}), stride } });
+    return .{
+        d.define(label, .{}, "Prop", goal),
+        d.theorem(fmt("Zag.checked{d}", .{id}), d.claim(label, proof)),
+    };
+}
+
+// A return-field store fits for every base address where its slot fits.
+// A layout is shared only when all three ABI measurements agree.
+pub fn fieldEnd(comptime label: []const u8, comptime id: usize, comptime offset: u64, comptime width: u64, comptime size: u64) [2]d.Decl {
+    const binders = .{ .{ "base", "Nat" }, .{ "limit", "Nat" } };
+    const whole = .{ "HAdd.hAdd", "base", size };
+    const end = .{ "HAdd.hAdd", .{ "HAdd.hAdd", "base", offset }, width };
+    const goal = all(binders, imp(.{ "LE.le", whole, "limit" }, .{ "LE.le", end, "limit" }));
+    const proof = d.seq(.{ d.intro(.{ "base", "limit", "valid" }), d.arithmetic });
+    return .{
+        d.define(label, .{}, "Prop", goal),
+        d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),
+    };
+}
+
+// Prefix every path with the same root. This also gives the empty
+// field path (a whole-object store) a concrete list element type.
+fn paths(comptime inputs: []const []const u8) d.Term {
+    var out = d.term("List.nil");
+    for (0..inputs.len) |i| {
+        const fields = inputs[inputs.len - 1 - i];
+        var trail = d.term("List.nil");
+        for (0..fields.len) |j| {
+            trail = d.term(.{ "List.cons", fields[fields.len - 1 - j], trail });
+        }
+        out = d.term(.{ "List.cons", .{ "List.cons", 0, trail }, out });
+    }
+    return out;
+}
+
+pub fn initialize(comptime label: []const u8, comptime id: usize, comptime leaves: []const []const u8, comptime writes: []const []const u8) [2]d.Decl {
+    const coversLeaf = d.lambda(.{"written"}, .{ "List.isPrefixOf", "written", "leaf" });
+    const ready = d.lambda(.{"leaf"}, .{ "List.any", paths(writes), coversLeaf });
+    const goal = d.eq(.{ "List.all", paths(leaves), ready }, "true");
+    return .{
+        d.define(label, .{}, "Prop", goal),
+        d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, d.refl)),
+    };
+}

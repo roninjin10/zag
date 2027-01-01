@@ -49,8 +49,11 @@ The V3 exporter retains the operands of aggregate constructors, selected
 scalar operations and the unsigned upper limit on array subscripts, including
 through value-preserving integer casts. It distinguishes defined constants
 recursively, with unknown pointer, union and packed representations left
-opaque. The V4 exporter also retains overflow operands, error payload sources, try inputs and constant error returns. V2 and V3 fixtures remain readable. Rebuild the patched compiler for new
-captures. Mixing projection versions in one graph is rejected.
+opaque. V4 adds overflow operands, error payload sources, try inputs and
+constant error returns. V5 records the element stride on pointer addition
+and the layout of aggregate result slots. V2 through V4 fixtures remain
+readable. Rebuild the patched compiler for new captures. Mixing projection
+versions in one graph is rejected.
 
 ## Trace an allocation request
 
@@ -102,11 +105,52 @@ and lack of dispatch on the zero and overflow branches. An amount of zero
 alone would not distinguish no call from a zero-byte call.
 
 These are local facts on defined execution with ordinary callback returns.
-The literal factor has yet to be linked to the caller's element layout.
+Only paths listed in `requestedSlices` have additional layout evidence.
 An undefined fill does not establish initialization. The result does not
 establish the validity of the allocator, the callback, the returned pointer
 or its alignment, extent, lifetime or eventual release. No request proof
 adds a heap permission or marks a calling body as complete.
+
+## Check the slice and the returned fields
+
+```sh
+./zag check-access tests/layout-example --air tests/layout-example/air \
+  --record /tmp/layout.json
+```
+
+The [layout fixture](../tests/layout-example/src/root.zig) uses the same
+allocator with a V5 capture. To regenerate its records, run the command
+above for a fresh capture from `tests/layout-example/src` with fresh caches.
+
+For each `requestedSlices` entry, follow `target` to the checked multiplier
+under `byteRequests`. The caller passes its count unchanged, forwards the
+error out of the slice-building block, and on success uses offset zero and
+the original count. Each `Layout` claim requires the byte factor to equal
+the element stride at the actual pointer arithmetic instruction. The
+kernel also checks the request contract at this stride. The computed
+slice length is justified relative to the requested size. The allocator
+still has to supply the storage, and casts, alignment, initialization,
+subsequent ABI conversions and lifetime still need evidence.
+
+The fixture also returns a structure with a nested three-word record.
+The [result checker](../compiler/access_result.py) accepts a straight-line
+sequence of field projections and defined stores into a fresh hidden
+result slot ending with a load of the complete result. Layout comes from
+the compiler. It is bounded to five levels and 64 fields. Anything beyond
+that budget requires a store of the entire corresponding value. Overlapping
+siblings, repeated stores, field reads before return, skipped leaves or an
+unknown source leave this rule inapplicable.
+
+Each `construction` lists required field paths and store positions, offsets,
+sizes and paths. On these inputs a Zag `Initialize` claim checks that every
+required path has a store to it or an ancestor. A `Field` claim checks
+each distinct store end for any base where the result slot fits. The
+checker establishes which instructions produce these paths, the order of
+stores, the definedness of their operands and the absence of intervening
+effects. The ABI must provide fresh storage with the declared layout and
+field alignment. A caller can forward the resulting value as a defined
+aggregate. A pointer within it still needs an independent origin and
+permission before use. Padding has no initialization guarantee.
 
 ## Both Guillotine library compilations
 
@@ -231,9 +275,9 @@ and their caller roots until stable. Distinct roots must be separated
 where either writes. Two arguments derived from a single root can share
 only read access. An initialized private slot can supply a read during
 an ordinary call. A forced tail call may discard its frame and stays open.
-Return summaries start empty. A body can establish a defined scalar or a
-specific formal and static subobject path only when every observed return
-agrees. A caller substitutes the actual argument's origin at that call.
+Return summaries start empty. A body can establish an initialized
+aggregate, a defined scalar, or a specific formal and static subobject path
+only when every observed return agrees. A caller substitutes the actual argument's origin at that call.
 For example, returning `&p.val` to a caller that passed `&s.child` gives
 the origin `s.child.val`. The caller still needs permission to read it.
 Private addresses, unknown values and differing paths cannot seed a summary.
