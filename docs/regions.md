@@ -65,10 +65,13 @@ for 14 days.
 
 1. Search for `pushHandler` and compare the two comptime factories. The
    declaration lines disambiguate their implementations.
-2. Expand a source check to see its assumptions and conclusion. Expand
+2. Search for `#158` to find every source check linked to goal 158, or
+   `verified_evm_mem.zig:153` to see every check on that line. Numbers
+   can change when generating a report from a different revision.
+3. Expand a source check to see its assumptions and conclusion. Expand
    **Normalized arithmetic** to see the smaller goal checked by the kernel.
    Goal numbers are zero-based. Multiple paths can share a goal.
-3. Reset and select **Uncovered** to see functions without checks in the
+4. Reset and select **Uncovered** to see functions without checks in the
    selected files. Expand the list at the bottom to see other source files.
 
 Use `--plan --html plan.html` for an explicitly unproved preview. Add
@@ -197,12 +200,14 @@ the required goals before submitting them to Lean.
 
 [RegionTrace.zag](../lib/RegionTrace.zag) defines a heap after each store
 and proves two lemmas by induction. An unwritten address keeps its original
-value. The last write to an address determines its final value. In forward
-and backward moves, each read must still see the original source byte even
-when the regions overlap. Bytes outside the destination are preserved. The
+value. The last write to an address determines its final value. The forward
+move requires `dst < src`. The backward move requires `dst > src`. Under
+those conditions, each read sees the original source byte even when the
+regions overlap. Bytes outside the destination are preserved. The
 third theorem proves exact zero-fill and preservation outside the interval.
-The fourth checks the two vector stores in `copyEnds`. Both loads use the
-original heap. Every byte in the destination comes from its corresponding
+The fourth checks the two vector stores in `copyEnds` when
+`width ≤ count ≤ 2 × width`. Both loads must precede either store and
+use the original heap. Every byte in the destination comes from its corresponding
 source byte and every byte outside it is unchanged, even with overlap.
 The checker requires the corresponding loop schedules and independently
 checks the effect definitions and postconditions. A clean Lean kernel

@@ -501,6 +501,6 @@ def analyze(raw: bytes, emit) -> dict:
             "Conditional spatial and stack bounds. External contracts include the imported implementations "
             "and block prevalidation. No proof of gas, opcode results, allocation lifetime or dispatch.",
             "chargeGas is an exact forwarding call. Test helpers, other handler files and native code "
-            "are outside the region proof.",
+            "are outside this reader.",
         ],
     }

@@ -44,6 +44,16 @@ for (const path of process.argv.slice(2)) {
     }
     $("reset").events.click();
     assert.equal($("results").childElementCount, Object.keys(data.declarations).length);
+    $("query").value = "verified_evm_mem.zig:153";
+    $("query").events.input();
+    assert.match($("count").text, /^1 declaration in /);
+    assert.match($("results").text, /L153 · read mem/);
+    assert.doesNotMatch($("results").text, /L147 · read mem/);
+    const site = data.sites.find(s => s[0].endsWith("verified_evm_mem.zig") && s[2] === 153 && s[3] === "read mem");
+    $("query").value = "#" + site[4][0];
+    $("query").events.input();
+    assert.match($("results").text, /memmoveBytes/);
+    assert.match($("results").text, /L153 · read mem/);
     $("query").value = "pushHandler";
     $("query").events.input();
     assert.match($("results").text, /pushHandler/);

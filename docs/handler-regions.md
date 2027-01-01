@@ -83,6 +83,9 @@ The width fits the limit and the offset is at most the remaining room.
 Copy gas uses the constant 3. Byte-array vector accesses and overlapping
 `@memmove` rely on Zig’s specified operation semantics.
 
-These checks cover spatial bounds and stack transitions. They leave gas
-correctness, copied values, ownership across dispatch, the block validator
-and compiled machine code outside the claim.
+The separate [CopyEnds theorem](regions.md#how-proof-and-source-meet)
+covers the byte values written by the two vector stores when both windows
+are read before either store and the count is between one and two window
+widths, inclusive. The full MCOPY opcode and imported `@memmove` have no
+end-to-end value proof here. Gas correctness, ownership across dispatch,
+the block validator and compiled machine code remain outside the claim.

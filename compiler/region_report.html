@@ -46,7 +46,7 @@ footer{padding-top:24px;font-size:13px;color:var(--sub)}#theory{margin-top:12px}
 <details class="block" id="scope"><summary>Scope and trusted assumptions</summary><div class="inner" id="assumptions"></div></details>
 <details class="block" id="theory"><summary>Heap properties</summary><div class="inner" id="laws"></div></details>
 <div class="bar">
-<label>Find a declaration<input type="search" id="query" placeholder="Method or source path" autocomplete="off"></label>
+<label>Find a function, line or goal<input type="search" id="query" placeholder="pushHandler, file.zig:153 or #158" autocomplete="off"></label>
 <label>Source file<select id="file"><option value="">All selected files</option></select></label>
 <label>Check type<select id="mode"><option value="">All check types</option></select></label>
 <button type="button" id="reset">Reset</button>
@@ -93,10 +93,10 @@ function list(parent,items){
 }
 list($("assumptions"),report.trusted);
 $("assumptions").append(el("p","A declaration can have several goals or share a goal with another path. The counts describe the selected checks, not a percentage of safety."));
-const laws = {Forward:"Forward copy reads the original bytes.", Backward:"Backward copy reads the original bytes.",
-  ZeroFill:"All bytes in the interval are initialized to zero.",CopyEnds:"The two vector stores copy a snapshot, including when the windows overlap."};
+const laws = {Forward:"When dst < src, forward copy reads the original bytes.", Backward:"When dst > src, backward copy reads the original bytes.",
+  ZeroFill:"All bytes in the interval are initialized to zero.",CopyEnds:"When width ≤ count ≤ 2 × width, loading both windows before either store copies the original bytes, including when the windows overlap."};
 list($("laws"),report.trace_theorems.map(t=>t+" · "+laws[t]));
-$("laws").append(el("p","Each property includes preservation outside the destination."));
+$("laws").append(el("p","Each property preserves bytes outside the destination. These claims concern the modeled heap. Source translation and valid memory regions remain assumptions."));
 for(const [file] of entries) $("file").add(new Option(file.slice(4),file));
 for(const mode of modes) $("mode").add(new Option(labels[mode],mode));
 const ops={add:"+",sub:"−",mul:"×",div:"div",lt:"<",gt:">",le:"≤",ge:"≥",eq:"=",ne:"≠"};
@@ -115,14 +115,15 @@ function renderGoal(id) {
   for(const h of v.assumptions) div.append(el("code","Given "+term(h)));
   div.append(el("b","Show "+term(v.conclusion))); return div;
 }
-function methodPanel(file,d,focus) {
+function methodPanel(file,d,match,expandMatches) {
   const details=section(d.name,"fn");
   const band=d.mode==="obligations"?"":d.mode==="uncovered"?" muted":" warn";
   const amount=d.goals.length===1?"1 goal":d.goals.length+" goals";
   details.firstChild.append(el("span",labels[d.mode],"tag"+band),
       el("small","L"+d.line+(d.goals.length?" · "+amount:"")));
-  const rows=d.goals.length ? sites.get(key(file,d.name))||[] : [];
-  const show=rows.some(s=>s[2]===focus);
+  const all=d.goals.length ? sites.get(key(file,d.name))||[] : [];
+  const rows=match ? all.filter(match) : all;
+  const show=match && rows.length && expandMatches;
   function fill(){
     if(details.childElementCount>1)return;
     const box=el("div",undefined,"inner");
@@ -145,7 +146,7 @@ function methodPanel(file,d,focus) {
         group.append(normalized);
       }
       group.addEventListener("toggle",()=>{if(group.open)expand()});
-      if(line===focus){group.open=true;expand()}
+      if(show){group.open=true;expand()}
       box.append(group);
     }
     for(const name of d.profiles) {
@@ -160,15 +161,21 @@ function methodPanel(file,d,focus) {
   if(show){details.open=true;fill()}
   return details;
 }
-function render(focus) {
+function render() {
   const filter=$("query").value.trim().toLowerCase();
   const mode=$("mode").value, file=$("file").value;
+  const goal=/^#([0-9]+)$/.exec(filter);
+  const loc=/^(.*):([0-9]+)$/.exec(filter);
+  const match=goal ? s=>s[4].includes(Number(goal[1])) :
+      loc ? s=>s[0].toLowerCase().endsWith(loc[1]) && s[2]===Number(loc[2]) : null;
+  const hits=match ? report.sites.filter(s=>(!file||s[0]===file)&&match(s)) : [];
+  const methods=new Set(hits.map(s=>key(s[0],s[1])));
   let count=0, groups=0;
   $("results").replaceChildren();
   for(const [path,items] of entries){
     if(file && path!==file)continue;
     const rows=items.filter(d=>(!mode||d.mode===mode) &&
-      (path+" "+d.name).toLowerCase().includes(filter));
+      (match ? d.goals.length && methods.has(key(path,d.name)) : (path+" "+d.name).toLowerCase().includes(filter)));
     if(!rows.length)continue;
     groups++;
     count+=rows.length;
@@ -176,14 +183,15 @@ function render(focus) {
     group.open=Boolean(file||filter);
     const unique=new Set(rows.flatMap(d=>d.goals));
     group.firstChild.append(el("span",path),el("small",rows.length+" listed · "+unique.size+" goals"));
-    const bySource=rows.toSorted ? rows.toSorted((a,b)=>a.line-b.line) : rows;
-    for(const row of bySource) group.append(methodPanel(path,row,focus));
+    const bySource=rows.sort((a,b)=>a.line-b.line);
+    for(const row of bySource) group.append(methodPanel(path,row,match,hits.length<=8));
     const hash=el("code","SHA-256  "+report.zig_inputs[path],"source");
     group.append(hash);
     $("results").append(group);
   }
-  $("count").textContent=count ? count+" declarations in "+groups+" selected "+(groups===1?"file":"files") :
+  $("count").textContent=count ? count+(count===1?" declaration in ":" declarations in ")+groups+" selected "+(groups===1?"file":"files") :
       "No matching declarations. Change the file or check type, or reset.";
+  if(count && match) $("count").textContent+=" · Only matching checks shown. Goal totals cover full declarations.";
 }
 for(const name of ["file","mode"]) $(name).addEventListener("change",()=>render());
 $("query").addEventListener("input",()=>render());
@@ -199,9 +207,8 @@ $("stamp").textContent=proved ? report.replay+" · Zig "+report.zig+" · "+repor
    "Analysis only. No kernel proof was requested.";
 if(report.focus){
   $("file").value=report.focus[0];
-  const selectedSite=report.sites.find(s=>s[0]===report.focus[0]&&s[2]===report.focus[1]);
-  if(selectedSite)$("query").value=selectedSite[1];
+  $("query").value=report.focus[0].split("/").pop()+":"+report.focus[1];
 }
-render(report.focus?.[1]);
+render();
 </script>
 </html>
