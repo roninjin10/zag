@@ -51,9 +51,54 @@ through value-preserving integer casts. It distinguishes defined constants
 recursively, with unknown pointer, union and packed representations left
 opaque. V4 adds overflow operands, error payload sources, try inputs and
 constant error returns. V5 records the element stride on pointer addition
-and the layout of aggregate result slots. V2 through V4 fixtures remain
+and the layout of aggregate result slots. V6 retains immutable scalar array
+storage and operands of division and remainder. V2 through V5 fixtures remain
 readable. Rebuild the patched compiler for new captures. Mixing projection
 versions in one graph is rejected.
+
+## Read a constant table through a checked index
+
+```sh
+./zag check-access tests/table-example --air tests/table-example/air \
+  --record /tmp/tables.json
+```
+
+The [table fixture](../tests/table-example/src/root.zig) admits eight of
+eighteen bodies. Among them, the compiler's specialization of
+`std.enums.fromInt` scans an array of enum values. The exported
+`recognized` calls it. An additional access in `prefix` is covered up
+to the first call. In `suffix` an earlier unproved read prevents that.
+Rebuild the access compiler below and run the fixture capture command
+with `-fstrip` and fresh caches in `tests/table-example/src` to obtain V6.
+
+* `staticTables` gives the compiler's pointer and element identifiers,
+  view length, capacity, element stride and backing bytes for a load.
+  The [exporter](../tools/air_access.zig) checks for immutable, fully
+  initialized integer, boolean or enum arrays at zero offset with the
+  same element type as the view. The bound on storage is 65,536 elements.
+  A const view of a mutable object, an offset or a single undefined
+  element leaves the read open. A `Table` claim proves the view fits
+  and every in-range element ends inside the backing storage.
+* `guardCeilings` identifies an unsigned word, its inclusive upper
+  bound, dominating comparison, strictness and literal upper limit.
+  Each `Upper` claim checks that the selected comparison implies the
+  supplied ceiling for every input. The checker follows unsigned
+  word identities, inverts the condition on the other arm and keeps
+  a fact at a forward join only if every continuing branch supplies it.
+  A comparison of a different argument cannot bound the index.
+* `reducedIndices` gives the result word, operation, numerator, divisor,
+  upper bound on the numerator and optional comparison. For `byBucket`,
+  `i < 28` implies `i / 7 ≤ 3`. For `roundRobin`, `i % 3 ≤ 2` holds
+  for every machine word. A `Reduce` claim checks the positive divisor
+  and universal arithmetic implication. Each `Element` claim checks the
+  resulting bound against the length. Increasing the first guard by one
+  or the second divisor to five leaves the corresponding access open.
+
+The compiler and structural checker supply storage identity, definedness,
+SSA operand selection and control flow. The [Zag proofs](../lib/CallClosure.zag)
+check the resulting arithmetic. Only accesses inside admitted bodies and
+covered prefixes contribute claims. A table read creates no writable
+permission for any caller.
 
 ## Infer a minimum length across calls
 

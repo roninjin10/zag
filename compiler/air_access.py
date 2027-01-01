@@ -255,10 +255,15 @@ def report(bodies, bound, entries):
             coverage = dict(scalarSites=scalar, admittedScalarSites=sum(len(bodies[k].scalar_sites) for k in closed),
                             prefixScalarSites=sum(e.pc in bodies[k].scalar_sites for k in keys
                                                   if k in partial for e in partial[k][0]))
+        tables = sum(len(bodies[k].static_tables) for k in closed)
+        early_tables = sum(sum(pc in bodies[k].static_tables for pc, *_ in bodies[k].bounds[:partial[k][4]])
+                           for k in keys if k in partial)
+        if tables or early_tables:
+            coverage.update(tableReads=tables, prefixTableReads=early_tables)
         return dict(**coverage, bodies=len(keys), sourceBound=len(keys & bound), admitted=len(closed),
                     open=len(keys) - len(closed), withEntryRequirements=sum(bool(active[k]) for k in closed),
-                    withLocalAccesses=sum(bool(bodies[k].events) for k in closed),
-                    accesses=sum(len(bodies[k].events) for k in closed),
+                    withLocalAccesses=sum(bool(bodies[k].events or bodies[k].static_tables) for k in closed),
+                    accesses=tables + sum(len(bodies[k].events) for k in closed),
                     bounds=sum(len(bodies[k].bounds) for k in closed), directSites=known,
                     unresolvedSites=sites-known, admittedDirectSites=checked, withPermissionTransfer=transferred,
                     definedActuals=byvalue, resultSummaries=sum(bodies[k].post is not None for k in closed),
@@ -315,10 +320,27 @@ def report(bodies, bound, entries):
                                      calls=[[e.pc, e.target] for e in edges], transfers=[
                                          [e.pc, p, e.actual[p].root, mode]
                                          for e in edges if e.pc not in b.scalar_sites for p, mode in sorted(active[e.target].items())])
+        scope = row if k in active else row.get("prefix")
+        if scope and (b.static_tables or b.ceilings or b.reduced_indices):
+            pcs = {q[0] for q in scope["bounds"]}
+            for name, facts in (("staticTables", b.static_tables), ("guardCeilings", b.ceilings),
+                                ("reducedIndices", b.reduced_indices)):
+                selected = {pc: value for pc, value in facts.items() if pc in pcs}
+                if selected:
+                    scope[name] = selected
         records[k] = row
     result = dict(counts=metrics, entries=roots, barriers=dict(Counter(reason for _, reason in stopped.values())),
                   conditionalBodies=sorted(active), records=records)
     result.update(access_loan.link(bodies))
+    for name in ("staticTables", "guardCeilings", "reducedIndices"):
+        n = sum(len(row.get("prefix", row).get(name, {})) for row in records.values())
+        if n:
+            result[name] = n
+    if "staticTables" in result:
+        result["tableBoundary"] = (
+            "The exporter supplies immutable storage identity, initialization, length and stride at offset zero. "
+            "The kernel checks that the view and its elements fit those dimensions. The structural checker "
+            "supplies the index and dominating comparisons.")
     if "scalarSites" in metrics["all"]:
         result["scalarBoundary"] = (
             "The kernel checks the arithmetic for literal scalar paths. The structural checker binds calculations "
@@ -407,6 +429,13 @@ def run(opts, publish):
                   f"{d['admittedDirectSites']} complete-body and {d['prefixDirectSites']} prefix calls of "
                   f"{d['directSites']} direct calls · {d['unresolvedSites']} unresolved")
             print(f"Foreign entries with access requirements supplied · {bound} of {len(data['entries'])}")
+        if "staticTables" in data or "guardCeilings" in data or "reducedIndices" in data:
+            print(f"Immutable table reads · in admitted bodies {c.get('tableReads', 0)} · "
+                  f"in prefixes {c.get('prefixTableReads', 0)}")
+            print(f"Array and table indices including prefixes · direct guards {data.get('guardCeilings', 0)} · "
+                  f"quotient or remainder bounds {data.get('reducedIndices', 0)}")
+            if "tableBoundary" in data:
+                print("  " + data["tableBoundary"])
         if "countedLoans" in data:
             rows = data["countedLoans"].values()
             print(f"Counted loans · caller bodies {len(rows)} · paired returns {sum(len(q['exits']) for q in rows)} · "

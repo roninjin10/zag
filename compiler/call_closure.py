@@ -228,6 +228,7 @@ def bindings(data):
     result.update(spans)
     result.update(scalar_paths(graph, counts))
     result.update(loan_paths(data))
+    ceiling_count = reduced_count = 0
     for k in sorted(graph):
         rec = graph[k]
         if "open" in rec:
@@ -240,11 +241,47 @@ def bindings(data):
                 # Identical offsets and extents share a universal theorem.
                 label = f"Field{start}Size{size}In{obj['bytes']}"
                 result[label] = ("field", (start, size), obj["bytes"])
+        tables = dict(rec.get("staticTables", {}))
+        guards = dict(rec.get("guardCeilings", {}))
+        ceiling_count += len(guards)
+        reductions = dict(rec.get("reducedIndices", {}))
+        reduced_count += len(reductions)
+        require(guards.keys().isdisjoint(reductions), "ambiguous upper guard")
+
+        def upper_claim(pc, word, test, strict, end, high):
+            require(all(type(v) is int and v >= 0 for v in (word, test)) and
+                    type(strict) is bool and type(end) is int and 0 <= end < 2**64,
+                    "wrong comparison operands")
+            result[f"Upper{k}At{pc}Word{word}Test{test}"] = ("upper", (strict, end), high)
+
         for pc, kind, pos, length in rec.get("bounds", ()):
+            if pc in reductions:
+                word, how, source, divisor, high, test, strict, end = reductions.pop(pc)
+                require(how in ("quotient", "remainder") and kind == "bounded" and
+                        ((how == "remainder" and test is strict is end is None and high == 2**64-1) or
+                         (how == "quotient" and type(test) is int and test >= 0)) and
+                        all(type(z) is int and z >= 0 for z in (word, source)), "wrong reduced index")
+                if how == "quotient":
+                    upper_claim(pc, source, test, strict, end, high)
+                result[f"Reduce{k}At{pc}Word{word}From{source}"] = (how, (divisor, high), pos)
+            if pc in guards:
+                word, ceiling, test, strict, end = guards.pop(pc)
+                upper_claim(pc, word, test, strict, end, ceiling)
+                require(kind == "bounded" and ceiling == pos and all(type(z) is int and z >= 0
+                        for z in (word, test)), "wrong upper guard")
+            if pc in tables:
+                backing, _, size, capacity, stride, width = tables.pop(pc)
+                require(kind in {"array", "bounded"} and size == length, "wrong table length")
+                result[f"Table{k}At{pc}Of{backing}"] = ("table", (size, capacity, stride), width)
             require(kind in ("array", "guard", "bounded"), "unrecognised bound")
             name = f"Element{k}At{pc}"
             require(name not in result, "duplicate element proof")
             result[name] = (kind, pos, length) if kind != "guard" else (kind, 0, 0)
+        require(not tables and not guards and not reductions, "unmatched table, reduction or upper guard")
+    require(reduced_count == data.get("reducedIndices", 0), "missing index reduction")
+    require(ceiling_count == data.get("guardCeilings", 0), "missing upper guard")
+    require(sum(name.startswith("Table") for name in result) == data.get("staticTables", 0),
+            "missing static table binding")
     for entry in data["entries"].values():
         if entry["status"] == "conditional typed accesses" and entry["requires"]:
             result[f'Foreign{entry["id"]}'] = [
@@ -317,6 +354,23 @@ def statement(rows):
 
     if isinstance(rows, tuple):
         kind, pos, length = rows
+        if kind == "upper":
+            strict, end = pos
+            premise = app("LT.lt" if strict else "LE.le", "i", end)
+            return mk("all", app(app("i", "Nat")), mk("implies", premise, app("LE.le", "i", length)))
+        if kind in {"quotient", "remainder"}:
+            divisor, high = pos
+            op = "Nat.mod" if kind == "remainder" else "Nat.div"
+            bound = app("LE.le", app(op, "i", divisor), length)
+            goal = mk("all", app(app("i", "Nat")), mk("implies", app("LE.le", "i", high), bound))
+            return mk("both", app("LT.lt", 0, divisor), goal)
+        if kind == "table":
+            size, capacity, stride = pos
+            fits = app("LE.le", app("Nat.mul", capacity, stride), length)
+            end = app("Nat.mul", app("Nat.succ", "i"), stride)
+            reads = mk("all", app(app("i", "Nat")),
+                       mk("implies", app("LT.lt", "i", size), app("LE.le", end, length)))
+            return mk("both", app("LE.le", size, capacity), mk("both", fits, reads))
         if kind == "loan":
             if pos is not None:
                 enter, leave, token = pos
@@ -452,6 +506,23 @@ def instantiate(groups):
     for i, (label, rows) in enumerate(groups.items(), start=len(CLAIMS)):
         if isinstance(rows, tuple):
             kind, x, n = rows
+            if kind == "upper":
+                require(len(x) == 2 and type(x[0]) is bool and
+                        all(type(z) is int and 0 <= z < 2**64 for z in (x[1], n)), "invalid upper guard")
+                mode = "true" if x[0] else "false"
+                expr.append(f'upperAt("{label}",{i},{mode},{x[1]},{n})')
+                continue
+            if kind in {"quotient", "remainder"}:
+                require(len(x) == 2 and all(type(z) is int and 0 <= z < 2**64 for z in (*x, n)),
+                        "invalid reduced index")
+                mode = "true" if kind == "remainder" else "false"
+                expr.append(f'reducedAt("{label}",{i},{mode},{x[0]},{x[1]},{n})')
+                continue
+            if kind == "table":
+                require(len(x) == 3 and all(type(z) is int and 0 < z < 2**64 for z in (*x, n)),
+                        "invalid static table")
+                expr.append(f'tableAt("{label}",{i},{x[0]},{x[1]},{x[2]},{n})')
+                continue
             if kind == "loan":
                 if x is None:
                     require(label == "LoanBalance" and loan is None, "duplicate loan rule")

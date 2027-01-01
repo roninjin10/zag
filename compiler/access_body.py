@@ -92,6 +92,9 @@ class Body:
     post: Origin | str | None = None
     instantiations: dict = field(default_factory=dict)
     bounds: list = field(default_factory=list)
+    static_tables: dict = field(default_factory=dict)
+    ceilings: dict = field(default_factory=dict)
+    reduced_indices: dict = field(default_factory=dict)
     request: dict | None = None
     loan: dict | None = None
     construction: dict | None = None
@@ -189,13 +192,14 @@ def parameter_positions(tab, main, params):
 def analyze(r, checksum, results=None, specialized=None):
     params = tuple(map(kind, r["parameters"]))
     result = kind(r["result"])
-    v4 = r.get("schema") in {"zag.air-access.v4", "zag.air-access.v5"}
+    v6 = r.get("schema") == "zag.air-access.v6"
+    v4 = v6 or r.get("schema") in {"zag.air-access.v4", "zag.air-access.v5"}
     extended = v4 or r.get("schema") == "zag.air-access.v3"
     scalar_result = result[1] in {"int", "bool", "enum", "float"}
     returns = []
     b = Body(r["name"], r["sourceFile"], r["sourceSha256"], checksum, params)
     b.scalar_sites = specialized or {}
-    b.static_extents = r.get("schema") == "zag.air-access.v5"
+    b.static_extents = v6 or r.get("schema") == "zag.air-access.v5"
     tab, main = r["instructions"], r["body"]
     require(isinstance(tab, list) and isinstance(main, list) and main, "missing AIR body")
     require(type(r["varargs"]) is bool, "invalid variadic flag")
@@ -225,6 +229,7 @@ def analyze(r, checksum, results=None, specialized=None):
     # Never strip a signed comparison, narrowing cast or unknown conversion.
     words = {(9, "int"), (15, "int")}
     unsigned = set()
+    reductions = {}
 
     # Slots are keyed by their allocation and the exact typed subobject
     # path. Initializing a field does not initialize its enclosing struct.
@@ -235,7 +240,7 @@ def analyze(r, checksum, results=None, specialized=None):
         return k <= -3 or k in values
 
 
-    def subscript(src, size, ceiling):
+    def subscript(pc, src, size, ceiling, facts):
         ref(src)
         known = literal(src)
         if known is not None:
@@ -243,6 +248,23 @@ def analyze(r, checksum, results=None, specialized=None):
         if (src >= 0 and valid(src) and integer(size) and integer(ceiling)
                 and ceiling < size and ceiling < 2**64):
             return "bounded", ceiling
+        if (v6 and src >= 0 and valid(src) and integer(size) and
+                (word := equal_word.get(src, src)) in unsigned):
+            def upper(operand):
+                return min(((key[1], test, *key[2:]) for (key, x), test in facts.items()
+                            if x == operand and isinstance(key, tuple) and key[0] == "ceiling"), default=None)
+            best = upper(word)
+            if best and best[0] < size:
+                b.ceilings[pc] = (word, *best)
+                return "bounded", best[0]
+            if word in reductions:
+                how, operand, divisor = reductions[word]
+                source = upper(operand) if how == "quotient" else (2**64-1, None, None, None)
+                if source:
+                    cap = source[0] // divisor if how == "quotient" else divisor-1
+                    if cap < size:
+                        b.reduced_indices[pc] = (word, how, operand, divisor, *source)
+                        return "bounded", cap
         return None
 
     def count_arg(k):
@@ -511,7 +533,7 @@ def analyze(r, checksum, results=None, specialized=None):
                         b.stop(pc, "unknown counted result")
             elif op == "ptr_elem_ptr":
                 ptr, ty, size = ref(node[1]), kind(node[3]), node[4]
-                limit = subscript(node[2], size, node[5] if extended else None)
+                limit = subscript(pc, node[2], size, node[5] if extended else None, bounded)
                 if (ptr and single(ptr.ty) and not ptr.ty[4] and single(ty) and not ty[4]
                         and limit and (not ptr.ty[3] or ty[3])):
                     how, bound = limit
@@ -523,7 +545,7 @@ def analyze(r, checksum, results=None, specialized=None):
                     b.stop(pc, "unproved array or pointer index")
             elif extended and op == "array_elem_val":
                 ref(node[1])
-                limit = subscript(node[2], node[3], node[4])
+                limit = subscript(pc, node[2], node[3], node[4], bounded)
                 if not limit or not valid(node[1]):
                     b.stop(pc, "unproved array value or index")
                 else:
@@ -571,6 +593,20 @@ def analyze(r, checksum, results=None, specialized=None):
                         unsigned.add(pc)
                         if node[1] in unsigned:
                             equal_word[pc] = equal_word.get(node[1], node[1])
+            elif v6 and op == "slice_elem_val" and node[3] is not None:
+                ref(node[1])
+                table = node[3]
+                require(node[1] == -1 and len(node) == 5 and isinstance(table, list) and len(table) == 6
+                        and all(integer(i) and i < 2**64 for i in table), "invalid constant table")
+                _, _, size, capacity, stride, width = table
+                require(0 < size <= capacity <= 65536 and 0 < stride*capacity <= width, "invalid table layout")
+                limit = subscript(pc, node[2], size, node[4], bounded)
+                if limit:
+                    b.static_tables[pc] = table
+                    b.bounds.append((pc, *limit, size))
+                    values.add(pc)
+                else:
+                    b.stop(pc, "unproved constant table index")
             elif op in {"slice_elem_ptr", "slice_elem_val"}:
                 ptr, index = ref(node[1]), node[2]
                 ref(index)
@@ -592,6 +628,16 @@ def analyze(r, checksum, results=None, specialized=None):
                         b.bounds.append((pc, "guard", index, bounded[ptr, index]))
                     else:
                         b.stop(pc, "unknown slice result")
+            elif v6 and op in {"div_trunc", "div_floor", "mod", "rem"}:
+                _, x, y = node
+                ref(x)
+                ref(y)
+                divisor = literal(y)
+                if x in unsigned and valid(x) and divisor is not None and 0 < divisor < 2**64:
+                    unsigned.add(pc)
+                    values.add(pc)
+                    how = "remainder" if op in {"mod", "rem"} else "quotient"
+                    reductions[pc] = (how, equal_word.get(x, x), divisor)
             elif op in BINARY and (extended or len(node) == 3):
                 ref(node[1])
                 ref(node[2])
@@ -672,6 +718,14 @@ def analyze(r, checksum, results=None, specialized=None):
                                 cmp = {"cmp_lt": "cmp_gte", "cmp_gte": "cmp_lt",
                                        "cmp_gt": "cmp_lte", "cmp_lte": "cmp_gt",
                                        "cmp_eq": "cmp_neq", "cmp_neq": "cmp_eq"}.get(cmp)
+                            if v6 and cmp in {"cmp_lt", "cmp_lte", "cmp_gt", "cmp_gte"}:
+                                low, high = (y, x) if cmp in {"cmp_gt", "cmp_gte"} else (x, y)
+                                end = literal(high)
+                                if low in unsigned and end is not None and end < 2**64:
+                                    strict = cmp in {"cmp_lt", "cmp_gt"}
+                                    upper = end - int(strict)
+                                    if upper >= 0:
+                                        facts = {**facts, (("ceiling", upper, strict, end), low): cond}
                             if cmp == "cmp_gt" or (cmp == "cmp_neq" and literal(y) == 0):
                                 x, y = y, x
                             if cmp in {"cmp_lt", "cmp_gt"} or (cmp == "cmp_neq" and literal(x) == 0):

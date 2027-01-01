@@ -104,6 +104,56 @@ fn accessLayout(w: *Writer, ty: Type, zcu: *Zcu, budget: *usize, depth: usize) W
     try w.writeAll("]]");
 }
 
+// An immutable table needs a real backing object. Reject derived
+// addresses, offsets, unresolved externs and mutable global initializers.
+// Element values must be defined throughout the original array.
+fn accessTable(ref: Air.Inst.Ref, zcu: *Zcu) ?[6]u64 {
+    const ip = &zcu.intern_pool;
+    const id = ref.toInterned() orelse return null;
+    if (id == .none) return null;
+    const slice = switch (ip.indexToKey(id)) {
+        .slice => |s| s,
+        else => return null,
+    };
+    const view = Type.fromInterned(slice.ty);
+    const info = view.ptrInfo(zcu);
+    if (!info.flags.is_const or info.flags.is_volatile or info.flags.is_allowzero or
+        info.flags.address_space != .generic or info.flags.vector_index != .none or
+        info.packed_offset.host_size != 0 or info.packed_offset.bit_offset != 0 or
+        info.flags.alignment.toByteUnits() != null or view.sentinel(zcu) != null) return null;
+    const ptr = switch (ip.indexToKey(slice.ptr)) {
+        .ptr => |p| p,
+        else => return null,
+    };
+    if (ptr.byte_offset != 0) return null;
+    const backing: Value = switch (ptr.base_addr) {
+        .uav => |u| blk: {
+            const original = Type.fromInterned(u.orig_ty).ptrInfo(zcu);
+            if (original.flags.alignment.toByteUnits() != null or original.flags.address_space != .generic) return null;
+            break :blk .fromInterned(u.val);
+        },
+        .nav => |nav| blk: {
+            const n = ip.getNav(nav).resolved orelse return null;
+            if (!n.@"const" or n.is_extern_decl or n.@"threadlocal" or n.value == .none or
+                n.@"addrspace" != .generic or n.@"align".toByteUnits() != null) return null;
+            break :blk .fromInterned(n.value);
+        },
+        else => return null,
+    };
+    const array = backing.typeOf(zcu);
+    if (array.zigTypeTag(zcu) != .array or array.childType(zcu).toIntern() != info.child) return null;
+    const elem = array.childType(zcu);
+    switch (elem.zigTypeTag(zcu)) {
+        .int, .bool, .@"enum" => {},
+        else => return null,
+    }
+    if (slice.len == .none or ip.indexToKey(slice.len) != .int) return null;
+    const count = Value.fromInterned(slice.len).getUnsignedInt(zcu) orelse return null;
+    if (count == 0 or count > array.arrayLen(zcu) or array.arrayLen(zcu) > 65536 or
+        !accessDefined(backing, zcu, 0) or !elem.hasRuntimeBits(zcu)) return null;
+    return .{ @backingInt(slice.ptr), @backingInt(info.child), count, array.arrayLen(zcu), elem.abiSize(zcu), array.abiSize(zcu) };
+}
+
 fn writeInstruction(w: *Writer, air: *const Air, index: Air.Inst.Index, visited: bool, zcu: *Zcu) Writer.Error!void {
     if (!visited) return w.writeAll(switch (air.instructions.get(@backingInt(index)).tag) {
         .call, .call_always_tail, .call_never_inline, .call_never_tail => "[\"opaque_call\"]",
@@ -210,6 +260,17 @@ fn writeInstruction(w: *Writer, air: *const Air, index: Air.Inst.Index, visited:
             try accessRef(w, f.struct_operand, zcu);
             try w.print(",{d},{}", .{ f.field_index, air.typeOf(f.struct_operand, ip).zigTypeTag(zcu) == .@"struct" });
         },
+        .slice_elem_val => {
+            const op = inst.data.bin_op;
+            try w.writeByte(',');
+            try accessRef(w, op.lhs, zcu);
+            try w.writeByte(',');
+            try accessRef(w, op.rhs, zcu);
+            try w.writeByte(',');
+            try json(w, accessTable(op.lhs, zcu));
+            try w.writeByte(',');
+            try accessMax(w, air, op.rhs, zcu);
+        },
         .array_elem_val => {
             const op = inst.data.bin_op;
             try w.writeByte(',');
@@ -269,7 +330,10 @@ fn writeInstruction(w: *Writer, air: *const Air, index: Air.Inst.Index, visited:
         .cmp_lte,
         .cmp_gt,
         .cmp_gte,
-        .slice_elem_val,
+        .div_trunc,
+        .div_floor,
+        .rem,
+        .mod,
         .ptr_elem_val,
         .add,
         .add_wrap,

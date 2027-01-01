@@ -216,7 +216,7 @@ def allocate_slice(seq, allocator, result):
 
 
 def recognize(record):
-    layout = record.get("schema") == "zag.air-access.v5"
+    layout = record.get("schema") in {"zag.air-access.v5", "zag.air-access.v6"}
     if not (layout or record.get("schema") == "zag.air-access.v4") or record["varargs"]:
         return None
     params, result = record["parameters"], record["result"]

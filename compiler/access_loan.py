@@ -156,7 +156,7 @@ def caller(t, main, pos, spec):
 
 
 def recognize(r):
-    if r["schema"] != "zag.air-access.v5" or r["varargs"]:
+    if r["schema"] not in {"zag.air-access.v5", "zag.air-access.v6"} or r["varargs"]:
         return None
     t, main = r["instructions"], r["body"]
     if any(n and n[0] == "opaque_call" for n in t):

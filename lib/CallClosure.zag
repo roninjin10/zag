@@ -498,3 +498,66 @@ pub fn loanAt(comptime label: []const u8, comptime id: usize, comptime rule: usi
         d.theorem(fmt("Zag.checked{d}", .{id}), d.claim(label, d.exact(witness))),
     };
 }
+
+// An initialized view can be a strict prefix of a larger constant array.
+// Check the capacity separately from the exact logical view length.
+pub fn tableAt(comptime label: []const u8, comptime id: usize, comptime size: u64, comptime capacity: u64, comptime stride: u64, comptime width: u64) [2]d.Decl {
+    const within = .{ "LE.le", size, capacity };
+    const fits = .{ "LE.le", .{ "Nat.mul", capacity, stride }, width };
+    const end = .{ "Nat.mul", next, stride };
+    const reads = all(.{index}, imp(.{ "LT.lt", "i", size }, .{ "LE.le", end, width }));
+    const goal = d.both(within, d.both(fits, reads));
+    const proof = d.seq(.{
+        d.unfold(label),
+        d.lemma("count", d.claim(within, d.arithmetic)),
+        d.lemma("space", d.claim(fits, d.exact(.{ "of_decide_eq_true", "rfl" }))),
+        d.apply("And.intro"),
+        d.exact("count"),
+        d.apply("And.intro"),
+        d.exact("space"),
+        d.intro(.{ "i", "ok" }),
+        d.obtain("bound", .{ "Nat.le_trans", .{ "Nat.succ_le_of_lt", "ok" }, "count" }),
+        d.exact(.{ "Nat.le_trans", .{ "Nat.mul_le_mul_right", stride, "bound" }, "space" }),
+    });
+    return .{
+        d.define(label, .{}, "Prop", goal),
+        d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),
+    };
+}
+
+// Dynamic indices retain their input bound. Remainder has a tighter
+// bound independent of the input. Quotient needs the dominating guard.
+pub fn reducedAt(comptime label: []const u8, comptime id: usize, comptime modulo: bool, comptime divisor: u64, comptime upper: u64, comptime result: u64) [2]d.Decl {
+    const op = if (modulo) "Nat.mod" else "Nat.div";
+    const positive = .{ "LT.lt", 0, divisor };
+    const end = .{ "LE.le", .{ op, "i", divisor }, result };
+    const goal = d.both(positive, all(.{index}, imp(.{ "LE.le", "i", upper }, end)));
+    const close = if (modulo)
+        d.exact(.{ "Nat.le_of_lt_succ", .{ "Nat.mod_lt", "i", "nonzero" } })
+    else
+        d.exact(.{ "Nat.le_trans", .{ "Nat.div_le_div_right", "guard" }, .{ "of_decide_eq_true", "rfl" } });
+    const proof = d.seq(.{
+        d.unfold(label),
+        d.lemma("nonzero", d.claim(positive, d.arithmetic)),
+        d.apply("And.intro"),
+        d.exact("nonzero"),
+        d.intro(.{ "i", "guard" }),
+        close,
+    });
+    return .{
+        d.define(label, .{}, "Prop", goal),
+        d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),
+    };
+}
+
+// Convert the selected arm's strict or non-strict comparison to the
+// inclusive ceiling used by the element and quotient proofs.
+pub fn upperAt(comptime label: []const u8, comptime id: usize, comptime strict: bool, comptime end: u64, comptime ceiling: u64) [2]d.Decl {
+    const cmp = if (strict) "LT.lt" else "LE.le";
+    const goal = all(.{index}, imp(.{ cmp, "i", end }, .{ "LE.le", "i", ceiling }));
+    const proof = d.seq(.{ d.unfold(label), d.intro(.{ "i", "guard" }), d.arithmetic });
+    return .{
+        d.define(label, .{}, "Prop", goal),
+        d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),
+    };
+}
