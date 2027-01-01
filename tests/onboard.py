@@ -263,6 +263,12 @@ class Onboarding(unittest.TestCase):
         prefix.rename(moved)
         launcher = moved / "bin/zag"
         self.assertIn(rev, self.command(launcher, "version", env=env))
+        self.assertIn("--zig-air", self.command(launcher, "check-air", "--help", env=env))
+        release = moved / "lib" / "zag" / rev
+        for name in ("docs/air.md", "docs/air-scope.md", "tools/guillotine_air.py",
+                     "tools/air_focus.py", "examples/guillotine/Native.zag", "examples/guillotine/evmc-air.json.gz",
+                     "examples/guillotine/Air.zag", "examples/guillotine/air-v3.json.gz"):
+            self.assertEqual((release/name).read_bytes(), (ROOT/name).read_bytes())
         report = self.command(launcher, "init", "my counter", env=env)
         run, check = (shlex.split(line) for line in report.splitlines() if line.startswith("  "))
         self.assertEqual(run[0], str(launcher))

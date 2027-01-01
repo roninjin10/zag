@@ -1,0 +1,19 @@
+//! Resolved instantiations in the production library module graph.
+pub const units = .{
+    .{
+        .file = "bytecode/bytecode.zig",
+        .symbol = "pushValueSlow",
+        // Only the wide fallback computes start + i for every i < width.
+        .contract = .{ .either = .{ "p2 <= 32", "p1 + p2 <= 18446744073709551616" } },
+    },
+    .{
+        .file = "instructions/handlers_frame.zig",
+        .symbol = "readWordFromSlice",
+        .contract = .{},
+    },
+    .{
+        .file = "frame/baseline_interpreter.zig",
+        .symbol = "bitmapLen",
+        .contract = .{ .ensures = .{ "result == p0 // 8 + 1", "result >= 1" } },
+    },
+};

@@ -28,6 +28,7 @@ It stages each file and its listed imports together by basename in a fresh
 directory. The contents are unchanged. This builds the upstream verification
 units with their own import layout. Production shared libraries, alternate
 builds, host code and other entry points have separate coverage obligations.
+See [native module proofs and inventory](air-scope.md) for production targets.
 
 Each of the 55 exports is an independent entry. The graph contains 81 bodies,
 72 direct call sites and 16 loops. For example, the run loop calls the

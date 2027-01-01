@@ -1,0 +1,83 @@
+"""Conditional contract replay for selected symbols from a native module graph."""
+from dataclasses import asdict
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+
+from . import air_graph, regions
+from .air_check import BOUNDARY, encoded
+from .air_proof import Proof
+from .capture import require
+from .comptime import plan_section
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def read_policy(work, policy, timeout):
+    (work/"plan.zig").write_bytes((ROOT/"lib/Air.zag").read_bytes() + b"\npub const check_arithmetic = true;\n")
+    (work/"policy.zig").write_bytes(policy)
+    subprocess.run(["zig", "build-obj", "plan.zig", "-OReleaseFast", "-fstrip", "-fllvm"],
+                   cwd=work, check=True, timeout=timeout)
+    units = plan_section((work/"plan.o").read_bytes())
+    require(isinstance(units, list) and units, "empty native policy")
+    contracts = {}
+    for unit in units:
+        require(isinstance(unit, dict) and unit.keys() == {"file", "symbol", "contract"},
+                "expected native file, symbol and contract")
+        file, symbol = unit["file"], unit["symbol"]
+        require(re.fullmatch(r"(?:[\w-]+/)*[\w-]+\.zig", file) and
+                re.fullmatch(r"[A-Za-z_]\w*", symbol), "invalid native selector")
+        key = file, symbol
+        require(key not in contracts, "duplicate native selector")
+        contracts[key] = unit["contract"] or {}
+    return contracts
+
+
+def check(src, directory, contracts):
+    selected, files, bindings = {}, {}, {}
+    for p in sorted(directory.glob("*.json")):
+        require(p.is_file() and not p.is_symlink(), "expected ordinary record")
+        r = json.loads(p.read_bytes(), object_pairs_hook=air_graph._object)
+        require(r["schema"] == "zag.air-focus.v1", "expected focused proof capture")
+        name, file = r["name"], r["sourceFile"]
+        require(p.name == regions.digest(name.encode()) + ".json", "record identity mismatch")
+        key = file, name.rsplit(".", 1)[-1]
+        if key in contracts:
+            if file not in files:
+                path = src / file
+                require(path.is_file() and path.resolve() == path, "invalid native source")
+                files[file] = path.read_bytes()
+            selected[name] = r["configuration"]
+            bindings[name] = key
+    require(set(bindings.values()) == contracts.keys(), "unmatched native policy entry")
+    proof = Proof(check_arithmetic=True)
+    hashes = {}
+    for name, config in selected.items():
+        # The same declaration can have several distinct compiled bodies.
+        # Each identity is checked independently in its own closed graph.
+        graph = air_graph.load(directory, files, [name], allow_cycles=True, focus_config=config)
+        require(graph.keys() <= selected.keys(), "uncontracted native callee")
+        specs = {n: contracts[bindings[n]] for n in graph}
+        proof.graph(graph, specs)
+        hashes[name] = regions.digest(encoded(graph[name]))
+    require(proof.goals, "no native obligations")
+    return proof, dict(records=hashes, configurations=selected,
+                       sources={k: regions.digest(v) for k, v in files.items()})
+
+
+def verify(src, directory, work, policy, timeout):
+    contracts = read_policy(work, policy, timeout)
+    proof, evidence = check(src, directory, contracts)
+    libs = {n: (ROOT/"lib"/n).read_bytes() for n in
+            ("Air.zag", "Regions.zag", "Derive.zag", "Replay.lean")}
+    theory, replay, _ = regions.verify(work, {}, list(proof.goals), shutil.which, libs, timeout,
+                                     (ROOT/".zigversion").read_text().strip(),
+                                     (ROOT/"lean-toolchain").read_text().strip(),
+                                     proof.sites, trace=False)
+    return dict(format="zag/air-native/1", complete=False, status="conditional", boundary=BOUNDARY,
+                policy=regions.digest(policy), libraries={n: regions.digest(b) for n, b in libs.items()},
+                goals=[asdict(g) for g in proof.goals], sites=proof.sites, theory=theory, replay=replay,
+                calls=[dict(caller=a, instruction=i, callee=b, goals=sorted(ids))
+                       for (a, i, b), ids in sorted(proof.calls.items())], **evidence)

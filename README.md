@@ -49,7 +49,10 @@ For resolved interprocedural checks, [check-air](docs/air.md) compiles
 Guillotine’s nine upstream verification units unchanged. It checks the
 direct caller contracts and loop invariants in [Air.zag](examples/guillotine/Air.zag)
 against Zig AIR. This requires the patched Zig compiler and leaves entry
-contracts to the external callers.
+contracts to the external callers. Add `--check-arithmetic` to replay 2,255
+obligations under the [additional entry bounds](docs/air.md#byte-transfers-and-arithmetic).
+The [native module checker](docs/air-scope.md) also checks selected production
+bodies in the actual library module graphs. Both modes report partial coverage.
 
 Try a [plain Zig function](examples/safe/bytes.zig) that takes a byte
 slice. `./zag run --safe examples/safe/bytes.zig --text abc` prints `294`.

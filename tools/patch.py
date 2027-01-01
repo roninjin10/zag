@@ -1,6 +1,7 @@
-"""Apply only the pinned Zean instrumentation in a private extracted source tree."""
+"""Apply pinned Zean instrumentation and optional Zag export modes to an extracted source tree."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -53,6 +54,17 @@ def apply(source, zean):
         path.write_text(body)
     for name in ["SemanticExport.zig", "SemanticValidity.zig"]:
         shutil.copyfile(zean / "lean/zig_air" / name, source / "src" / name)
+    if selection := os.environ.get("ZAG_AIR_FOCUS"):
+        if os.environ.get("ZAG_AIR_COMPACT") == "1":
+            sys.exit("select either inventory or focused proof capture")
+        from air_focus import focus
+        exporter = source / "src" / "SemanticExport.zig"
+        exporter.write_text(focus(exporter.read_text(), selection))
+    elif os.environ.get("ZAG_AIR_COMPACT") == "1":
+        from air_focus import compact
+        exporter = source / "src" / "SemanticExport.zig"
+        exporter.write_text(compact(exporter.read_text()))
+        print("Building the inventory-only exporter")
     print("Applied Zean " + ZEAN + " and selected SDK libc++")
 
 
