@@ -59,7 +59,7 @@ def apply(source, zean):
             sys.exit("select either inventory or focused proof capture")
         from air_focus import focus
         exporter = source / "src" / "SemanticExport.zig"
-        exporter.write_text(focus(exporter.read_text(), selection))
+        exporter.write_text(focus(exporter.read_text(), selection, callers=os.environ.get("ZAG_AIR_CALLERS") == "1"))
     elif os.environ.get("ZAG_AIR_COMPACT") == "1":
         from air_focus import compact
         exporter = source / "src" / "SemanticExport.zig"

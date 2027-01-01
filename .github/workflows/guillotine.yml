@@ -61,6 +61,7 @@ jobs:
           python3 tests/air_graph.py
           python3 tests/air_contracts.py
           python3 tests/air_buffers.py
+          python3 tests/air_arguments.py
           python3 tests/air_scope.py "$GUILLOTINE"
           python3 tests/air_native.py "$GUILLOTINE"
           python3 tests/air_guillotine.py "$GUILLOTINE"

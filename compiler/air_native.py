@@ -35,15 +35,24 @@ def read_policy(work, policy, timeout):
     return contracts
 
 
-def check(src, directory, contracts):
+def check(src, directory, contracts, *, prove_arguments=False):
     selected, files, bindings = {}, {}, {}
+    ids, schemas = set(), set()
     for p in sorted(directory.glob("*.json")):
         require(p.is_file() and not p.is_symlink(), "expected ordinary record")
         r = json.loads(p.read_bytes(), object_pairs_hook=air_graph._object)
-        require(r["schema"] == "zag.air-focus.v1", "expected focused proof capture")
+        schemas.add(r["schema"])
+        require(len(schemas) == 1 and r["schema"] in ("zag.air-focus.v1", "zag.air-focus.v2"),
+                "expected focused proof capture")
         name, file = r["name"], r["sourceFile"]
         require(p.name == regions.digest(name.encode()) + ".json", "record identity mismatch")
-        key = file, name.rsplit(".", 1)[-1]
+        display = name
+        if r["schema"] == "zag.air-focus.v2":
+            display, sep, index = name.rpartition("#")
+            require(display and sep and re.fullmatch(r"0|[1-9][0-9]*", index) and index not in ids,
+                    "invalid or duplicate native function index")
+            ids.add(index)
+        key = file, display.rsplit(".", 1)[-1]
         if key in contracts:
             if file not in files:
                 path = src / file
@@ -53,30 +62,41 @@ def check(src, directory, contracts):
             bindings[name] = key
     require(set(bindings.values()) == contracts.keys(), "unmatched native policy entry")
     proof = Proof(check_arithmetic=True)
-    hashes = {}
+    hashes, roots = {}, {}
     for name, config in selected.items():
         # The same declaration can have several distinct compiled bodies.
         # Each identity is checked independently in its own closed graph.
-        graph = air_graph.load(directory, files, [name], allow_cycles=True, focus_config=config)
+        graph = air_graph.load(directory, files, [name], allow_cycles=True, focus_config=config,
+                               indexed="zag.air-focus.v2" in schemas)
         require(graph.keys() <= selected.keys(), "uncontracted native callee")
         specs = {n: contracts[bindings[n]] for n in graph}
         proof.graph(graph, specs)
         hashes[name] = regions.digest(encoded(graph[name]))
+        roots[name] = graph[name]
     require(proof.goals, "no native obligations")
-    return proof, dict(records=hashes, configurations=selected,
-                       sources={k: regions.digest(v) for k, v in files.items()})
+    evidence = dict(records=hashes, configurations=selected,
+                    sources={k: regions.digest(v) for k, v in files.items()})
+    if prove_arguments:
+        from .air_arguments import project
+        evidence["incoming"] = project(proof, src, directory, contracts, roots)
+    return proof, evidence
 
 
-def verify(src, directory, work, policy, timeout):
+def verify(src, directory, work, policy, timeout, *, prove_arguments=False):
     contracts = read_policy(work, policy, timeout)
-    proof, evidence = check(src, directory, contracts)
+    proof, evidence = check(src, directory, contracts, prove_arguments=prove_arguments)
     libs = {n: (ROOT/"lib"/n).read_bytes() for n in
             ("Air.zag", "Regions.zag", "Derive.zag", "Replay.lean")}
     theory, replay, _ = regions.verify(work, {}, list(proof.goals), shutil.which, libs, timeout,
                                      (ROOT/".zigversion").read_text().strip(),
                                      (ROOT/"lean-toolchain").read_text().strip(),
                                      proof.sites, trace=False)
-    return dict(format="zag/air-native/1", complete=False, status="conditional", boundary=BOUNDARY,
+    boundary = list(BOUNDARY)
+    if prove_arguments:
+        boundary.append("Incoming proofs cover the scalar requirements of the listed calls assuming defined "
+                        "caller execution and well-typed operands. The enclosing callers and the indicated "
+                        "pointer and slice regions remain unverified.")
+    return dict(format="zag/air-native/1", complete=False, status="conditional", boundary=boundary,
                 policy=regions.digest(policy), libraries={n: regions.digest(b) for n, b in libs.items()},
                 goals=[asdict(g) for g in proof.goals], sites=proof.sites, theory=theory, replay=replay,
                 calls=[dict(caller=a, instruction=i, callee=b, goals=sorted(ids))

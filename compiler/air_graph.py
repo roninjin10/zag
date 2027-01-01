@@ -308,12 +308,15 @@ def _check_body(d, visit):
 
 
 def load(directory: Path, files: dict[str, bytes], roots: list[str], *,
-         allow_cycles=False, focus_config=None) -> dict[str, dict]:
+         allow_cycles=False, focus_config=None, indexed=False) -> dict[str, dict]:
     """Read only the named roots and their direct/transitive call targets."""
     graph, active, declarations = {}, {}, set()
     focused = focus_config is not None
     config = _CONFIG
+    require(not indexed or focused, "function indices require a native capture")
+    schema = "oksolc.fresh-air.v3"
     if focused:
+        schema = "zag.air-focus.v2" if indexed else "zag.air-focus.v1"
         # No CPU-specific primitives are admitted. ABI, integer widths,
         # endianness and each memory layout remain checked independently.
         config = {**_CONFIG, **{k: focus_config[k] for k in ("cpu", "cpuFeatures", "osVersionRange")}}
@@ -321,6 +324,8 @@ def load(directory: Path, files: dict[str, bytes], roots: list[str], *,
 
     def visit(name):
         pattern = r".+\.[A-Za-z_]\w*" if focused else r"(?:[\w-]+\.)+[A-Za-z_]\w*"
+        if indexed:
+            pattern += r"#(?:0|[1-9][0-9]*)"
         require(isinstance(name, str) and name.isprintable() and re.fullmatch(pattern, name, re.ASCII),
                 "invalid AIR function name")
         if name in graph:
@@ -337,7 +342,7 @@ def load(directory: Path, files: dict[str, bytes], roots: list[str], *,
         _fields(d, "schema capturePoint name sourceFile sourceSha256 sourceDeclarationNode "
                 "configuration signature sourceOperationTags sourceValidityConditionsPreserved "
                 "sourceValidity body bodyTraversal instructions")
-        require(d["schema"] == ("zag.air-focus.v1" if focused else "oksolc.fresh-air.v3") and d["name"] == name
+        require(d["schema"] == schema and d["name"] == name
                 and d["capturePoint"] == "after-sema-before-legalize"
                 and d["bodyTraversal"] == "supported-structured-containers-only",
                 "wrong AIR schema, phase or identity")

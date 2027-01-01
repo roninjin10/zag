@@ -3,7 +3,7 @@ import json
 import re
 
 
-def focus(source, selection):
+def focus(source, selection, *, callers=False):
     names = selection.split(",")
     if not all(re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]*", n) for n in names):
         raise ValueError("expected comma-separated function names for ZAG_AIR_FOCUS")
@@ -20,7 +20,13 @@ def focus(source, selection):
         if source.count(anchor) != 1:
             raise ValueError("unexpected Zean encoder at " + anchor)
         source = source.replace(anchor, new)
-    return source
+    if callers:
+        source = caller_export(source, guard)
+    # Match selectors before appending the compiler's specialization ID.
+    marker = "    const selected = " if callers else "    if (!("
+    source = source.replace(marker + guard, marker + guard.replace("u8, name,", "u8, nav.fqn.toSlice(ip),"))
+    return indexed(source.replace("zag.air-focus.v1", "zag.air-focus.v2")
+                         .replace("zag.air-caller.v1", "zag.air-caller.v2"))
 
 
 ARRAY = r'''    if (ty.zigTypeTag(zcu) == .array and ty.childType(zcu).toIntern() == .u8_type and
@@ -90,6 +96,11 @@ def compact(source):
     j = source.index("    for (0..air.instructions.len)", i)
     source = source[:i] + r'''    try w.writeAll(",\"instructions\":[");
 ''' + source[j:]
+    return indexed(source)
+
+
+def indexed(source):
+    """Pair definitions and direct calls using Zig's build-local function index."""
     for anchor, new in [
         ("    const name = nav.fqn.toSlice(ip);",
          '''    const name = try std.fmt.allocPrint(comp.gpa, "{s}#{d}", .{ nav.fqn.toSlice(ip), @backingInt(func_index) });
@@ -107,3 +118,81 @@ def compact(source):
             raise ValueError("unexpected Zean encoder at " + anchor)
         source = source.replace(anchor, new)
     return source
+
+
+def caller_export(source, guard):
+    """Export an independent scalar projection at direct callers."""
+    i = source.index("pub fn captureFunction(")
+    source = source[:i] + PROJECT.replace("SELECT", guard) + source[i:]
+    a = '    const path = try std.mem.print(&path_buffer, "{x}.json", .{&hash});'
+    b = r'    try w.writeAll("{\"schema\":\"zag.air-focus.v1\",\"capturePoint\":\"after-sema-before-legalize\",\"name\":");'
+    c = r'    try w.writeAll(",\"signature\":{\"callingConvention\":");'
+    for anchor, new in [
+        ("    if (!(" + guard + ")) return;", "    const selected = " + guard + ";"),
+        ("    defer visited.deinit(comp.gpa);", """    defer visited.deinit(comp.gpa);
+    if (!selected) {
+        for (0..air.instructions.len) |i| {
+            if (visited.isSet(i) and isSelectedCall(air, @fromBackingInt(@intCast(i)), zcu)) break;
+        } else return;
+    }"""),
+        (a, """    const path = if (selected) try std.mem.print(&path_buffer, "{x}.json", .{&hash})
+        else try std.mem.print(&path_buffer, "{d}.caller", .{@backingInt(func_index)});"""),
+        (b, "    if (selected) " + b.strip()[:-1] + "\n    else " +
+         b.strip().replace("zag.air-focus.v1", "zag.air-caller.v1")),
+        (c, r'''    if (!selected) {
+        try w.writeAll(",\"body\":");
+        try writeIndices(w, air.getMainBody());
+        try w.writeAll(",\"instructions\":[");
+        for (0..air.instructions.len) |i| {
+            if (i != 0) try w.writeByte(',');
+            try writeProjection(w, air, @fromBackingInt(@intCast(i)), visited.isSet(i), zcu);
+        }
+        try w.writeAll("]}\n");
+        return w.flush();
+    }
+''' + c),
+    ]:
+        if source.count(anchor) != 1:
+            raise ValueError("unexpected caller anchor " + anchor)
+        source = source.replace(anchor, new)
+    return source
+
+
+PROJECT = r'''fn isSelectedCall(air: *const Air, index: Air.Inst.Index, zcu: *Zcu) bool {
+    switch (air.instructions.items(.tag)[@backingInt(index)]) {
+        .call, .call_always_tail, .call_never_tail, .call_never_inline => {},
+        else => return false,
+    }
+    const ref = air.unwrapCall(index).callee.toInterned() orelse return false;
+    const ip = &zcu.intern_pool;
+    const func = switch (ip.indexToKey(ref)) {
+        .func => |f| f,
+        else => return false,
+    };
+    const name = ip.getNav(func.owner_nav).fqn.toSlice(ip);
+    return SELECT;
+}
+
+fn writeProjection(w: *Writer, air: *const Air, index: Air.Inst.Index, visited: bool, zcu: *Zcu) Writer.Error!void {
+    if (!visited) return w.writeAll("null");
+    const inst = air.instructions.get(@backingInt(index));
+    if (isSelectedCall(air, index, zcu)) return writeInstruction(w, air, index, true, zcu);
+    switch (inst.tag) {
+        .block, .loop, .cond_br, .switch_br, .@"try", .try_cold, .br, .repeat,
+        .add, .sub, .int_cast, .bit_cast, .trunc, .bit_and,
+        .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte,
+        .wrap_optional, .optional_payload, .is_non_null, .is_null,
+        => return writeInstruction(w, air, index, true, zcu),
+        else => {},
+    }
+    const ty = air.typeOfIndex(index, &zcu.intern_pool);
+    try w.print("{{\"index\":{d},\"tag\":", .{@backingInt(index)});
+    try json(w, @tagName(inst.tag));
+    if (ty.zigTypeTag(zcu) == .int) {
+        try w.writeAll(",\"type\":");
+        try writeType(w, ty, zcu);
+    }
+    try w.writeAll(",\"opaque\":true}");
+}
+
+'''

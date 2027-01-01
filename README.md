@@ -52,7 +52,9 @@ against Zig AIR. This requires the patched Zig compiler and leaves entry
 contracts to the external callers. Add `--check-arithmetic` to replay 2,255
 obligations under the [additional entry bounds](docs/air.md#byte-transfers-and-arithmetic).
 The [native module checker](docs/air-scope.md) also checks selected production
-bodies in the actual library module graphs. Both modes report partial coverage.
+bodies in the actual library module graphs. Its [offline replay](docs/air-scope.md#check-numerical-requirements-at-incoming-calls)
+checks 150 numerical caller requirements and identifies 180 open slice inputs.
+Both modes report partial coverage.
 
 Try a [plain Zig function](examples/safe/bytes.zig) that takes a byte
 slice. `./zag run --safe examples/safe/bytes.zig --text abc` prints `294`.

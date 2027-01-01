@@ -12,7 +12,8 @@ and an upstream Guillotine Git checkout. Run these commands from Zag.
 
 ```sh
 mkdir -p .zag
-ZAG_AIR_FOCUS=pushValueSlow,readWordFromSlice,bitmapLen tools/build-air .zag/production-compiler
+ZAG_AIR_CALLERS=1 ZAG_AIR_FOCUS=pushValueSlow,readWordFromSlice,bitmapLen \
+  tools/build-air .zag/production-compiler
 for target in evmc shared; do
   python3 tools/guillotine_air.py "$GUILLOTINE" ".zag/proof-$target" \
     --target "$target" --zig-air .zag/production-compiler/install/bin/zig \
@@ -26,7 +27,10 @@ closed-graph check. A missing symbol, absent direct callee or unproved
 implication fails the check. Native runs enable arithmetic checking.
 The report records the selected bodies, source digests, target configurations,
 assumptions, instantiated goals, use sites and kernel result. The compiler
-must explicitly include each selected symbol and all needed callees.
+must explicitly include each selected symbol and all needed callees. Build-local
+function IDs distinguish separate instantiations even if Zig abbreviates
+their names to the same text. In this revision 40 shared-library bodies of
+`readWordFromSlice` have only 37 distinct display names.
 
 * `readWordFromSlice` accepts any 256-bit offset. The copy fits both the
   initialized input slice and the zero-filled 32-byte local array.
@@ -43,6 +47,58 @@ allocation lifetimes, ABI inputs and foreign code open. They do not certify
 the linked library. The [EVMC regression fixture](../examples/guillotine/evmc-air.json.gz)
 uses the upstream [license](../examples/guillotine/LICENSE). Replay it with
 `python3 tests/air_native.py "$GUILLOTINE"` and the pinned stock toolchain.
+
+## Check numerical requirements at incoming calls
+
+Run this from the repository with the pinned stock Zig and Lean to reproduce
+the [saved caller records](../examples/guillotine/evmc-callers.json.gz).
+A replay compares the referenced source files with the local checkout.
+It does not recapture the application or check unrelated files.
+
+```sh
+python3 tools/guillotine_air.py "$GUILLOTINE" .zag/replay-evmc \
+  --target evmc --policy examples/guillotine/Native.zag \
+  --prove-arguments --replay examples/guillotine
+```
+
+For a fresh verification use the compiler built above. With
+`ZAG_AIR_CALLERS=1` it also emits a separate representation of the callers.
+This includes scalar operands and branch bodies. Unknown integer producers
+are arbitrary values of their declared type. The checker can use unsigned
+conversions, comparisons, switch ranges and preceding, defined additions
+on the same path. It trusts the exporter to preserve SSA dominance and the
+lexical branch structure. It never treats the caller records as verified bodies.
+The original EVMC fixture uses unique display names in that capture. Fresh
+version 2 records include build-local IDs to distinguish name collisions.
+
+```sh
+python3 tools/guillotine_air.py "$GUILLOTINE" .zag/incoming-evmc \
+  --target evmc --zig-air .zag/production-compiler/install/bin/zig \
+  --policy examples/guillotine/Native.zag --prove-arguments --capture
+```
+
+The EVMC replay has 70 distinct kernel goals, including the 61 from the body
+checks. Across 166 enclosing functions the result tracks 272 incoming sites.
+
+| Target symbol | Incoming sites | Sites with proved numerical requirements | Open slice inputs |
+| --- | ---: | ---: | ---: |
+| `pushValueSlow` | 150 | 150 | 150 |
+| `readWordFromSlice` | 30 | 0 | 30 |
+| `bitmapLen` | 92 | 0 | 0 |
+
+The last two symbols have no extra scalar precondition. For example, a
+dispatcher arm restricts an opcode to 96 through 127. Subtracting 95
+produces a width between 1 and 32. Another call path already computed
+the same end index with an ordinary unsigned addition. The latter argument
+depends on the assumption that the preceding expression was defined.
+
+See `incoming.sites` in `evmc-proof.json` for the instruction index, selected
+callee, scalar goal IDs and `unprovedRegions` at each site. These results
+assume the caller reached that site with well-typed values and defined scalar
+evaluation. Liveness, capacity, initialization, separation and the enclosing
+functions’ memory operations remain open. Unsupported or indirect calls may
+not be present in the caller records. The overall report retains
+`complete: false`.
 
 ## Inventory both module graphs
 

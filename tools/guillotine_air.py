@@ -63,11 +63,62 @@ def report(project, target, directory):
     return result
 
 
+def emit_proof(opts, data):
+    target = opts.target
+    (opts.out / (target + "-proof.json")).write_bytes(encoded(data))
+    print(target, len(data["records"]), "selected native bodies ·", data["replay"])
+    if opts.prove_arguments:
+        sites = data["incoming"]["sites"]
+        print(len(sites), "incoming sites ·", sum(bool(s["scalarGoals"]) for s in sites),
+              "with scalar requirements ·", sum(bool(s["unprovedRegions"]) for s in sites),
+              "with open region requirements")
+    print("Conditional scope")
+    for assumption in data["boundary"]:
+        print("  " + assumption)
+
+
+def replay(opts, policy):
+    require(policy is not None and not opts.capture, "replay requires --policy and excludes --capture")
+    print("Offline AIR fixture · no fresh compiler capture", flush=True)
+    snapshots = {}
+
+    def read(kind):
+        name = opts.target + "-" + kind + ".json.gz"
+        raw = gzip.decompress((opts.replay / name).read_bytes())
+        data = json.loads(raw)
+        require(isinstance(data, dict) and data and encoded(data) == raw, "expected canonical snapshot")
+        snapshots[name] = digest(raw)
+        return data
+
+    with tempfile.TemporaryDirectory(prefix="zag-native-replay-") as tmp:
+        work = Path(tmp).resolve()
+        directory = work / "air"
+        directory.mkdir()
+        for name, record in read("air").items():
+            require(name == record["name"], "snapshot identity mismatch")
+            (directory / (digest(name.encode()) + ".json")).write_bytes(encoded(record))
+        if opts.prove_arguments:
+            for name, raw in read("callers").items():
+                require(re.fullmatch(r"[0-9]+\.caller", name) and isinstance(raw, str),
+                        "invalid snapshot caller")
+                (directory / name).write_text(raw)
+        data = verify(opts.checkout.resolve()/"src", directory, work, policy, opts.timeout,
+                      prove_arguments=opts.prove_arguments)
+        data.update(target=opts.target, snapshots=snapshots, capture="offline")
+        data["boundary"].append("Replay assumes the supplied snapshots accurately represent the indicated "
+                                "build. Only the referenced Zig sources were matched to this checkout.")
+        opts.out.mkdir(parents=True)
+        emit_proof(opts, data)
+
+
 def run(opts):
-    rev = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=opts.checkout, text=True).strip()
     require(not opts.policy or opts.target, "choose --target for a native proof")
     require(not opts.capture or opts.policy, "capture requires a successful proof")
+    require(not opts.prove_arguments or opts.policy, "incoming proof requires a policy")
     policy = opts.policy.read_bytes() if opts.policy else None
+    if opts.replay:
+        return replay(opts, policy)
+    rev = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=opts.checkout, text=True).strip()
     print(("Selected proof" if policy is not None else "Inventory only") + f" · {rev}", flush=True)
     compiler = shutil.which(opts.zig_air)
     require(compiler, "missing --zig-air compiler")
@@ -110,17 +161,18 @@ def run(opts):
                 argv += ["-fno-incremental", "--semantic-export=" + str(directory)]
                 subprocess.run(argv, cwd=project, env=env, check=True, timeout=opts.timeout)
                 if policy is not None:
-                    data = verify(project/"src", directory, Path(step), policy, opts.timeout)
+                    data = verify(project/"src", directory, Path(step), policy, opts.timeout,
+                                  prove_arguments=opts.prove_arguments)
                     data.update(target=target, revision=rev, adapter=digest(driver.read_bytes()), zig=version)
                     if opts.capture:
                         records = {n: json.loads((directory / (digest(n.encode()) + ".json")).read_bytes())
                                    for n in data["records"]}
                         (opts.out / (target + "-air.json.gz")).write_bytes(gzip.compress(encoded(records), mtime=0))
-                    (opts.out / (target + "-proof.json")).write_bytes(encoded(data))
-                    print(target, len(data["records"]), "selected native bodies ·", data["replay"])
-                    print("Conditional scope")
-                    for assumption in data["boundary"]:
-                        print("  " + assumption)
+                        if opts.prove_arguments:
+                            raw = {p.name: p.read_text() for p in sorted(directory.glob("*.caller"))}
+                            (opts.out / (target + "-callers.json.gz")).write_bytes(gzip.compress(encoded(raw), mtime=0))
+                    data["capture"] = "fresh"
+                    emit_proof(opts, data)
                     return
                 data = report(project, target, directory)
                 data.update(revision=rev, adapter=digest(driver.read_bytes()), zig=version)
@@ -137,9 +189,12 @@ if __name__ == "__main__":
     parser.add_argument("--zig-air", default=os.getenv("ZAG_AIR_ZIG", "zig"))
     parser.add_argument("--target", choices=TARGETS)
     parser.add_argument("--policy", type=Path, help="check selected native bodies with a focused exporter")
+    parser.add_argument("--prove-arguments", action="store_true",
+                        help="also check numeric preconditions at incoming direct calls")
+    parser.add_argument("--replay", type=Path, help="check saved AIR records against local Zig sources")
     parser.add_argument("--capture", action="store_true", help="save focused records after verification")
     parser.add_argument("--timeout", type=int, default=3600, help="seconds per compiler invocation")
     try:
         run(parser.parse_args())
-    except (ValueError, OSError, KeyError, subprocess.SubprocessError) as e:
+    except (ValueError, OSError, KeyError, TypeError, IndexError, EOFError, subprocess.SubprocessError) as e:
         sys.exit(f"Guillotine capture or proof incomplete. {str(e)[:3000]}")
