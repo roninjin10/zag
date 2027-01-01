@@ -130,7 +130,7 @@ PY
 `declarations` distinguishes named functions with obligations, partially
 checked callers, structural checks, scalar-only footprint checks and
 uncovered declarations. It is a lexical inventory, including some test
-helpers and the selected named flat-frame test caller. A function with obligations has the specific checks listed in the
+helpers and the selected named array and padding tests. A function with obligations has the specific checks listed in the
 report. Its mere presence does not imply a complete proof of every property.
 `other_src_zig_files` lists other files present below `src`. Files outside
 that tree, excluded checkouts, dependencies, other test blocks, generated
@@ -145,6 +145,7 @@ not infer a proof boundary from a build graph.
 | --- | --- | --- |
 | Flat interpreter | All pointer-bearing procedures reachable from `evmRun`, `evmStep` and `markJumpDests` in the accepted core. See below. | The caller supplies the regions described below. |
 | [Production block callers](caller-regions.md) | Accumulation, schedule construction, guard use and opcode binding | Correspondence to runtime dispatch and external effects |
+| [Tier 0](tier0-regions.md) and [code padding](pad-regions.md) | Entry arguments, the instruction byte, stack reloads, MCOPY windows and the 33-byte pad | Live frame, truthful padding flags, allocator contracts and indirect targets |
 | [C ABI](foreign-regions.md) | Selected optional pointers and slice arguments | External object lifetime, alignment and extent |
 | [Stack](stack-regions.md) and [entry guards](guard-regions.md) | Word addresses, initialized suffixes, one-slot effects, guard arithmetic including wrapping subtraction | Correct block metadata, live aligned allocation and valid unsafe-call preconditions |
 | [Memory](word-regions.md) | Views, byte ranges, growth, conditional ownership and local cleanup | Storage, allocator contracts and lifetime of borrowed slices |

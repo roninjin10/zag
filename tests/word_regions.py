@@ -6,6 +6,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from compiler.capture import Unsupported
+from compiler.caller_contracts import bind
 from compiler.word_regions import analyze
 
 
@@ -13,6 +14,13 @@ def collect(raw):
     claims = []
     report = analyze(raw, lambda *claim: claims.append(claim))
     return report, claims
+
+
+def bindings(raw, report, claims):
+    path = "src/memory/memory.zig"
+    pending = [(m, line, kind, i, None) for i, (m, line, kind, *_) in enumerate(claims)]
+    return bind({path: raw}, "memory", dict.fromkeys(report["methods"], path),
+                pending, report["caller_contracts"])
 
 
 class WordRegions(unittest.TestCase):
@@ -133,6 +141,10 @@ class WordRegions(unittest.TestCase):
              "total > checkpoint", "offset < total - checkpoint"),
         ):
             for mode, preds in (("flat", [flat]), ("buffer", [check, success])):
+                (facts, goal), = self.cases(name + "_ptr_in_bounds", mode + "-requires")
+                self.assertEqual(goal, f"offset + {width} <= total - checkpoint")
+                self.assertTrue(set(preds) <= set(facts))
+                self.assertNotIn(goal, facts)
                 (facts, goal), = self.cases(name + "_ptr_in_bounds", mode + "-call")
                 self.assertEqual(goal, f"checkpoint + offset + {width} <= total")
                 self.assertTrue(set(preds) <= set(facts))
@@ -142,6 +154,68 @@ class WordRegions(unittest.TestCase):
                 self.assertNotIn(goal, facts)
             (facts, _), = self.cases(name + "_ptr_unchecked", "truncate-exact")
             self.assertIn(f"offset + {width} <= total - checkpoint", facts)
+
+    def test_real_call_evidence(self):
+        expected = {
+            "view": ("init", "init_borrowed", "init_reserved"),
+            "word_ptr_unchecked": ("word_ptr_in_bounds",), "byte_ptr_unchecked": ("byte_ptr_in_bounds",),
+            "growBuffer": ("ensure_capacity",), "reserveTotal": ("growBuffer", "extendUninit"),
+            "upgradeInline": ("reserveTotal",), "extendUninit": ("copyPaddedGrowing",),
+            "ensure_capacity": ("set_data", "set_data_evm", "get_u256_evm"),
+            "get_slice": ("get_byte", "get_u256"), "get_slice_internal": ("get_u256_evm",),
+            "bytes_to_u256": ("get_u256", "get_u256_evm"),
+            "loadWordBigEndian": ("bytes_to_u256",), "storeWordBigEndian": ("u256_to_bytes",),
+            "set_data": ("set_byte", "set_u256"), "set_data_evm": ("set_byte_evm", "set_u256_evm"),
+        }
+        edges = bindings(self.raw, self.report, self.claims)
+        self.assertCountEqual([(e["caller"], e["callee"]) for e in edges],
+                              [(caller, callee) for callee, callers in expected.items() for caller in callers])
+        for edge in edges:
+            for check, ids in edge["evidence"].items():
+                self.assertEqual(len(ids), 1)
+                self.assertEqual(self.claims[ids[0]][:3], (edge["caller"], edge["line"], check))
+        shifted = [(m, n + (k == "slice-guard"), k, facts, goal) for m, n, k, facts, goal in self.claims]
+        with self.assertRaisesRegex(ValueError, "no evidence"):
+            bindings(self.raw, self.report, shifted)
+
+    def test_growth_arguments_and_return_paths(self):
+        for caller, request in (("set_data", "offset + size"), ("set_data_evm", "offset + size"),
+                                ("get_u256_evm", "offset + 32"), ("copyPaddedGrowing", "dest + size")):
+            (entry, goal), = self.cases(caller, "call-end-fits")
+            self.assertIn(f"end == {request}", entry)
+            self.assertIn(f"{request} <= {2**64 - 1}", entry)
+            self.assertEqual(goal, f"end <= {2**64 - 1}")
+            self.assertNotIn(goal, entry)
+            padded = caller == "copyPaddedGrowing"
+            self.assertEqual("size > 0" in entry, padded)
+            for path, result in (("covered", "total == before"), ("expanded", "total == checkpoint + aligned")):
+                (facts, goal), = self.cases(caller, "call-" + path)
+                self.assertTrue(set(entry) <= set(facts))
+                self.assertIn("aligned == ((end + 31) // 32) * 32", facts)
+                self.assertIn(result, facts)
+                self.assertEqual(goal, f"checkpoint + {request} <= total")
+                self.assertNotIn(goal, facts)
+            flat = [facts for m, _, k, facts, _ in self.claims if m == caller and k == "call-flat-return"]
+            self.assertEqual(len(flat), int(not padded))
+            if flat:
+                self.assertIn("end <= before - checkpoint", flat[0])
+        for caller in ("growBuffer", "extendUninit"):
+            (facts, goal), = self.cases(caller, "reserve-covers")
+            self.assertEqual("checkpoint + aligned > capacity" in facts, caller == "growBuffer")
+            self.assertEqual(goal, "checkpoint + requested <= checkpoint + aligned")
+
+    def test_slice_entry_depends_on_growth_and_callee_guard(self):
+        for before, after, expected in (
+            (b"get_slice_internal(offset, 32)", b"get_slice_internal(offset, 33)", "offset + 33 <= total - checkpoint"),
+            (b"end > self.size_internal()", b"end >= self.size_internal()", "offset + 32 < total - checkpoint"),
+        ):
+            raw = self.raw.replace(before, after)
+            report, claims = collect(raw)
+            edge, = [e for e in bindings(raw, report, claims) if e["callee"] == "get_slice_internal"]
+            _, _, _, facts, goal = claims[edge["evidence"]["slice-guard"][0]]
+            self.assertIn("checkpoint + offset + 32 <= total", facts)
+            self.assertEqual(goal, expected)
+            self.assertNotIn(goal, facts)
 
     def test_checked_slices_include_empty_range(self):
         for name in ("get_slice", "get_slice_internal"):
@@ -234,8 +308,14 @@ class WordRegions(unittest.TestCase):
     def test_comments_and_line_endings(self):
         prefix = b'// fn get_slice_internal() { }\n'
         report, claims = collect((prefix + self.raw).replace(b"\n", b"\r\n"))
-        self.assertEqual(report, self.report)
+        shifted = [dict(edge, line=edge["line"] + 1) for edge in self.report["caller_contracts"]]
+        self.assertEqual(report, dict(self.report, caller_contracts=shifted))
         self.assertEqual(claims, [(m, line + 1, k, facts, g) for m, line, k, facts, g in self.claims])
+        raw = self.raw.replace(b"try self.ensure_capacity(", b"try self.\nensure_capacity(")
+        edges = bindings(raw, *collect(raw))
+        for edge in edges:
+            if edge["callee"] == "ensure_capacity":
+                self.assertTrue(raw.splitlines()[edge["line"] - 1].startswith(b"ensure_capacity("))
 
 
 if __name__ == "__main__":

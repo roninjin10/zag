@@ -274,6 +274,50 @@ def other(r):
     r.take("sp.* = frame.stack.stack_ptr; gas.* = frame.gas_remaining; return null; }")
 
 
+def opcode_table(r):
+    # The tier-zero reader uses the stack_inputs field for MCOPY (0x5e),
+    # outside all three families whose required height is overridden here.
+    r.take("""
+        pub const op_table: [256]OpInfo = table: {
+            @setEvalBranchQuota(200_000);
+            var entries: [256]OpInfo = undefined;
+            for (&entries, 0..) |*entry, byte| {
+                const opcode: u8 = @intCast(byte);
+                const info = opcode_data.OPCODE_INFO[opcode];
+                const invalid = std.enums.fromInt(Opcode, opcode) == null or
+                    !fork_gas.isOpcodeDefined(hardfork, opcode) or
+                    opcode == 0xF6 or opcode == 0xF7 or opcode == 0xFE;
+                const inputs: u8 = info.stack_inputs;
+                const outputs: u8 = info.stack_outputs;
+                var need: u8 = inputs;
+                var grow: u8 = if (outputs > inputs) outputs - inputs else 0;
+                if (opcode >= 0x60 and opcode <= 0x7F) {
+                    need = 0;
+                    grow = 1;
+                } else if (opcode >= 0x80 and opcode <= 0x8F) {
+                    need = opcode - 0x80 + 1;
+                    grow = 1;
+                } else if (opcode >= 0x90 and opcode <= 0x9F) {
+                    need = opcode - 0x90 + 2;
+                    grow = 0;
+                }
+                const static_gas = fork_gas.staticGas(hardfork, opcode, info.gas_cost);
+                if (static_gas > std.math.maxInt(u16)) @compileError("static gas exceeds u16");
+                if (grow > 1) @compileError("an EVM instruction grows the stack by at most one item");
+                entry.* = .{
+                    .gas = @intCast(static_gas),
+                    .need = @intCast(need),
+                    .grow = @intCast(grow),
+                    .boundary = invalid or opcode == 0x5B,
+                    .invalid = invalid,
+                    .ends_block = Iterator.endsBlockWithFallthrough(opcode),
+                };
+            }
+            break :table entries;
+        }
+    """)
+
+
 def analyze(raw: bytes, emit) -> dict:
     r = Baseline(raw)
     r.take("""
@@ -316,8 +360,9 @@ def analyze(raw: bytes, emit) -> dict:
                 pub const Outcome = union(enum)
     """)
     r.group("{")
-    r.take("; pub const OpInfo = packed struct(u32)")
-    r.group("{")
+    r.take("""; pub const OpInfo = packed struct(u32) {
+        gas: u16, need: u5, grow: u1, boundary: bool, invalid: bool, ends_block: bool, _pad: u7 = 0,
+    }""")
     r.take("""
         ; const hashed_storage = @hasDecl(FrameType.Evm, "access_storage_slot_hashed") and
             @hasDecl(FrameType.config.DatabaseType, "read_storage_hashed");
@@ -332,8 +377,7 @@ def analyze(raw: bytes, emit) -> dict:
     r.group("(")
     r.take("Blocks.Error![]const u8")
     r.group("{")
-    r.take("pub const op_table: [256]OpInfo = table:")
-    r.group("{")
+    opcode_table(r)
     r.take("; comptime")
     r.group("{")
     landing(r)

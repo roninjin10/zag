@@ -73,6 +73,8 @@ class Handlers(unittest.TestCase):
         for method, line, kind, facts, goal in self.vcs:
             if method in ("copySmall", "copyEnds"):
                 continue
+            if kind.startswith("vector "):
+                continue  # All active lengths and all four windows are exercised below.
             seen = False
             for checkpoint in (0, 32):
                 for height in (0, 1, 2, 3, 4095):
@@ -84,6 +86,24 @@ class Handlers(unittest.TestCase):
                         seen = True
                         self.assertTrue(evaluate(goal, env), (method, line, kind))
             self.assertTrue(seen, (method, line, facts, goal))
+
+    def test_each_concrete_vector_call(self):
+        site, = [c for c in self.report["caller_contracts"] if c["callee"] == "copySmall"]
+        self.assertEqual(site["caller"], "mcopy")
+        vectors = [(k, fs, g) for m, n, k, fs, g in self.vcs
+                   if m == "mcopy" and k.startswith("vector ") and n == site["line"]]
+        self.assertEqual(len(vectors), 5 * (5 + 4 * 2))
+        self.assertTrue(all(k in site["checks"] for k, _, _ in vectors))
+        for count in range(1, 65):
+            # The higher window ends exactly at the end of the backing.
+            env = dict(count=count, src=95-count, dest=96-count, checkpoint=32, total=128,
+                       capacity=128, memory=2**64-1-128, limit=128, mem_len=96)
+            active = set()
+            for kind, facts, goal in vectors:
+                if all(evaluate(f, env) for f in facts):
+                    active.add(int(kind.split()[1]))
+                    self.assertTrue(evaluate(goal, env), (count, kind))
+            self.assertEqual(active, set() if count == 1 else {min(32, 1 << (count.bit_length() - 1))})
 
     def test_stack_materialization(self):
         goals = {(m, k, g) for m, _, k, _, g in self.vcs}

@@ -6,7 +6,8 @@ The [stack opcode reader](../compiler/stackops_regions.py) consumes the producti
 At this revision it emits 98 obligations across ten functions before
 grouping equivalent arithmetic. Each nested function carries its factory
 name and its own declaration line. This distinguishes the two functions
-named `pushHandler`.
+named `pushHandler`. The caller report binds the six stack primitive calls
+and the shared factory argument to their respective goals.
 
 From the Zag root, set `GUILLOTINE` to the Guillotine checkout. Run the
 reader tests, inspect the arithmetic plan and request kernel replay.

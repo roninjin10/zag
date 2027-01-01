@@ -25,6 +25,7 @@ class Handlers(Reader):
         super().__init__(list(tokens(raw.decode("utf-8"))))
         self.methods, self.claims = [], []
         self.lines = {}
+        self.contracts = []
 
     def parse(self, pattern):
         require(self.peek(), "handlers_memory.zig: incomplete handler")
@@ -57,9 +58,24 @@ class Handlers(Reader):
         height = "height < cap" if self.opcode == "MSIZE" else f"height >= {INPUTS[self.opcode]}"
         return FRAME + ["height == cap - sp", height]
 
-    def stack(self, line, method, consumed=0, native=True):
+    def contract(self, start, line, target, requirement):
+        checks = self.claims[start:]
+        require(checks and all(m == self.methods[-1] and at == line for m, at, *_ in checks),
+                "missing or misattributed handler call obligations")
+        self.contracts.append(dict(caller=self.methods[-1], callee=target, line=line,
+                                   same_line=True, checks=[c[2] for c in checks], requirement=requirement))
+
+    def stack(self, line, method, consumed=0, native=True, count=None):
+        start = len(self.claims)
         facts = self.entry()
+        # Preserve the frame of the actual stack argument, including the
+        # sentinel, after all earlier pops on this continuation.
+        self.goal(line, "advanced position", facts, f"sp + {consumed} <= cap")
+        self.goal(line, "advanced address", facts, f"base + 32 * (sp + {consumed} + 1) <= {USIZE+1}")
+        require((method == "drop_unsafe") == (count is not None), "missing or unexpected drop count")
         for need in (VIEW_NEED if native else NEED)[method]:
+            if count is not None:
+                need = re.sub(r"\bcount\b", count, need)
             self.goal(line, "stack " + method, facts, re.sub(r"\bsp\b", f"(sp + {consumed})", need))
         if native and method in ("pop_unsafe", "push_unsafe"):
             # Pop reloads the next slot, possibly the sentinel. Push first
@@ -68,6 +84,10 @@ class Handlers(Reader):
             kind = "reload" if method == "pop_unsafe" else "spill"
             self.goal(line, kind + " through sentinel", facts, f"sp + {slot} <= cap")
             self.goal(line, kind + " address", facts, f"base + 32 * (sp + {slot} + 1) <= {USIZE+1}")
+
+        callee = ("StackView." if native else "Stack.") + method
+        self.contract(start, line, callee,
+                      f"After consuming {consumed} words, the stack position, sentinel and operand bounds satisfy {callee}.")
 
     def finish(self, gas=None):
         op = self.opcode
@@ -90,13 +110,20 @@ class Handlers(Reader):
         self.goal(line, kind + " address", facts, f"memory + {end} <= {USIZE}")
 
 
+def vector_entry(width, src, dest):
+    # One definition for the body, immediate caller, and concrete offsets
+    # supplied by the native handler after its successful guards.
+    return {"positive": f"{width} > 0", "lower": f"{width} <= count",
+            "upper": f"count <= 2 * {width}", "read end": f"{src} + count <= {USIZE}",
+            "write end": f"{dest} + count <= {USIZE}"}
+
+
 def copies(r):
     r.method("copyEnds", """inline fn copyEnds(comptime width: comptime_int, dest: [*]u8,
               src: [*]const u8, count: usize) void""")
     r.take("const Chunk = @Vector(width, u8);")
     at = r.take("const tail = count - width;")
-    frame = ["width > 0", "width <= count", "count <= 2 * width",
-             f"src + count <= {USIZE}", f"dest + count <= {USIZE}"]
+    frame = list(vector_entry("width", "src", "dest").values())
     r.goal(at, "tail subtraction", frame, "width <= count")
     facts = frame + ["tail == count - width"]
     r.goal(at, "windows cover middle", facts, "tail <= width")
@@ -116,17 +143,24 @@ def copies(r):
 
     r.method("copySmall", "pub inline fn copySmall(dest: [*]u8, src: [*]const u8, count: usize) void")
     _, (reject,) = r.parse("if (count ORDER small_copy_max) return;")
-    path = [f"count {NEGATE[reject]} {r.small}", f"src + count <= {USIZE}", f"dest + count <= {USIZE}"]
+    r.windows = []
+    guards = [f"count {NEGATE[reject]} {r.small}"]
+    bounds = [f"src + count <= {USIZE}", f"dest + count <= {USIZE}"]
     while True:
         line = r.take("if (count")
         if r.peek() == "==":
             break
         rel, threshold, width = r.read("ORDER NUMBER) return copyEnds(NUMBER, dest, src, count);")
         require(int(width) in (2, 4, 8, 16, 32), "handlers_memory.zig: unknown vector width")
-        branch = path + [f"count {rel} {threshold}"]
-        r.goal(line, "copyEnds lower", branch, f"{width} <= count")
-        r.goal(line, "copyEnds upper", branch, f"count <= 2 * {width}")
-        path.append(f"count {NEGATE[rel]} {threshold}")
+        branch = guards + [f"count {rel} {threshold}"]
+        r.windows.append((width, branch))
+        start = len(r.claims)
+        for kind, need in vector_entry(width, "src", "dest").items():
+            r.goal(line, "copyEnds " + kind, bounds + branch, need)
+        r.contract(start, line, "copyEnds",
+                   f"Both buffers span count bytes and {width} ≤ count ≤ 2 × {width} for the vector pair.")
+        guards.append(f"count {NEGATE[rel]} {threshold}")
+    path = bounds + guards
     single, dst, src = r.read("== NUMBER) dest[NUMBER] = src[NUMBER];")
     for kind, index in (("read", src), ("write", dst)):
         r.goal(line, kind + " byte", path + [f"count == {single}"], f"{index} < count")
@@ -297,6 +331,23 @@ def consume_copy(r):
         r.stack(r.take("_ = s.pop_unsafe();"), "pop_unsafe", i)
 
 
+def flat_windows(r, at, path, start):
+    # Compose with the actual selector guards, including the failed
+    # earlier branches. The handler knows offsets, not absolute pointers.
+    for width, guards in r.windows:
+        facts = path + guards
+        kind = f"vector {width} "
+        entry = vector_entry(width, "memory + checkpoint + src", "memory + checkpoint + dest")
+        for label, need in entry.items():
+            r.goal(at, kind + label, facts, need)
+        for operand in ("src", "dest"):
+            for label, index in (("head", "0"), ("tail", f"(count - {width})")):
+                end = f"checkpoint + {operand} + {index} + {width}"
+                r.span(at, f"{kind}{operand} {label}", facts, end)
+    r.contract(start, at, "copySmall",
+               "Both flat ranges fit. Each selected copyEnds width has valid head and tail windows at these offsets.")
+
+
 def native_copy(r, small):
     name, label = ("mcopy", "small") if small else ("mcopy_large", "large")
     r.native(name, "MCOPY")
@@ -337,6 +388,7 @@ def native_copy(r, small):
                verified_ops.chargeGasChecked(FrameType.GasType, gas, copy_gas) orelse break :{label};""")
     consume_copy(r)
     r.take("const bytes = self.memory.flat.data;")
+    start = len(r.claims)
     if small:
         at = r.take("""copySmall(bytes + @as(usize, @intCast(dest_word)),
                                  bytes + @as(usize, @intCast(src_word)), count);""")
@@ -348,6 +400,8 @@ def native_copy(r, small):
     for operand, kind in (("src", "read"), ("dest", "write")):
         r.goal(at, kind + " flat range", path, f"{operand} + count <= mem_len")
         r.span(at, kind, path, f"checkpoint + {operand} + count")
+    if small:
+        flat_windows(r, at, path, start)
     r.finish("gas_after")
     r.take("}")
     r.fallback("N.outlined(&mcopy_large)" if small else "mcopy_general_handler")
@@ -438,7 +492,7 @@ def test_section(r):
         r.group("{")
 
 
-def analyze(raw: bytes, emit) -> dict:
+def copy_policy(raw):
     r = Handlers(raw)
     r.take("""
         const std = @import("std");
@@ -451,6 +505,11 @@ def analyze(raw: bytes, emit) -> dict:
     """)
     r.small, = r.read("pub const small_copy_max = NUMBER;")
     copies(r)
+    return r
+
+
+def analyze(raw: bytes, emit) -> dict:
+    r = copy_policy(raw)
     r.take("""
         pub fn Handlers(FrameType: type) type {
             return struct {
@@ -480,7 +539,7 @@ def analyze(raw: bytes, emit) -> dict:
     for claim in r.claims:
         emit(*claim)
     return {
-        "methods": r.methods, "declaration_lines": r.lines,
+        "methods": r.methods, "declaration_lines": r.lines, "caller_contracts": r.contracts,
         "forwarders": ["chargeGas"],
         "vector_trace": {"method": "copyEnds", "line": r.lines["copyEnds"], "theorem": "CopyEnds"},
         "uncovered": ["TestProgram", "memoryCost", "wordBytes", "mcopyExtraGas", "test blocks"],

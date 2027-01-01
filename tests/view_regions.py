@@ -4,7 +4,9 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from compiler.caller_contracts import bind
 from compiler.capture import Unsupported
+from compiler.regions import Obligation, VIEW_ABI
 from compiler.stack_regions import NEED
 from compiler.view_regions import analyze
 from reservation_regions import evaluate
@@ -16,10 +18,24 @@ def read(raw):
     return report, claims
 
 
+def bindings(raw):
+    report, claims = read(raw)
+    paths = {name: VIEW_ABI for name in report["methods"]}
+    pending = []
+    for n, (method, line, kind, facts, goal) in enumerate(claims):
+        Obligation.make(facts, goal)
+        pending.append((method, line, kind, n, None))
+    return bind({VIEW_ABI: raw}, "view", paths, pending, report["caller_contracts"]), claims
+
+
+HOOKS = {"Native.before", "Native.next", "Native.jump", "Native.exit"}
+SPILLS = {"wrap.handler", "Native.flush", "StackView.push_unsafe", "StackView.swap_n_unsafe"}
+
+
 class StackView(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.raw = (project / "src/preprocessor/handler_abi.zig").read_bytes()
+        cls.raw = (project / VIEW_ABI).read_bytes()
         cls.report, cls.claims = read(cls.raw)
 
     def test_declaration_origins(self):
@@ -74,13 +90,14 @@ class StackView(unittest.TestCase):
         self.assertEqual([entry for i, entry in enumerate(self.claims) if i not in seen], [])
 
     def test_fresh_pointer_and_materialization(self):
+        published = set()
         for name, _, kind, facts, goal in self.claims:
             if kind == "reload after step extent":
                 self.assertIn("next_sp <= cap", facts)
                 self.assertNotIn("sp <= cap", facts)
                 self.assertEqual(goal, "next_sp + 0 <= cap")
             if kind == "materialized frame":
-                self.assertIn(name, ("Native.flush", "wrap.handler"))
+                published.add(name)
                 self.assertIn("i >= sp", facts)
                 self.assertIn("i != sp + 0", facts)
             if kind == "retain initialized suffix":
@@ -89,6 +106,64 @@ class StackView(unittest.TestCase):
                     self.assertIn("i != sp + 0", facts)
                 else:
                     self.assertNotIn("i != sp + 0", facts)
+        self.assertEqual(published, HOOKS | {"Native.flush", "wrap.handler"})
+
+    def test_contracts_bind_the_actual_callee_token(self):
+        expected = {(name, "spill") for name in SPILLS} | {(name, "Native.flush") for name in HOOKS}
+        expected.update({("StackView.dup_n_unsafe", "StackView.push_unsafe"),
+                         ("wrap.handler", "toLimbs"), ("enter", "toLimbs"),
+                         ("Native.inlineOperand", "fromLimbs")})
+        raw = self.raw
+        for name in (b"spill", b"flush", b"push_unsafe", b"toLimbs", b"fromLimbs"):
+            raw = raw.replace(name + b"(", b"\n // " + name + b"(\n " + name + b"\n (")
+        edges, claims = bindings(raw)
+        lines = raw.decode().splitlines()
+        self.assertCountEqual([(e["caller"], e["callee"]) for e in edges], expected)
+        for edge in edges:
+            self.assertEqual(lines[edge["line"]-1].strip(), edge["callee"].split(".")[-1])
+            for kind, goals in edge["evidence"].items():
+                for n in goals:
+                    self.assertEqual(claims[n][:3], (edge["caller"], edge["line"], kind))
+
+    def test_callee_mutations_reach_the_bound_caller(self):
+        # The frame has two live items. Writing to the next slot is in bounds,
+        # but leaves the current slot stale. The successful step can move sp.
+        stack = dict(base=0, cap=3, sp=1, n=1, next_sp=0, limbs=2, items=3)
+        dup = "StackView.dup_n_unsafe"
+        for old, new, kind, expected in (
+            (b"&s.sp[0]", b"&s.sp[1]", "materialized frame", HOOKS | {"Native.flush"}),
+            (b"&sp[0]", b"&sp[1]", "materialized frame", {"wrap.handler"}),
+            (b"limbs, 0..", b"limbs, 1..", "volatile first byte", HOOKS | SPILLS | {dup}),
+            (b"&self.sp[0]", b"&self.sp[1]", "spill current top", {"StackView.push_unsafe", dup}),
+            (b"self.sp -= 1;", b"self.sp -= 2;", "pointer subtraction", {dup}),
+            (b"next_sp[0]", b"next_sp[1]", "reload after step current slot", {"wrap.handler"}),
+            (b"WordType, sp[0]", b"WordType, sp[1]", "entry reload current slot", {"enter"}),
+            (b"0..limbs", b"1..limbs", "all supplied limbs copied", {"Native.inlineOperand"}),
+            (b"cursor[1 + index]", b"cursor[2 + index]", "supplied limb position", {"Native.inlineOperand"}),
+        ):
+            with self.subTest(change=new):
+                changed = self.raw.replace(old, new, 1)
+                self.assertNotEqual(changed, self.raw)
+                edges, claims = bindings(changed)
+                failed = set()
+                for edge in edges:
+                    for n in edge["evidence"].get(kind, []):
+                        method, _, _, facts, goal = claims[n]
+                        for i in range(stack["cap"] + 1):
+                            env = dict(stack, i=i)
+                            if all(evaluate(f, env) for f in facts) and not evaluate(goal, env):
+                                failed.add(method)
+                self.assertEqual(failed, expected)
+
+    def test_jump_target_is_independent_of_flush(self):
+        mutated = self.raw.replace(b"target[0].opcode_handler", b"target[1].opcode_handler")
+        original, _ = bindings(self.raw)
+        edges, claims = bindings(mutated)
+        self.assertIn("1 < items", [g for _, _, kind, _, g in claims if kind == "jump target"])
+        self.assertEqual(edges, original)
+        for e in edges:
+            for n in e["goals"]:
+                self.assertEqual(claims[n], self.claims[n])
 
     def test_operands_come_from_source(self):
         for before, after, expected in [
@@ -107,7 +182,11 @@ class StackView(unittest.TestCase):
         for before, after in [
             (b"self.tos = value;", b"self.replace(value);"),
             (b"self.push_unsafe(value);", b"self.push(value);"),
+            (b"&self.sp[n], self.tos", b"&self.sp[0], self.tos"),
             (b"flush(frame, s, gas);", b"synchronize(frame, s, gas);"),
+            (b"flush(frame, s, gas);", b"flush(frame, other, gas);"),
+            (b"next_sp[0]", b"sp[0]"),
+            (b".{ frame, next, next_sp,", b".{ frame, next, sp,"),
             (b"stp %[l0]", b"storePair %[l0]"),
             (b"frame.stack.stack_ptr = s.sp;", b"frame.restore(s.sp);"),
             (b"cursor[0].opcode_handler", b"getHandler(cursor)"),

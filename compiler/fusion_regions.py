@@ -92,6 +92,7 @@ def native_effect(r, op, pointer, gas):
         line, (index,) = r.parse(f"memory_mod.storeWordBigEndian({pointer}, s.sp[NUMBER]);")
         r.slot(line, "store operand", index)
         at, (delta,) = r.parse("s.drop_unsafe(NUMBER);")
+        r.stack(at, "drop_unsafe", count=delta)
         r.goal(at, "drop advances past spill slot", r.entry(), f"{delta} > 0")
         r.slot(at, "drop reload", delta, sentinel=True)
     at = r.take(f"return N.next(self, .{op.upper()}, cursor, s, {gas}); }}")
@@ -330,7 +331,7 @@ def analyze(raw: bytes, emit) -> dict:
     for claim in r.claims:
         emit(*claim)
     return {
-        "methods": r.methods, "declaration_lines": r.lines,
+        "methods": r.methods, "declaration_lines": r.lines, "caller_contracts": r.contracts,
         "forwarders": ["chargeGas"],
         "uncovered": ["TestProgram", "memoryCost", "wordBytes", "test blocks"],
         "external_preconditions": [

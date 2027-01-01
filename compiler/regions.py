@@ -17,7 +17,8 @@ import re
 import subprocess
 import tempfile
 
-from . import (frame_entry, caller_contracts, accum_regions, entry_regions, operand_regions, foreign_regions, schedule_regions,
+from . import (tier0_entry, pad_regions, copy_entry, tier0_regions, frame_entry, caller_contracts,
+               accum_regions, entry_regions, operand_regions, foreign_regions, schedule_regions,
                baseline_regions, bounds_regions, bytecode_regions, depth_regions, frame_regions, guard_regions,
                handler_regions, pool_regions, reservation_regions, search_regions, stack_regions,
                fusion_regions, stackops_regions, view_regions, word_regions)
@@ -39,7 +40,7 @@ STACKOPS = "src/instructions/handlers_stack.zig"
 VIEW_ABI = "src/preprocessor/handler_abi.zig"
 FUSION = "src/instructions/handlers_memory_synthetic.zig"
 FILES = (*(CORE + n for n in frame_regions.CORE), MEMORY, STACK, POOL, RESERVATION, HANDLER, EVM,
-         BYTECODE, BASELINE, STACKOPS, VIEW_ABI, FUSION,
+         BYTECODE, BASELINE, tier0_regions.PATH, pad_regions.PATH, STACKOPS, VIEW_ABI, FUSION,
          entry_regions.METADATA, entry_regions.HANDLERS, entry_regions.FRAME_FILE,
          operand_regions.OPCODE, operand_regions.INFO, operand_regions.HANDLERS, foreign_regions.API, schedule_regions.DISPATCH)
 OPS = {ast.Add: "add", ast.Sub: "sub", ast.Mult: "mul", ast.FloorDiv: "div",
@@ -177,10 +178,15 @@ def capture(files, *, explain=None, paths_by_site=None):
         ("pool", pool_regions, files[POOL], POOL, ()),
         ("reservation", reservation_regions, files[RESERVATION], RESERVATION, ()),
         ("handlers", handler_regions, files[HANDLER], HANDLER, ()),
+        ("local_copy", copy_entry, files[HANDLER], HANDLER, ()),
         ("view", view_regions, files[VIEW_ABI], VIEW_ABI, ()),
         ("fusion", fusion_regions, files[FUSION], FUSION, ()),
         ("stackops", stackops_regions, files[STACKOPS], STACKOPS, ()),
         ("baseline", baseline_regions, files[BASELINE], BASELINE, ()),
+        ("pad", pad_regions, files[pad_regions.PATH], pad_regions.PATH, ()),
+        ("tier0_entry", tier0_entry, files[BASELINE], BASELINE, (files[pad_regions.PATH],)),
+        ("tier0", tier0_regions, files[tier0_regions.PATH], tier0_regions.PATH,
+         (files[HANDLER], files[operand_regions.OPCODE], files[operand_regions.INFO])),
         ("depth", depth_regions, files[EVM], EVM, ()),
         ("bytecode", bytecode_regions, files[BYTECODE], BYTECODE, (shared,)),
         ("bounds", bounds_regions, shared, CORE + "verified_ops.zig", ()),
@@ -228,6 +234,7 @@ def capture(files, *, explain=None, paths_by_site=None):
                 paths_by_site.setdefault(site, {}).setdefault(
                     (n, profile, tuple(witness["assumptions"]), witness["conclusion"]), None)
     caller_contracts.bind_returns(reports, frame_checks)
+    caller_contracts.check_direct_calls(files, reports, (HANDLER, FUSION, STACKOPS), (HANDLER, tier0_regions.PATH))
     return reports, list(obligations), [
         dict(file=file, method=name, line=line, kind=kind, goals=sorted(indices))
         for (file, name, line, kind), indices in sorted(sites.items())
@@ -541,6 +548,8 @@ def explain_paths(detail, profiles):
             print("      given " + " and ".join(path["assumptions"]))
         print("      show  " + path["conclusion"])
     for key in dict.fromkeys(p["profile"] for p in detail["paths"]):
+        if not profiles[key]["external_preconditions"]:
+            continue
         print(f"  {key} · caller contracts")
         for fact in profiles[key]["external_preconditions"]:
             print("    - " + fact)
@@ -582,7 +591,8 @@ def run(opts, root, zig_pin, lean_pin, tools, publish):
                (frame_regions, stack_regions, word_regions, search_regions, pool_regions, reservation_regions,
                 handler_regions, depth_regions, bytecode_regions, guard_regions, bounds_regions,
                 stackops_regions, baseline_regions, view_regions, fusion_regions,
-                accum_regions, entry_regions, operand_regions, caller_contracts, frame_entry, foreign_regions, schedule_regions)),
+                accum_regions, entry_regions, operand_regions, caller_contracts, frame_entry, foreign_regions, schedule_regions,
+                tier0_regions, copy_entry, tier0_entry, pad_regions)),
                *(root / "compiler" / f for f in ("frame_syntax.py", "safe_policy.py", "comptime.py", "capture.py")),
                root / "zag")
     drivers = {str(p.relative_to(root)): digest(p.read_bytes()) for p in modules}

@@ -20,8 +20,43 @@ python3 tests/word_regions.py "$GUILLOTINE"
 
 The first command exercises source admission and the emitted obligations.
 The second inspects the plan. The third requests kernel replay. The
-memory reader emits 251 obligations at this revision before the driver
+memory reader emits 288 obligations at this revision before the driver
 groups identical arithmetic statements.
+
+## Inspect a call
+
+The memory profile records 24 selected [caller contracts](caller-regions.md).
+Each points to the line containing the callee name. Its evidence comes
+from the caller on that line. Some checks establish requirements before
+the call. Others describe the range available **only on success**.
+
+```sh
+./zag check-regions "$GUILLOTINE" --plan --explain src/memory/memory.zig:614
+./zag check-regions "$GUILLOTINE" --plan --explain src/memory/memory.zig:702
+./zag check-regions "$GUILLOTINE" --plan --explain src/memory/memory.zig:703
+```
+
+At line 614, both paths through `word_in_bounds` establish the exact
+relative bound used by `word_ptr_unchecked`. At line 702, `get_u256_evm`
+passes the checked sum `offset + 32` to `ensure_capacity`. The reader
+instantiates the flat early return, the already-covered buffer and the
+newly extended buffer separately. Each successful path must establish
+`checkpoint + offset + 32 <= total` for the resulting list length.
+Line 703 uses that bound to check the addition and the actual comparison
+in `get_slice_internal`. Changing the requested width to 33 or rejecting
+an exact fit would break this implication. The public readers `get_byte` and
+`get_u256` can return a slice error. Their read bounds apply only after
+the slice check succeeds.
+
+The same rules substitute `offset + data.len` for both data writers and
+`dest + length` for the nonempty padded copy. The latter uses
+`extendUninit`, which can call `reserveTotal` even when capacity suffices.
+Other bindings cover the reserve and inline upgrade arguments, view
+construction, fixed-size local arrays and word conversions. The reader
+supplies the branch and return equations from recognized bodies. The
+kernel checks arithmetic implications under those equations. Tracking
+pointer identity across growth and enumerating every use of the memory
+API remain outside this profile.
 
 ## What the obligations say
 

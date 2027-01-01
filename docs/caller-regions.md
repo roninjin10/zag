@@ -62,7 +62,16 @@ have a vacuous arithmetic proof.
 | [Entry guards](entry-regions.md) | The accepted height has the required operands and headroom. Selected failures cannot reach dispatch. | Live frame, initialized backing, matching metadata and hooks |
 | [Opcode bindings](operand-regions.md) | Table and factory assignments supply matching arities for 71 default opcode bindings. | The corresponding handler is executed without overrides or fusion. |
 | [Stack](stack-regions.md) | Checked wrappers establish specific unsafe primitive requirements. | Correct allocation, sentinel and initialization |
+| [Tier 0](tier0-regions.md) | Three entry guards, stack placement, padded code and fast and slow MCOPY continuations | The copied code stays live. A true sentinel flag is accurate. The schedule and indirect calls preserve frame invariants. |
+| [Memory](word-regions.md) | Calls that create views, grow buffers, consume slices and use checked offsets | Live backing, disjointness where needed, allocator effects and lifetime |
+| [Register stack](view-regions.md) | Spills, flushes, indexed arguments, and the push from DUP | Correct ABI and callback effects |
 | [Foreign interface](foreign-regions.md) | Four calls to `inputSlice`, null handling, length transfer, and an optional output | The host supplies valid live storage and respects ownership. |
+
+A separate token count checks all direct `_unsafe` applications in the
+ordinary memory, synthetic memory and stack handlers. It also checks direct
+`copySmall` and `copyEnds` calls in the memory handlers and Tier 0, including
+the overlap test. A repeated call on one line needs repeated evidence.
+This count does not resolve aliases or function pointers.
 
 These proofs do not yet establish that every dynamically executed handler
 matches the logical instruction stream. In particular, proving the stack

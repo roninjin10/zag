@@ -193,15 +193,31 @@ class Method(Reader):
                    f"base + ({end}) <= {USIZE}")
 
 
+class MemoryMethod(Method):
+    def __init__(self, name, source):
+        super().__init__(name, source)
+        self.contracts = []
+
+    def call(self, prefix, callee, tail):
+        # Bind to the identifier even when Zig splits the statement over lines.
+        self.take(prefix)
+        return self.take(callee + tail)
+
+    def contract(self, line, callee, requirement, *checks):
+        self.contracts.append(dict(caller=self.name, callee=callee, line=line,
+                                   requirement=requirement, checks=list(checks), same_line=True))
+
+
 class Regions:
     def __init__(self, raw):
         self.functions = definitions(raw)
         self.checked = {}
+        self.slice_guards = {}
 
     def method(self, name, signature):
         require(name in self.functions, f"memory.zig: missing function {name}")
         require(name not in self.checked, f"memory.zig: duplicate analysis of {name}")
-        f = Method(name, self.functions[name][1])
+        f = MemoryMethod(name, self.functions[name][1])
         self.checked[name] = f
         f.take(signature + " {")
         return f
@@ -218,6 +234,7 @@ class Regions:
                 emit(*claim)
         return {
             "methods": list(self.checked),
+            "caller_contracts": [edge for f in self.checked.values() for edge in f.contracts],
             "uncovered": missing,
             "external_preconditions": PRECONDITIONS,
             "limits": LIMITS,
@@ -314,26 +331,33 @@ def constructors(regions):
     duties.errdefer("list", "buffer_ptr.deinit(allocator);")
     line = f.take("try buffer_ptr.ensureTotalCapacity(allocator, INITIAL_CAPACITY);")
     duties.failure(line, "capacity-error")
-    line = f.take("return view")
+    line = f.call("return", "view", "")
     start, owner, reserved = f.read("(buffer_ptr, NUMBER, FLAG, FLAG);")
     duties.finish(line, "owned-return", [], 1, owner)
     f.prove(line, "owned-mode", ["enabled == 1"], f"{owner} + {reserved} <= enabled")
     f.prove(line, "initial-empty", [], f"{start} <= 0")
+    f.contract(line, "view", "The checkpoint fits the empty list and only the owner receives both duties.",
+               "initial-empty", "owned-mode", "owned-return-header-balance", "owned-return-list-balance")
     f.take('} else { @compileError("Cannot call init() on borrowed memory type. Use init_borrowed() instead."); }')
 
     f = regions.method("init_borrowed",
                        "pub fn init_borrowed(buffer_ptr: *std.ArrayList(u8), checkpoint: u32) !Self")
-    line = f.take("return view")
+    line = f.call("return", "view", "")
     owner, reserved = f.read("(buffer_ptr, checkpoint, FLAG, FLAG);")
     f.prove(line, "caller-keeps-ownership", [], f"{owner} + {reserved} == 0")
     f.prove(line, "borrowed-extent", VIEW, "checkpoint + (total - checkpoint) <= capacity")
+    f.contract(line, "view", "The borrowed suffix fits the supplied view and both backing flags are clear.",
+               "borrowed-extent", "caller-keeps-ownership")
 
     f = regions.method("init_reserved", "pub fn init_reserved(buffer_ptr: *std.ArrayList(u8)) Self")
-    line = f.take("return view")
+    line = f.call("return", "view", "")
     start, owner, reserved = f.read("(buffer_ptr, NUMBER, FLAG, FLAG);")
     f.prove(line, "reserved-borrow", [], f"{owner} == 0")
     f.prove(line, "reserved-mode", [], f"{reserved} == 1")
     f.prove(line, "whole-reservation", HEADER, f"{start} + total <= capacity")
+    f.prove(line, "reservation-origin", [], f"{start} == 0")
+    f.contract(line, "view", "The reserved view starts at zero and carries no ownership.",
+               "reservation-origin", "reserved-borrow", "reserved-mode", "whole-reservation")
 
     config = ".initial_capacity = config.initial_capacity, .memory_limit = config.memory_limit, .owned = false,"
     f = regions.method("init_child", "pub fn init_child(self: *Self) !Memory(.{" + config + "})")
@@ -397,12 +421,16 @@ def setters(regions, evm):
         name = f"set_{kind}{suffix}"
         f = regions.method(name, f"pub fn {name}(self: *Self, {ALLOCATOR}, offset: usize, value: {ty}) !void")
         f.take(f"const bytes = {rhs};")
-        line = f.take(f"try self.set_data{suffix}(allocator, offset, &bytes);")
+        line = f.call("try self.", "set_data" + suffix, "(allocator, offset, &bytes);")
         # On error the callee returns before the copy. On success its
         # destination covers the complete fixed-size local array.
         ok = VIEW + [f"offset + {size} <= total - checkpoint", f"index < {size}"]
+        f.prove(line, "local-array-read", [f"index < {size}"], f"index + 1 <= {size}")
         f.prove(line, "local-array-copy", ok, "checkpoint + offset + index < total")
         f.address(line, "destination", ok, "checkpoint + offset + index + 1", "capacity")
+        f.contract(line, "set_data" + suffix,
+                   f"The local {size}-byte source covers each read. On success the destination fits the current view.",
+                   "local-array-read", "local-array-copy", "destination-address")
 
 
 def costs(regions):
@@ -508,10 +536,14 @@ def pointers(regions, word):
 
     f = regions.method(name + "_ptr_in_bounds", f"pub inline fn {name}_ptr_in_bounds{args} ?{result}")
     f.take(f"if (!self.{name}_in_bounds(offset)) return null;")
-    line = f.take(f"return self.{name}_ptr_unchecked(offset);")
+    line = f.call("return self.", name + "_ptr_unchecked", "(offset);")
     for path, _, facts in paths:
+        f.prove(line, path + "-requires", HEADER + facts, contract)
         f.prove(line, path + "-call", HEADER + facts, f"checkpoint + offset + {width} <= total")
         f.prove(line, path + "-truncate", HEADER + facts, f"offset <= {USIZE}")
+    f.contract(line, name + "_ptr_unchecked",
+               f"Both accepted paths establish {contract} and lossless truncation on the unchanged view.",
+               "flat-requires", "buffer-requires", "flat-call", "buffer-call", "flat-truncate", "buffer-truncate")
 
 
 def sizes(regions):
@@ -544,6 +576,7 @@ def slices(regions, internal):
               const end, const end_overflow = @addWithOverflow(offset_usize, len_usize);
               if (end_overflow != 0 or end""")
     fail, = f.read("ORDER self.size_internal())")
+    regions.slice_guards[name] = NEGATE[fail]
     f.take("""{ @branchHint(.unlikely); return MemoryError.OutOfBounds; }
               const checkpoint_usize = @as(usize, self.checkpoint);""")
     ok = VIEW + [f"offset + size <= {USIZE}", f"offset + size {NEGATE[fail]} total - checkpoint"]
@@ -558,6 +591,44 @@ def rounded(size):
     # With a successful addWithOverflow, clearing the low 5 bits is
     # division by the word size followed by multiplication.
     return f"(({size} + {WORD - 1}) // {WORD}) * {WORD}"
+
+
+def rounding(size):
+    return [f"{size} + {WORD - 1} <= {USIZE}", f"aligned == {rounded(size)}"]
+
+
+def checked_total():
+    return [f"checkpoint + aligned <= {USIZE}", "checkpoint + aligned <= limit"]
+
+
+def growth_call(f, line, callee, request, *, facts=()):
+    """Instantiate the successful returns of the admitted growth bodies.
+
+    'before' is the old items.len. A reserve can move the allocation. Carry
+    only the new length to the consumer, never a pointer or an old capacity.
+    """
+    checks = []
+    entry = list(facts)
+    actual = request
+    if callee != "growBuffer":
+        actual = "end"
+        entry += [f"end == {request}", f"{request} <= {USIZE}"]
+        f.prove(line, "call-end-fits", entry, f"end <= {USIZE}")
+        checks.append("call-end-fits")
+    bound = f"checkpoint + {request} <= total"
+    if callee == "ensure_capacity":
+        flat = ["checkpoint <= before", "end <= before - checkpoint", "total == before"]
+        f.prove(line, "call-flat-return", entry + flat, bound)
+        checks.append("call-flat-return")
+    # Neither a failed addition nor a failed reserve supplies a return fact.
+    safe = entry + rounding(actual) + checked_total()
+    for path, branch in (("covered", ["checkpoint + aligned <= before", "total == before"]),
+                         ("expanded", ["checkpoint + aligned > before", "total == checkpoint + aligned"])):
+        kind = "call-" + path
+        f.prove(line, kind, safe + branch, bound)
+        checks.append(kind)
+    f.contract(line, callee, f"On each successful return the list covers {request} bytes past the checkpoint.", *checks)
+    return bound
 
 
 def fast_growth(regions, word):
@@ -626,9 +697,11 @@ def capacity(regions):
     line = f.take("if (comptime is_flat) { if (new_size <= self.flat.len) return; }")
     f.prove(line, "flat-fast-return", VIEW + ["requested <= total - checkpoint"],
             "checkpoint + requested <= total")
-    f.take("try self.growBuffer(allocator, new_size); self.sync();")
+    line = f.call("try self.", "growBuffer", "(allocator, new_size);")
+    covered = growth_call(f, line, "growBuffer", "requested")
+    f.take("self.sync();")
     line = f.take('invariant.assert(self.size_internal() >= new_size, "Memory.ensure_capacity: size < requested");')
-    f.prove(line, "refreshed-size", ["checkpoint + requested <= total"], "requested <= total - checkpoint")
+    f.prove(line, "refreshed-size", [covered], "requested <= total - checkpoint")
     line = f.take('invariant.assert(self.size_internal() <= MEMORY_LIMIT, "Memory.ensure_capacity: size > limit");')
     f.prove(line, "refreshed-limit", ["total <= limit"], "total - checkpoint <= limit")
 
@@ -643,7 +716,7 @@ def grow(regions, zero):
                    @branchHint(.unlikely); return MemoryError.MemoryOverflow;
                }}""")
     line = f.take(f"const new_size_usize = rounded & ~@as(usize, {WORD - 1});")
-    safe = [f"requested + {WORD - 1} <= {USIZE}", f"aligned == {rounded('requested')}"]
+    safe = rounding("requested")
     f.prove(line, "round-up", safe, "requested <= aligned")
     f.prove(line, "rounded-fits", safe, f"aligned <= {USIZE}")
     f.take("""const required_total, const total_overflow = @addWithOverflow(checkpoint_usize, new_size_usize);
@@ -651,14 +724,21 @@ def grow(regions, zero):
                   @branchHint(.unlikely); return MemoryError.MemoryOverflow;
               }
               const old_len = self.buffer_ptr.*.items.len;""")
-    ok = safe + [f"checkpoint + aligned <= {USIZE}", "checkpoint + aligned <= limit"]
+    ok = safe + checked_total()
     line = f.take("if (required_total <= old_len) return" + (";" if zero else " null;"))
     f.prove(line, "already-covered", ok + ["checkpoint + aligned <= total"], "checkpoint + requested <= total")
     expanding = ok + ["checkpoint + aligned > total"]
     if zero:
         f.take("if (required_total > self.buffer_ptr.*.capacity) {")
-    reserve = f.take("try self.reserveTotal(allocator, required_total);")
-    f.prove(reserve, "reserve-preserves", expanding, "total <= checkpoint + aligned")
+    reserve = f.call("try self.", "reserveTotal", "(allocator, required_total);")
+    # extendUninit also calls reserveTotal when the old capacity suffices.
+    at_call = expanding + (["checkpoint + aligned > capacity"] if zero else [])
+    f.prove(reserve, "reserve-preserves", at_call, "total <= checkpoint + aligned")
+    f.prove(reserve, "reserve-covers", at_call, "checkpoint + requested <= checkpoint + aligned")
+    f.prove(reserve, "reserve-limit", at_call + LIMIT, f"checkpoint + aligned <= {U32}")
+    f.contract(reserve, "reserveTotal",
+               "The rounded absolute request covers the old bytes and the requested suffix and fits u32.",
+               "reserve-preserves", "reserve-covers", "reserve-limit")
     if zero:
         f.take("}")
     line = f.take("self.buffer_ptr.*.items.len = required_total;")
@@ -688,8 +768,14 @@ def reserve(regions):
     f.take("""if (required_total <= self.buffer_ptr.*.capacity) return;
               if (self.reserved) return Reservation.commit(self.buffer_ptr, required_total);
               if (self.inline_small) { @branchHint(.cold);""")
-    line = f.take("return self.upgradeInline(allocator, required_total);")
-    f.prove(line, "upgrade-space", HEADER + ["requested > capacity"], "total < requested")
+    line = f.call("return self.", "upgradeInline", "(allocator, required_total);")
+    upgrading = HEADER + MODES + ["requested > capacity", "reserved == 0", "small == 1", "capacity <= 4096"]
+    f.prove(line, "upgrade-space", upgrading, "total < requested")
+    f.prove(line, "upgrade-source", upgrading, "total <= 4096")
+    f.prove(line, "upgrade-borrow", upgrading, "owns == 0")
+    f.contract(line, "upgradeInline",
+               "The borrowed inline contents fit the inline array and the requested destination.",
+               "upgrade-source", "upgrade-space", "upgrade-borrow")
     f.take("} return self.buffer_ptr.*.ensureTotalCapacity(allocator, required_total);")
 
     f = regions.method("upgradeInline", "fn upgradeInline" + signature)
@@ -745,13 +831,14 @@ def padded_copy(regions):
     ) !void""")
     f.take("""if (length == 0) return;
               const end, const end_overflow = @addWithOverflow(dest, length);
-              if (end_overflow != 0) { @branchHint(.unlikely); return MemoryError.MemoryOverflow; }
-              if (try self.extendUninit(allocator, end)) |old_len| {
-                  self.sync();
+              if (end_overflow != 0) { @branchHint(.unlikely); return MemoryError.MemoryOverflow; }""")
+    line = f.call("if (try self.", "extendUninit", "(allocator, end)) |old_len| {")
+    covered = growth_call(f, line, "extendUninit", "dest + size", facts=["size > 0"])
+    f.take("""self.sync();
                   const items = self.buffer_ptr.*.items;
                   const hz = self.zeroHorizon(items.len);""")
     # Both the null and successful growth returns establish this extent.
-    target = VIEW + ["size > 0", f"dest + size <= {USIZE}", "checkpoint + dest + size <= total"]
+    target = VIEW + ["size > 0", f"dest + size <= {USIZE}", covered]
     line = f.take("const start = @as(usize, self.checkpoint) + dest;")
     f.prove(line, "start-no-overflow", target, f"checkpoint + dest <= {USIZE}")
     line = f.take("const tail = @max(start + length, old_len);")
@@ -783,11 +870,12 @@ def writes(regions, evm):
     f = regions.method(name, f"pub fn {name}(self: *Self, {ALLOCATOR}, offset: usize, data: []const u8) !void")
     f.take("""const offset_usize = offset;
               const end, const end_overflow = @addWithOverflow(offset_usize, data.len);
-              if (end_overflow != 0) { @branchHint(.unlikely); return MemoryError.MemoryOverflow; }
-              try self.ensure_capacity(allocator, end);
-              const checkpoint_usize = @as(usize, self.checkpoint);""")
+              if (end_overflow != 0) { @branchHint(.unlikely); return MemoryError.MemoryOverflow; }""")
+    line = f.call("try self.", "ensure_capacity", "(allocator, end);")
+    covered = growth_call(f, line, "ensure_capacity", "offset + size")
+    f.take("const checkpoint_usize = @as(usize, self.checkpoint);")
     line = f.take("const start_idx = checkpoint_usize + offset_usize;")
-    ok = VIEW + [f"offset + size <= {USIZE}", "offset + size <= total - checkpoint"]
+    ok = VIEW + [f"offset + size <= {USIZE}", covered]
     f.prove(line, "start-no-overflow", ok, f"checkpoint + offset <= {USIZE}")
     f.prove(line, "end-no-overflow", ok, f"checkpoint + offset + size <= {USIZE}")
     dst = "self.buffer_ptr.*.items[start_idx .. start_idx + data.len]"
@@ -835,42 +923,66 @@ def writes(regions, evm):
             f.take("}")
 
 
+def read_slice(regions, f, *, grown=None):
+    callee = "get_slice" if grown is None else "get_slice_internal"
+    line = f.call("const slice = try self.", callee, "(offset,")
+    size, = f.read("NUMBER);")
+    end = f"offset + {size}"
+    guard = f"{end} {regions.slice_guards[callee]} total - checkpoint"
+    fits = f"{end} <= {USIZE}"
+    # Public get_slice may reject any out-of-range input. The EVM reader
+    # has already grown the view, so it must also establish both checks.
+    checks = ["returned-slice"]
+    if grown is not None:
+        f.prove(line, "slice-add", VIEW + [grown], fits)
+        f.prove(line, "slice-guard", VIEW + [grown], guard)
+        checks += ["slice-add", "slice-guard"]
+    ok = VIEW + [fits, guard]
+    f.prove(line, "returned-slice", ok, f"checkpoint + {end} <= total")
+    f.contract(line, callee, f"The {size}-byte slice at offset fits the view " +
+               ("on success." if grown is None else "after successful growth, including the slice guards."), *checks)
+    return size, ok
+
+
+def word_read(f, size, facts):
+    line = f.call("return", "bytes_to_u256", "(slice);")
+    f.prove(line, "word-slice", facts, f"checkpoint + offset + {WORD} <= total")
+    f.prove(line, "whole-word", [], f"{size} == {WORD}")
+    f.contract(line, "bytes_to_u256", "The returned slice supplies one complete word.",
+               "word-slice", "whole-word")
+
+
 def conversions(regions):
     f = regions.method("bytes_to_u256", "fn bytes_to_u256(bytes: []const u8) u256")
     f.take("if (bytes.len != WORD_SIZE) { var result: u256 = 0;")
     line = f.take("for (bytes) |byte| result = std.math.shl(u256, result, 8) | byte;")
     f.prove(line, "byte-iteration", ["index < size"], "index + 1 <= size")
     f.take("return result; }")
-    line = f.take("return loadWordBigEndian(bytes[0..WORD_SIZE]);")
+    line = f.call("return", "loadWordBigEndian", "(bytes[0..WORD_SIZE]);")
     f.prove(line, "word-read", [f"size == {WORD}"], f"{WORD} <= size")
+    f.contract(line, "loadWordBigEndian", "The non-fallback slice contains 32 bytes.", "word-read")
 
     f = regions.method("u256_to_bytes", "fn u256_to_bytes(value: u256) [WORD_SIZE]u8")
     f.take("var bytes: [WORD_SIZE]u8 = undefined;")
     line = f.take("storeWordBigEndian(&bytes, value); return bytes;")
     f.prove(line, "local-write", [f"index < {WORD}"], f"index + 1 <= {WORD}")
+    f.contract(line, "storeWordBigEndian", "Each word byte fits the local output array.", "local-write")
 
     f = regions.method("get_byte", "pub fn get_byte(self: *Self, offset: usize) !u8")
-    size, = f.read("const slice = try self.get_slice(offset, NUMBER);")
+    size, _ = read_slice(regions, f)
     line = f.take("return slice")
     idx, = f.read("[NUMBER];")
     f.prove(line, "slice-index", [], f"{idx} < {size}")
 
     f = regions.method("get_u256", "pub fn get_u256(self: *Self, offset: usize) !u256")
-    size, = f.read("const slice = try self.get_slice(offset, NUMBER);")
-    line = f.take("return bytes_to_u256(slice);")
-    f.prove(line, "word-slice", [f"offset + {size} <= total - checkpoint"],
-            f"checkpoint + offset + {WORD} <= total")
-    f.prove(line, "whole-word", [], f"{size} == {WORD}")
+    word_read(f, *read_slice(regions, f))
 
     f = regions.method("get_u256_evm", f"pub fn get_u256_evm(self: *Self, {ALLOCATOR}, offset: usize) !u256")
     f.take("""const end, const end_overflow = @addWithOverflow(offset, @as(usize, WORD_SIZE));
-              if (end_overflow != 0) { @branchHint(.unlikely); return MemoryError.MemoryOverflow; }
-              try self.ensure_capacity(allocator, end);""")
-    line = f.take("const slice = try self.get_slice_internal")
-    size, = f.read("(offset, NUMBER); return bytes_to_u256(slice);")
-    f.prove(line, "grown-word-slice", [f"offset + {WORD} <= total - checkpoint"],
-            f"checkpoint + offset + {size} <= total")
-    f.prove(line, "whole-word", [], f"{size} == {WORD}")
+              if (end_overflow != 0) { @branchHint(.unlikely); return MemoryError.MemoryOverflow; }""")
+    line = f.call("try self.", "ensure_capacity", "(allocator, end);")
+    grown = growth_call(f, line, "ensure_capacity", f"offset + {WORD}")
+    word_read(f, *read_slice(regions, f, grown=grown))
 
 
 def clear(regions):

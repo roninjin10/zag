@@ -3,7 +3,9 @@
 The [fusion reader](../compiler/fusion_regions.py) checks six native entries,
 four growth paths, five general handlers and `charge_memory_expansion` in
 [Guillotine’s original Zig source](https://github.com/evmts/guillotine/blob/2cf86f4ffcdb82a450870753c1ccde5cf079e673/src/instructions/handlers_memory_synthetic.zig).
-At this revision it emits 250 conditions before equivalent goals are shared.
+For each stack primitive, the reader establishes operand and slot bounds
+at the current stack position. That includes `drop_unsafe` with the actual
+drop count. Use `--callers` for the source line and goal IDs.
 
 From the Zag root, set `G` to the [pinned checkout](regions.md) and inspect
 the store in `add_mstore_grow`.

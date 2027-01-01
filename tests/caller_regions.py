@@ -134,6 +134,15 @@ class Callers(unittest.TestCase):
             self.assertEqual(end.regs["mem_len"], "r3")
             self.assertEqual(end.initialized["mem"], "prefix")
 
+    def test_missing_duplicate_at_same_location(self):
+        raw = b"fn copySmall() void {}\nfn two() void {copySmall(); copySmall();}"
+        site = dict(file="a", line=2, callee="copySmall")
+        def verify(edges):
+            cc.check_direct_calls({"a":raw}, {"a":dict(caller_contracts=edges)}, (), ("a",))
+        verify([site, site])
+        with self.assertRaisesRegex(ValueError, "direct caller coverage"):
+            verify([site])
+
     def test_sparse_or_unversioned_view_never_implies_completion(self):
         import tempfile
         with tempfile.TemporaryDirectory() as d:

@@ -145,7 +145,8 @@ class StackRegions(unittest.TestCase):
         stack = (b"// self.stack_ptr[0] = 1;\n" + self.stack).replace(b"\n", b"\r\n")
         ops = b'const caption = "pub inline fn checkedDupIndex() {}";\n' + self.ops
         report, vcs = read(stack, ops)
-        self.assertEqual(report, self.report)
+        shifted = [dict(edge, line=edge["line"]+1) for edge in self.report["caller_contracts"]]
+        self.assertEqual(report, dict(self.report, caller_contracts=shifted))
         self.assertEqual(vcs, [(m, line+1, k, fs, g) for m, line, k, fs, g in self.vcs])
         with self.assertRaises(Unsupported):
             read(self.stack, self.ops + self.ops)

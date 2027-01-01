@@ -95,6 +95,30 @@ def bind_returns(profiles, pending):
                 edge["return_evidence"] = evidence
 
 
+def check_direct_calls(files, reports, stack_files, copy_files):
+    """Count direct spellings in selected modules independently of the readers.
+
+    No resolution of aliases, function pointers or generic instantiations is
+    implied. A second call on the same line is still a second obligation.
+    """
+    def selected(path, name):
+        return ((path in stack_files and name.endswith("_unsafe"))
+                or (path in copy_files and name in {"copySmall", "copyEnds"}))
+
+    calls = Counter()
+    for path in sorted(set(stack_files) | set(copy_files)):
+        ts = tokenize(files[path])
+        for i, ((name, line), (punct, _)) in enumerate(zip(ts, ts[1:])):
+            if punct == "(" and selected(path, name) and (not i or ts[i-1][0] != "fn"):
+                calls[path, line, name] += 1
+    evidence = Counter()
+    for edge in all_edges(reports):
+        path, name = edge["file"], edge["callee"].split(".")[-1]
+        if selected(path, name):
+            evidence[path, edge["line"], name] += 1
+    require(calls == evidence,
+            f"direct caller coverage differs: missing {dict(calls - evidence)}, extra {dict(evidence - calls)}")
+
 
 def all_edges(profiles):
     return [dict(profile=key, **edge) for key, p in profiles.items()

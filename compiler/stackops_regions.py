@@ -14,6 +14,7 @@ class StackOps(Reader):
     def __init__(self, raw):
         super().__init__(list(tokens(raw.decode())))
         self.lines, self.claims = {}, []
+        self.contracts = []
 
     def begin(self, name, signature, parent=""):
         if name != "pushLimbsHandler":
@@ -87,6 +88,7 @@ def native(r, op, facts, parent=""):
         "swap": ("swap_n_unsafe", "s.swap_n_unsafe(swap_n);"),
     }[op]
     line = r.take(stmt)
+    start = len(r.claims)
     for need in VIEW_NEED[call]:
         r.goal(line, "stack " + call, entry, need)
     if op == "dup":
@@ -104,6 +106,9 @@ def native(r, op, facts, parent=""):
     else:
         r.slot(line, "spill", entry, "sp", sentinel=True)
         post, height = "sp - 1", "height + 1"
+    r.contracts.append(dict(caller=r.name, callee="StackView." + call, line=line, same_line=True,
+                            checks=[claim[2] for claim in r.claims[start:]],
+                            requirement=f"Entry height and operands meet {call} and cover the touched stack slots."))
     at = r.take(f"return N.next(self, {opcode}, cursor, s, gas); }}")
     r.goal(at, "outgoing pointer", entry, f"{post} <= cap")
     r.goal(at, "outgoing height", entry, f"cap - ({post}) == {height}")
@@ -137,6 +142,9 @@ def factory(r, op, shared=False):
             line = r.take("if (comptime !N.traced) return pushLimbsHandler(limbs);")
             for bound in LIMBS:
                 r.goal(line, "shared handler argument", facts, bound)
+            r.contracts.append(dict(caller=r.name, callee="pushLimbsHandler", line=line, same_line=True,
+                                    checks=["shared handler argument"],
+                                    requirement="The selected shared PUSH factory receives one through four limbs."))
 
     r.take(f"const {op}_base = @backingInt(UnifiedOpcode.{op.upper()}1);")
     if shared:
@@ -197,7 +205,7 @@ def analyze(raw: bytes, emit) -> dict:
     for claim in r.claims:
         emit(*claim)
     return {
-        "methods": list(r.lines),
+        "methods": list(r.lines), "caller_contracts": r.contracts,
         "declaration_lines": r.lines,
         "uncovered": ["TestProgram", "test blocks"],
         "external_preconditions": [

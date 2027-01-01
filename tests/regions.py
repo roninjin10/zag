@@ -33,6 +33,23 @@ class Regions(unittest.TestCase):
         copies = [d for f, d in methods if f == r.HANDLER and d["name"] == "mstore"]
         self.assertEqual(1, sum(bool(d["goals"]) for d in copies))
 
+    def test_stack_caller_coverage(self):
+        from collections import Counter
+        for name, path in (("handlers", r.HANDLER), ("fusion", r.FUSION), ("stackops", r.STACKOPS)):
+            tokens = r.tokenize(self.files[path])
+            calls = Counter((line, method) for (method, line), (punct, _) in zip(tokens, tokens[1:])
+                            if method.endswith("_unsafe") and punct == "(")
+            edges = self.profiles[name]["caller_contracts"]
+            bound = Counter((e["line"], e["callee"].split(".")[-1])
+                            for e in edges if e["callee"].endswith("_unsafe"))
+            self.assertEqual(calls, bound, name)
+            for edge in edges:
+                callee = edge["callee"]
+                if callee.startswith("StackView."):
+                    self.assertIn(callee, self.profiles["view"]["methods"])
+                elif callee.startswith("Stack."):
+                    self.assertIn(callee.split(".")[-1], self.profiles["stack"]["methods"])
+
     def test_comptime_handler_identity(self):
         entries = r.inventory(self.files, self.profiles, self.sites)[r.STACKOPS]
         funcs = [row for row in entries if row["name"].endswith(".pushHandler")]

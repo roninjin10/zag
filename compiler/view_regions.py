@@ -1,4 +1,6 @@
 """Check the register-cached stack and its spill boundaries in handler_abi.zig."""
+from contextlib import contextmanager
+
 from .capture import Unsupported, require
 from .stack_regions import ADDRESS, BUFFER, END, FRAME, NEED, OPERAND
 from .word_regions import Reader, USIZE, tokens
@@ -11,6 +13,10 @@ VIEW_NEED = {name: NEED[name] for name in (
 # The current spill slot may be stale. A reload must advance past it.
 VIEW_NEED["drop_unsafe"] = ["count > 0", "sp + count <= cap"]
 VIEW_NEED["swap_n_unsafe"] = ["n > 0", *NEED["swap_n_unsafe"]]
+
+
+def word_fits(address):
+    return f"{address} + 32 <= {USIZE+1}"
 
 
 def source(raw):
@@ -28,7 +34,7 @@ def source(raw):
 class View(Reader):
     def __init__(self, raw):
         super().__init__(list(source(raw)))
-        self.lines, self.claims = {}, []
+        self.lines, self.claims, self.contracts = {}, [], []
 
     def begin(self, name, signature, prefix="pub inline"):
         self.take(prefix)
@@ -47,10 +53,40 @@ class View(Reader):
     def goal(self, line, kind, facts, goal):
         self.claims.append((self.name, line, kind, list(facts), goal))
 
+    @contextmanager
+    def call(self, line, callee, requirement):
+        start = len(self.claims)
+        yield
+        checks = self.claims[start:]
+        require(checks and all((m, at) == (self.name, line) for m, at, *_ in checks),
+                f"handler_abi.zig:{line}: missing call-site checks for {callee}")
+        self.contracts.append(dict(caller=self.name, callee=callee, line=line, same_line=True,
+                                   requirement=requirement, checks=[c[2] for c in checks]))
+
     def slot(self, line, kind, facts, index, sentinel=True):
         rel = "<=" if sentinel else "<"
         self.goal(line, kind + " extent", facts, f"{index} {rel} cap")
-        self.goal(line, kind + " address", facts, f"base + 32 * ({index} + 1) <= {USIZE+1}")
+        self.goal(line, kind + " address", facts, word_fits(f"base + 32 * ({index})"))
+
+    def store_interval(self, line, facts, address):
+        # slot.* writes one Word and the two matched stp ranges partition it.
+        # The volatile loop writes one consecutive u64 for each returned limb.
+        self.goal(line, "volatile first byte", facts, f"{address} + 8 * {self.volatile_start} == {address}")
+        self.goal(line, "volatile byte end", facts,
+                  f"{address} + 8 * ({self.volatile_start} + {self.width}) == {address} + 32")
+
+    def write(self, line, kind, facts, index, sentinel=True):
+        self.slot(line, kind, facts, index, sentinel)
+        self.store_interval(line, facts, f"base + 32 * ({index})")
+
+    def push_write(self, line, facts, spill):
+        self.write(line, "spill", facts, f"sp + {spill}")
+        self.goal(line, "spill current top", facts, f"sp + {spill} == sp")
+
+    def push_move(self, line, facts, spill, push):
+        self.goal(line, "pointer subtraction", facts, f"{push} <= sp")
+        self.transition(line, facts, f"sp - {push}", "cap - sp + 1", f"sp + {spill}")
+        self.goal(line, "old top follows new top", facts, f"sp + {spill} == sp - {push} + 1")
 
     def transition(self, line, facts, post, height, written=None):
         self.slot(line, "outgoing pointer", facts, post)
@@ -62,10 +98,24 @@ class View(Reader):
             retained.append(f"i != {written}")
         self.goal(line, "retain initialized suffix", retained, "i > sp")
 
-    def materialize(self, line, index):
+    def materialize(self, line, kind, index):
         # A frame without the register cache also needs the slot at sp.
+        self.write(line, kind, FRAME, f"sp + {index}")
         retained = FRAME + ["i >= sp", "i <= cap", f"i != sp + {index}"]
         self.goal(line, "materialized frame", retained, "i > sp")
+
+    def flush(self, index, kind):
+        line = self.take("flush(frame, s, gas);")
+        with self.call(line, "Native.flush", "Publish s.sp with every slot from s.sp through the sentinel initialized."):
+            self.materialize(line, kind, index)
+            self.goal(line, "flush retained slot", FRAME, f"sp + {index} == sp")
+
+    def reload(self, pointer, kind, facts):
+        self.take("const tos =")
+        at, (index,) = self.parse(f"toLimbs(FrameType.WordType, {pointer}[NUMBER]);")
+        with self.call(at, "toLimbs", f"Read the current initialized frame word at {pointer}, including the sentinel."):
+            self.slot(at, kind, facts, f"{pointer} + {index}")
+            self.goal(at, kind + " current slot", facts, f"{pointer} + {index} == {pointer}")
 
     def limbs(self, line, array, facts):
         for i in range(4):
@@ -96,7 +146,7 @@ def registers(r):
     r.begin("spill", "(comptime Word: type, slot: *Word, value: Word) void")
     r.take("if (comptime (Word != u256 or builtin.cpu.arch.endian() != .little)) {")
     at = r.take("slot.* = value; return; }")
-    slot = [f"slot + 32 <= {USIZE+1}"]
+    slot = [word_fits("slot")]
     r.goal(at, "store whole word", slot + ["i < 32"], f"slot + i <= {USIZE}")
     r.take("""const limbs = toLimbs(Word, value);
               if (comptime builtin.cpu.arch == .aarch64) { asm volatile (""")
@@ -113,6 +163,8 @@ def registers(r):
     r.take("""[p] "r" (slot), : .{ .memory = true }); return; }
               const dst: *volatile [tos_limb_count]u64 = @ptrCast(slot);""")
     at, (start,) = r.parse("inline for (limbs, NUMBER..) |limb, index| dst[index] = limb; }")
+    r.volatile_start = start
+    r.store_interval(at, slot, "slot")
     writing = slot + [f"i < {r.width}"]
     r.goal(at, "volatile limb index", writing, f"{start} + i < {r.width}")
     r.goal(at, "volatile store extent", writing, f"8 * ({start} + i + 1) <= 32")
@@ -127,12 +179,10 @@ def stack(r):
 
     facts = r.method("push_unsafe", "(self: *StackView, value: Word) void")
     at, (spill,) = r.parse("spill(Word, &self.sp[NUMBER], self.tos);")
-    r.slot(at, "spill", facts, f"sp + {spill}")
-    r.goal(at, "spill current top", facts, f"sp + {spill} == sp")
+    with r.call(at, "spill", "Write the current top to its entire slot before moving the stack pointer."):
+        r.push_write(at, facts, spill)
     line, (push,) = r.parse("self.sp -= NUMBER;")
-    r.goal(line, "pointer subtraction", facts, f"{push} <= sp")
-    r.transition(line, facts, f"sp - {push}", "cap - sp + 1", f"sp + {spill}")
-    r.goal(at, "old top follows new top", facts, f"sp + {spill} == sp - {push} + 1")
+    r.push_move(line, facts, spill, push)
     r.take("self.tos = value; }")
 
     for drop in (False, True):
@@ -179,16 +229,22 @@ def stack(r):
     r.goal(at, "past cached slot", read, f"sp < {index}")
     r.goal(at, "one-based operand", read, f"{index} + 1 == sp + n")
     r.slot(at, "duplicate operand", read, index, sentinel=False)
-    at = r.take("self.push_unsafe(value); }")
-    for need in VIEW_NEED["push_unsafe"]:
-        r.goal(at, "push precondition", facts, need)
-    r.transition(at, facts, f"sp - {push}", "cap - sp + 1", f"sp + {spill}")
+    r.take("self.")
+    at = r.take("push_unsafe(value); }")
+    with r.call(at, "StackView.push_unsafe", "One free slot permits a push preserving the initialized suffix."):
+        for need in VIEW_NEED["push_unsafe"]:
+            r.goal(at, "push precondition", facts, need)
+        r.push_write(at, facts, spill)
+        r.push_move(at, facts, spill, push)
 
     facts = r.method("swap_n_unsafe", "(self: *StackView, n: u8) void") + OPERAND
-    for kind, stmt in (("read", "const tmp = self.sp[n];"), ("write", "spill(Word, &self.sp[n], self.tos);")):
-        at = r.take(stmt)
+    at = r.take("const tmp = self.sp[n];")
+    r.goal(at, "past cached slot", facts, "sp < sp + n")
+    r.slot(at, "read swap operand", facts, "sp + n", sentinel=False)
+    at = r.take("spill(Word, &self.sp[n], self.tos);")
+    with r.call(at, "spill", "Replace the initialized word at depth n, strictly below the top and before the sentinel."):
         r.goal(at, "past cached slot", facts, "sp < sp + n")
-        r.slot(at, kind + " swap operand", facts, "sp + n", sentinel=False)
+        r.write(at, "write swap operand", facts, "sp + n", sentinel=False)
     r.take("self.tos = tmp; }")
 
     facts = r.method("size", "(self: *const StackView, frame: *const FrameType) usize")
@@ -208,17 +264,16 @@ def adapter(r):
               sp: [*]FrameType.WordType, gas: FrameType.GasType, {LIMBS},)
               callconv(handler_cc) ExitCode""", "")
     at, (slot,) = r.parse("spill(FrameType.WordType, &sp[NUMBER], fromLimbs(FrameType.WordType, t0, t1, t2, t3));")
-    r.slot(at, "spill before step", FRAME, f"sp + {slot}")
-    r.materialize(at, slot)
+    with r.call(at, "spill", "Initialize the frame from sp through the sentinel before step runs."):
+        r.materialize(at, "spill before step", slot)
     r.take("""frame.stack.stack_ptr = sp; frame.gas_remaining = gas;
               const next = @call(.always_inline, step, .{ frame, cursor }) catch |err| {
                   return exitFromError(FrameType.Error, err);
               };
               const next_sp = frame.stack.stack_ptr;""")
     # The successful step supplies a fresh valid pointer and continuation.
-    at, (index,) = r.parse("const tos = toLimbs(FrameType.WordType, next_sp[NUMBER]);")
     post = BUFFER + ["next_sp <= cap"]
-    r.slot(at, "reload after step", post, f"next_sp + {index}")
+    r.reload("next_sp", "reload after step", post)
     r.take("return @call(tail_mod,")
     at, (item,) = r.parse("next[NUMBER].opcode_handler,")
     r.goal(at, "continuation", ["items > 0"], f"{item} < items")
@@ -241,16 +296,21 @@ def native(r):
     r.goal(at, "operand read", iteration, f"{bias} + i < items")
     r.goal(at, "past opcode", iteration, f"{bias} + i > 0")
     r.goal(at, "inside inline operands", iteration, f"{bias} + i <= limbs")
-    at = r.take("return fromLimbs(Word,")
-    r.limbs(at, "parts", valid)
+    r.take("return")
+    at = r.take("fromLimbs(Word,")
+    with r.call(at, "fromLimbs", "Read four in-bounds parts after copying every supplied limb into the zeroed array."):
+        r.limbs(at, "parts", valid)
+        supplied = valid + ["i < limbs"]
+        r.goal(at, "all supplied limbs copied", supplied, f"{start} <= i")
+        r.goal(at, "supplied limb position", supplied, f"{bias} + i == 1 + i")
     r.take("); }")
 
     r.begin("Native.flush", "(frame: *FrameType, s: StackView, gas: Gas) void")
-    line, (index,) = r.parse("spill(Word, &s.sp[NUMBER], s.tos);")
-    r.slot(line, "flush", FRAME, f"sp + {index}")
-    r.materialize(line, index)
+    line, (flush_index,) = r.parse("spill(Word, &s.sp[NUMBER], s.tos);")
+    with r.call(line, "spill", "Fill the current slot before publishing the stack pointer in the frame."):
+        r.materialize(line, "flush", flush_index)
     at = r.take("frame.stack.stack_ptr = s.sp; frame.gas_remaining = gas; }")
-    r.goal(at, "flush retained slot", FRAME, f"sp + {index} == sp")
+    r.goal(at, "flush retained slot", FRAME, f"sp + {flush_index} == sp")
 
     prefix = "(frame: *FrameType, comptime opcode: UnifiedOpcode,"
     for name in ("before", "next", "jump"):
@@ -263,11 +323,10 @@ def native(r):
             r.take("""const op_data = dispatch_opcode_data.getOpData(opcode, FrameType.Dispatch, Item, cursor);
                       const target = op_data.next_cursor.cursor; if (comptime traced) {""")
         else:
-            at, (index,) = r.parse("const handler = target[NUMBER].opcode_handler;")
-            r.goal(at, "jump target", ["items > 0"], f"{index} < items")
+            at, (item,) = r.parse("const handler = target[NUMBER].opcode_handler;")
+            r.goal(at, "jump target", ["items > 0"], f"{item} < items")
             r.take("if (comptime traced) {")
-        line = r.take("flush(frame, s, gas);")
-        r.slot(line, "traced flush", FRAME, "sp")
+        r.flush(flush_index, "traced flush")
         if name == "before":
             r.take("frame.beforeInstruction(opcode, cursor); }")
             continue
@@ -284,8 +343,8 @@ def native(r):
     r.group("{")
     r.begin("Native.exit", prefix + "s: StackView, gas: Gas, code: ExitCode,) ExitCode")
     r.take('invariant.assert(@intFromPtr(s.sp) >= @intFromPtr(frame.stack.buf_ptr), "handler_abi.exit: sp < buf");')
-    at = r.take("flush(frame, s, gas); frame.afterComplete(opcode); return code; }")
-    r.slot(at, "exit flush", FRAME, "sp")
+    r.flush(flush_index, "exit flush")
+    r.take("frame.afterComplete(opcode); return code; }")
     r.take("}; }")
 
 
@@ -296,8 +355,7 @@ def enter(r):
     r.goal(at, "sentinel address", FRAME, f"{END} <= {USIZE}")
     r.take("""invariant.assert(@intFromPtr(sp) >= buf, "handler_abi.enter: stack_ptr below buffer");
               invariant.assert(@intFromPtr(sp) <= base, "handler_abi.enter: stack_ptr above stack base");""")
-    at, (index,) = r.parse("const tos = toLimbs(FrameType.WordType, sp[NUMBER]);")
-    r.slot(at, "entry reload", FRAME, f"sp + {index}")
+    r.reload("sp", "entry reload", FRAME)
     r.take("return @call(.never_inline,")
     at, (item,) = r.parse("cursor[NUMBER].opcode_handler,")
     r.goal(at, "entry handler", ["items > 0"], f"{item} < items")
@@ -359,6 +417,7 @@ def analyze(raw: bytes, emit) -> dict:
     return {
         "methods": list(r.lines),
         "declaration_lines": r.lines,
+        "caller_contracts": r.contracts,
         "requirements": {name: list(facts) for name, facts in VIEW_NEED.items()},
         "external_preconditions": [
             "64-bit usize, u256 words, u12 capacity cap. An exclusive aligned buffer contains cap + 1 "

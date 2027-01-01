@@ -4,8 +4,16 @@ Zag reads the [production memory handlers](https://github.com/evmts/guillotine/b
 from a Guillotine checkout. The [reader](../compiler/handler_regions.py)
 consumes both top-level copy helpers and the entire `Handlers` declaration,
 including cold paths, error returns and tail calls. It checks the exact
-forwarding body of `chargeGas` and generates 233 obligations for the other
-16 functions at the linked revision. Test-only declarations are excluded.
+forwarding body of `chargeGas` and generates obligations for the other
+16 functions. A separate [local array reader](../compiler/copy_entry.py)
+checks both direct calls in the overlap test. The remaining tests are excluded.
+
+The reader substitutes the current stack position into each primitive
+requirement after previous pops. At the native `copySmall` call, it
+combines the actual checkpoint and both offsets with each of the five
+`copyEnds` branches, including failures of earlier branches. Each pair of
+head and tail windows must fit the live range and the address space. See
+[the second production caller](tier0-regions.md) for the Tier 0 path.
 
 Run from Zag’s root with `GUILLOTINE` pointing to the checkout.
 
