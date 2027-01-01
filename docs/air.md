@@ -5,6 +5,77 @@ loop invariants over direct calls after semantic analysis. The policy lives
 outside the program. No Zig source annotations or replacement functions are
 required. This is a conditional result for selected compilation units.
 
+## Check existing modules with check-native
+
+Use `zag check-native` for a focused AIR directory captured from a
+project's own Zig build. The source directory is the root for the
+exported `sourceFile` paths. Each selected function needs a matching
+native contract, including any direct callees. The example below uses
+the [native policy](../examples/guillotine/Native.zag) and matching
+Guillotine snapshots, so only stock Zig and Lean are needed for replay.
+
+```sh
+policy=examples/guillotine
+./zag check-native "$GUILLOTINE/src" --policy "$policy/Native.zag" \
+  --air "$policy/evmc-air.json.gz" --projections "$policy/evmc-callers.json.gz" \
+  --record evmc-proof.json
+```
+
+For an independent example put this code in `src/root.zig`. The input
+index is widened from 32 bits. The helper accepts a machine-sized index.
+
+```zig
+fn readWordFromSlice(input: []const u64, index: usize) u64 {
+    const end = index + 1;
+    if (end > input.len) return 0;
+    return input[index];
+}
+
+export fn get(data: [*]const u64, length: usize, index: u32) u64 {
+    return readWordFromSlice(data[0..length], index);
+}
+```
+
+Save this native policy as `Read.zag` in the Zig project. A 64-bit
+index below the maximum leaves room to add one.
+
+```zig
+pub const units = .{.{
+    .file = "root.zig",
+    .symbol = "readWordFromSlice",
+    .contract = .{ .requires = .{"p1 < 18446744073709551615"} },
+}};
+```
+
+Build a focused compiler from Zag's root, then run the remaining commands
+from the project. Use a new export directory. For a larger project retain
+its original module arguments, target, compiler options and generated files.
+
+```sh
+export ZAG_ROOT="$PWD"
+mkdir -p .zag
+ZAG_AIR_CALLERS=1 ZAG_AIR_FOCUS=readWordFromSlice tools/build-air .zag/native-compiler
+cd "$PROJECT"
+mkdir -p .zag/resolved
+"$ZAG_ROOT/.zag/native-compiler/install/bin/zig" build-lib -OReleaseFast -Mroot=src/root.zig \
+  -fno-incremental -fno-emit-bin --semantic-export="$PWD/.zag/resolved"
+"$ZAG_ROOT/zag" check-native src --policy Read.zag --air .zag/resolved --prove-arguments
+```
+
+The caller proves the numerical condition from the 32-bit argument.
+The caller still owes evidence that the constructed slice is readable.
+See [slice transfers](air-scope.md#track-the-storage-still-required) for
+the conditional results on byte slices.
+A directory with caller records always checks them. Use `--prove-arguments`
+to fail if they are missing. The same command accepts a compressed
+`--air` file with a matching `--projections` file, as shown above.
+
+Use `--against` in place of `--record` to recompute and compare with a
+receipt. `--json` includes individual premises and proof sites.
+`--require-complete` reports the result and exits nonzero for a conditional
+proof. These captures are trusted inputs. Use only your own compiler
+output or a trusted snapshot.
+
 ## Reproduce the Guillotine run
 
 Use the [pinned Apple Silicon toolchain](install.md) in a source checkout of

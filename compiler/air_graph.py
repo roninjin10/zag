@@ -26,9 +26,11 @@ _COMPARE = {"cmp_eq", "cmp_neq", "cmp_lt", "cmp_lte", "cmp_gt", "cmp_gte"}
 _BINARY = {"add", "sub", "mul", "add_wrap", "sub_wrap", "mul_wrap", "div_trunc",
            "bit_and", "bit_or", "xor", "shl", "shr", "min"}
 DIRECT_CALLS = {"call", "call_never_tail", "call_never_inline"}
+DEBUG_ONLY = {"dbg_stmt", "dbg_var_val", "dbg_var_ptr", "dbg_arg_inline"}
 _TERMINATORS = {"cond_br", "switch_br", "loop", "repeat", "br", "ret"}
 _PAYLOAD = {
     "memcpy": "lhs rhs copyLengths", "memmove": "lhs rhs copyLengths",
+    **dict.fromkeys(DEBUG_ONLY, "debugOnly"),
     "arg": "zirParameterIndex", "alloc": "allocationKind", **dict.fromkeys(DIRECT_CALLS, "callee arguments"),
     "block": "body", "loop": "body", "repeat": "target", "br": "target operand",
     "cond_br": "condition thenBody elseBody", "switch_br": "operand cases elseBody",
@@ -237,6 +239,8 @@ def _check_body(d, visit):
                 require(tag == "arg" and idx < len(params) and t == params[idx]
                         and type(i["zirParameterIndex"]) is int and i["zirParameterIndex"] == idx,
                         "bad AIR argument")
+            elif tag in DEBUG_ONLY:
+                require(i["debugOnly"] is True and t == "void", "expected a debug-only AIR instruction")
             elif tag in ("block", "loop"):
                 walk(i["body"], scope.copy(), {**targets, idx: (tag, t)})
                 require(tag != "block" or idx in jumps, "AIR block has no continuation")

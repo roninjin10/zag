@@ -16,4 +16,10 @@ pub const units = .{
         .symbol = "bitmapLen",
         .contract = .{ .ensures = .{ "result == p0 // 8 + 1", "result >= 1" } },
     },
+    .{
+        .file = "bytecode/bytecode.zig",
+        .symbol = "fusablePushSize",
+        // 256 encodes null in the proof domain for ?u8.
+        .contract = .{ .when = .{.{ .{"result < 256"}, .{"result <= 32"} }} },
+    },
 };

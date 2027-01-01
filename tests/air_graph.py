@@ -85,6 +85,15 @@ class AirGraph(unittest.TestCase):
     def graph(self):
         return load(self.directory, FILES, ["root.run"])
 
+    def test_debug_only_payloads(self):
+        self.root["body"][1:1] = [3, 4, 5, 6]
+        for i, tag in enumerate(("dbg_stmt", "dbg_var_val", "dbg_var_ptr", "dbg_arg_inline"), 3):
+            self.root["instructions"].append(inst(i, tag, dict(kind="void"), debugOnly=True))
+        self.write(self.root)
+        self.graph()
+        self.mutations(self.root, {"instructions.3.type": U8, "instructions.4.debugOnly": 1,
+                                   "instructions.5.tag": "store", "instructions.6.tag": "dbg_future"})
+
     def mutations(self, record, changes):
         for path, value in changes.items():
             with self.subTest(path=path):

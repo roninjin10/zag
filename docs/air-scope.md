@@ -12,7 +12,7 @@ and an upstream Guillotine Git checkout. Run these commands from Zag.
 
 ```sh
 mkdir -p .zag
-ZAG_AIR_CALLERS=1 ZAG_AIR_FOCUS=pushValueSlow,readWordFromSlice,bitmapLen \
+ZAG_AIR_CALLERS=1 ZAG_AIR_FOCUS=pushValueSlow,readWordFromSlice,bitmapLen,fusablePushSize \
   tools/build-air .zag/production-compiler
 for target in evmc shared; do
   python3 tools/guillotine_air.py "$GUILLOTINE" ".zag/proof-$target" \
@@ -68,8 +68,7 @@ are arbitrary values of their declared type. The checker can use unsigned
 conversions, comparisons, switch ranges and preceding, defined additions
 on the same path. It trusts the exporter to preserve SSA dominance and the
 lexical branch structure. It never treats the caller records as verified bodies.
-The original EVMC fixture uses unique display names in that capture. Fresh
-version 2 records include build-local IDs to distinguish name collisions.
+Both fixtures use version 2 records with build-local IDs to distinguish name collisions.
 
 ```sh
 python3 tools/guillotine_air.py "$GUILLOTINE" .zag/incoming-evmc \
@@ -77,16 +76,17 @@ python3 tools/guillotine_air.py "$GUILLOTINE" .zag/incoming-evmc \
   --policy examples/guillotine/Native.zag --prove-arguments --capture
 ```
 
-The EVMC replay has 70 distinct kernel goals, including the 61 from the body
-checks. Across 166 enclosing functions the result tracks 272 incoming sites.
+The EVMC replay checks 76 selected bodies and tracks 357 direct incoming
+sites from 166 functions. The kernel accepts 78 distinct goals.
 
 | Target symbol | Incoming sites | Sites with proved numerical requirements | Open slice inputs |
 | --- | ---: | ---: | ---: |
 | `pushValueSlow` | 150 | 150 | 150 |
 | `readWordFromSlice` | 30 | 0 | 30 |
 | `bitmapLen` | 92 | 0 | 0 |
+| `fusablePushSize` | 85 | 0 | 0 |
 
-The last two symbols have no extra scalar precondition. For example, a
+The last three symbols have no extra scalar precondition. For example, a
 dispatcher arm restricts an opcode to 96 through 127. Subtracting 95
 produces a width between 1 and 32. Another call path already computed
 the same end index with an ordinary unsigned addition. The latter argument
@@ -102,8 +102,8 @@ not be present in the caller records. The overall report retains
 
 ## Follow a return and a wrapper
 
-The [shared policy](../examples/guillotine/Shared.zag) adds a producer and
-a wrapper to the three focused functions.
+The [shared policy](../examples/guillotine/Shared.zag) adds a forwarding
+contract to the four functions in the EVMC policy.
 
 * Zag checks each resolved body of `fusablePushSize`. A present result
   is at most 32. To use that fact in a caller, Zag follows the payload
@@ -115,9 +115,11 @@ a wrapper to the three focused functions.
   requires a width at most 32. Zag checks this at every captured direct
   incoming site for the particular specialization. It then uses that
   premise at the outgoing call to `pushValueSlow`. Each wrapper must
-  have both incoming and outgoing sites. Nested or circular forwarding
-  fails. The first argument, marked `opaque`, and the rest of the
-  wrapper body remain open.
+  have both incoming and outgoing sites. A chain can span multiple
+  wrappers. Zag checks the dependency graph and records an entry-first
+  `forwardingOrder`. A cycle fails because it would require an inductive
+  proof. The first argument, marked `opaque`, and the rest of the wrapper
+  body remain open.
 
 ```sh
 ZAG_AIR_CALLERS=1 ZAG_AIR_VIA=pushValuePadded \
@@ -128,13 +130,22 @@ python3 tools/guillotine_air.py "$GUILLOTINE" .zag/incoming-shared \
   --policy examples/guillotine/Shared.zag --prove-arguments --capture
 ```
 
-On the pinned shared-library build the kernel accepted 58 selected
-function bodies under their contracts. The capture includes 755 direct
+To replay the same checks with stock Zig and Lean, use the shared fixture.
+
+```sh
+python3 tools/guillotine_air.py "$GUILLOTINE" .zag/replay-shared \
+  --target shared --policy examples/guillotine/Shared.zag \
+  --prove-arguments --replay examples/guillotine
+```
+
+On the pinned shared-library build Zag checked 58 selected function
+bodies under their contracts. The capture includes 755 direct
 incoming sites from 200 callers. All 389 width alternatives at
 `pushValueSlow` and four incoming requirements at `pushValuePadded`
 passed. For example, `fusionDataIn` passes the width from a successful
-`fusablePushSize` call. Two other sites use the wrapper contract. There
-are still 429 open slice inputs and four opaque wrapper arguments.
+`fusablePushSize` call. Two other sites use the wrapper contract. The kernel checks
+91 distinct goals. There are still 429 open slice inputs and four opaque
+wrapper arguments.
 
 The `incoming.forwarding` entries link indices into `incoming.sites`.
 Each site's `resultSources` lists producer instructions in its caller.
@@ -150,6 +161,22 @@ must establish. It proves the end address fits and every byte in the
 callee slice lies in the caller's range and initialized prefix, conditional
 on those premises. For a view `code[0..limit]`, the caller still owes
 `limit <= code.len`. A separate load of another slice gives no such identity.
+
+A descriptor stored in a local stack slot can retain its identity through
+a single store and a load from that same slot. A second store, a call,
+a loop or a join on the path to the load stops that inference.
+
+The `regionAlternatives` list identifies calls whose input comes from
+either a returned slice or an anonymous empty array. The checker requires
+a constant object at offset zero, the right slice type and an exact
+zero-length array layout. It proves that a read within the empty slice
+must have length zero. The result of `readFrameData` in the other arm
+remains an obligation, including the lifetime of the underlying frame data.
+
+In the shared build, 363 slice inputs come directly from caller parameters
+and 24 come from a prefix of a caller slice. Of the remaining 42 inputs,
+40 have an empty alternative and two are loaded through a wrapper. EVMC
+has 150 direct transfers and 30 calls with an empty alternative.
 
 These transfers stay in `unprovedRegions`. The source storage must be
 live, readable and preserved. The `frameReview` index lists candidate
@@ -213,7 +240,7 @@ Pass `--against-scope .zag/native-scope/shared.json` to a shared
 compact inventory. Use `evmc.json` for indexed EVMC captures. For a
 fresh check the revision, adapter, Zig version, target and configuration
 must agree. Offline checks depend on the selected fixture and only bind
-its referenced sources. The original v1 EVMC sample lacks indexed IDs.
+its referenced sources. Older v1 samples lack indexed IDs.
 
 The comparison groups outside callers by display name and the list of
 instruction positions and target names. It retains duplicate groups.
@@ -235,8 +262,8 @@ counts, including dependencies. Each row is a separate compilation.
 | EVMC | 3 | 29,440 | 8,736 | 30,159 | 678 |
 | Shared | 74 | 52,176 | 19,057 | 94,734 | 2,392 |
 
-The focused EVMC proof selects 61 bodies, including 30 specializations of
-each slice reader and one bitmap length function. Callback handlers can be
+The focused EVMC proof selects 76 bodies, including 30 specializations of
+each slice reader, 15 optional byte producers and one bitmap length function. Callback handlers can be
 outside the direct closure. In particular, all 30 EVMC instantiations of
 `readWordFromSlice` are called by handlers outside that closure. Avoid
 dividing the proof count by the direct closure count to estimate coverage.

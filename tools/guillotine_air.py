@@ -16,7 +16,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from compiler.air import digest
-from compiler.air_native import verify
+from compiler.air_native import supplied, verify
 from compiler.air_check import encoded
 from compiler.air_scope import compare_incoming, inventory
 from compiler.capture import require
@@ -82,6 +82,9 @@ def emit_proof(opts, data):
         count = sum(len(s["regionTransfers"]) for s in sites)
         if count:
             print(count, "slice transfers conditional on caller storage and preservation")
+        arms = sum(len(s["regionAlternatives"]) for s in sites)
+        if arms:
+            print(arms, "static empty branches · dynamic results remain open")
         links = data["incoming"]["forwarding"]
         if links:
             print(len(links), "scalar forwarding contracts ·",
@@ -96,35 +99,14 @@ def emit_proof(opts, data):
 def replay(opts, policy):
     require(policy is not None and not opts.capture, "replay requires --policy and excludes --capture")
     print("Offline AIR fixture · no fresh compiler capture", flush=True)
-    snapshots = {}
-
-    def read(kind):
-        name = opts.target + "-" + kind + ".json.gz"
-        raw = gzip.decompress((opts.replay / name).read_bytes())
-        data = json.loads(raw)
-        require(isinstance(data, dict) and data and encoded(data) == raw, "expected canonical snapshot")
-        snapshots[name] = digest(raw)
-        return data
-
-    with tempfile.TemporaryDirectory(prefix="zag-native-replay-") as tmp:
-        work = Path(tmp).resolve()
-        directory = work / "air"
-        directory.mkdir()
-        for name, record in read("air").items():
-            require(name == record["name"], "snapshot identity mismatch")
-            (directory / (digest(name.encode()) + ".json")).write_bytes(encoded(record))
-        if opts.prove_arguments:
-            for name, raw in read("callers").items():
-                require(re.fullmatch(r"[0-9]+\.caller", name) and isinstance(raw, str),
-                        "invalid snapshot caller")
-                (directory / name).write_text(raw)
-        data = verify(opts.checkout.resolve()/"src", directory, work, policy, opts.timeout,
-                      prove_arguments=opts.prove_arguments)
-        data.update(target=opts.target, snapshots=snapshots, capture="offline")
-        data["boundary"].append("Replay assumes the supplied snapshots accurately represent the indicated "
-                                "build. Only the referenced Zig sources were matched to this checkout.")
-        opts.out.mkdir(parents=True)
-        emit_proof(opts, data)
+    air = opts.replay / (opts.target + "-air.json.gz")
+    callers = opts.replay / (opts.target + "-callers.json.gz") if opts.prove_arguments else None
+    require(air.is_file(), "expected an AIR snapshot")
+    data = supplied(opts.checkout.resolve()/"src", air, callers, policy, opts.timeout,
+                    prove_arguments=opts.prove_arguments)
+    data["target"] = opts.target
+    opts.out.mkdir(parents=True)
+    emit_proof(opts, data)
 
 
 def run(opts):

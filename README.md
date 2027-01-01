@@ -51,7 +51,9 @@ direct caller contracts and loop invariants in [Air.zag](examples/guillotine/Air
 against Zig AIR. This requires the patched Zig compiler and leaves entry
 contracts to the external callers. Add `--check-arithmetic` to replay 2,255
 obligations under the [additional entry bounds](docs/air.md#byte-transfers-and-arithmetic).
-The [native module checker](docs/air-scope.md) also checks selected production
+Use [`zag check-native`](docs/air.md#check-existing-modules-with-check-native)
+for focused compiler output from your own Zig build. The
+[native module checker](docs/air-scope.md) also checks selected production
 bodies in the actual library module graphs. Its [offline replay](docs/air-scope.md#check-numerical-requirements-at-incoming-calls)
 checks 150 numerical caller requirements and identifies 180 open slice inputs.
 The [shared-library proof](docs/air-scope.md#follow-a-return-and-a-wrapper)

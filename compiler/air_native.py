@@ -1,10 +1,14 @@
 """Conditional contract replay for selected symbols from a native module graph."""
 from dataclasses import asdict
+import gzip
 import json
+import math
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
+import zlib
 
 from . import air_graph, regions
 from .air_check import BOUNDARY, encoded
@@ -111,3 +115,71 @@ def verify(src, directory, work, policy, timeout, *, prove_arguments=False):
                 goals=[asdict(g) for g in proof.goals], sites=proof.sites, theory=theory, replay=replay,
                 calls=[dict(caller=a, instruction=i, callee=b, goals=sorted(ids))
                        for (a, i, b), ids in sorted(proof.calls.items())], **evidence)
+
+
+def supplied(src, air, projections, policy, timeout, *, prove_arguments=False):
+    """Verify an existing compiler capture, without trusting an earlier receipt."""
+    require(math.isfinite(timeout) and timeout > 0, "expected a positive timeout")
+    snapshots = {}
+
+    def read(path):
+        raw = gzip.decompress(path.read_bytes())
+        data = json.loads(raw, object_pairs_hook=air_graph._object)
+        require(isinstance(data, dict) and data and encoded(data) == raw, "expected canonical snapshot")
+        require(path.name not in snapshots, "ambiguous snapshot names")
+        snapshots[path.name] = regions.digest(raw)
+        return data
+
+    with tempfile.TemporaryDirectory(prefix="zag-native-replay-") as tmp:
+        work = Path(tmp).resolve()
+        if air.is_dir():
+            require(projections is None, "place caller projections in the AIR directory")
+            directory = air.resolve()
+            prove_arguments = prove_arguments or any(directory.glob("*.caller"))
+        else:
+            require(not prove_arguments or projections, "supply the matching --projections snapshot")
+            directory = work / "air"
+            directory.mkdir()
+            for name, record in read(air).items():
+                require(name == record["name"], "snapshot identity mismatch")
+                path = directory / (regions.digest(name.encode()) + ".json")
+                path.write_bytes(encoded(record))
+            if projections:
+                prove_arguments = True
+                for name, raw in read(projections).items():
+                    require(re.fullmatch(r"[0-9]+\.caller", name) and isinstance(raw, str),
+                            "invalid snapshot caller")
+                    (directory / name).write_text(raw)
+        data = verify(src.resolve(strict=True), directory, work, policy, timeout,
+                      prove_arguments=prove_arguments)
+        data.update(snapshots=snapshots, capture="offline")
+        data["boundary"].append("Replay assumes the supplied AIR accurately represents the indicated "
+                                "build. Only the referenced Zig sources were matched to this checkout.")
+        return data
+
+
+def run(opts, publish):
+    require(not (opts.record and opts.against), "choose --record or --against")
+    try:
+        data = supplied(opts.source, opts.air, opts.projections, opts.policy.read_bytes(), opts.timeout,
+                        prove_arguments=opts.prove_arguments)
+    except (KeyError, TypeError, IndexError, AttributeError, EOFError, RecursionError, zlib.error) as e:
+        raise ValueError(f"incomplete native capture or policy: {e}") from e
+    raw = encoded(data)
+    if opts.against:
+        require(raw == opts.against.read_bytes(), "native AIR receipt mismatch")
+    if opts.record:
+        publish([(opts.record, raw, False)])
+    if opts.json:
+        print(raw.decode(), end="")
+    else:
+        print(f"Supplied AIR · bodies {len(data['records'])} · {data['replay']}")
+        if "incoming" in data:
+            calls = data["incoming"]["sites"]
+            scalar = sum(bool(s["scalarGoals"]) for s in calls)
+            pending = sum(len(s["unprovedRegions"]) for s in calls)
+            print(f"Incoming calls {len(calls)} · with numerical requirements {scalar} · open regions {pending}")
+        print("Conditional scope")
+        for reason in data["boundary"]:
+            print("  " + reason)
+    return int(opts.require_complete and not data["complete"])

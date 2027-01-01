@@ -10,7 +10,7 @@ from dataclasses import dataclass, replace
 from itertools import count
 import re
 
-from .air_graph import DIRECT_CALLS, _signature, _type
+from .air_graph import DEBUG_ONLY, DIRECT_CALLS, _signature, _type
 from .capture import require, Unsupported
 from .regions import Obligation, comparison, term, variables
 
@@ -561,6 +561,8 @@ class Proof:
 
     def eval(self, s, i):
         tag, t = i["tag"], _type(i["type"])
+        if tag in DEBUG_ONLY:
+            return None
         if tag == "arg":
             return self.args[i["zirParameterIndex"]]
         if tag == "alloc":

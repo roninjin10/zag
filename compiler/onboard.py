@@ -249,8 +249,8 @@ def dispatch(argv, root):
              "guide": "guide [" + "|".join(GUIDES) + "] [--path]",
              "doctor": "doctor [--air]", "version": "version", "--version": "--version"}
     if cmd not in usage:
-        if cmd in {"run", "build", "reflect", "check", "watch"} and not {"-h", "--help"}.intersection(args):
-            checking = cmd in {"check", "watch"} or (cmd == "build" and "--checked" in args) or "--safe" in args
+        if cmd in {"run", "build", "reflect", "check", "watch", "check-native"} and not {"-h", "--help"}.intersection(args):
+            checking = cmd in {"check", "watch", "check-native"} or (cmd == "build" and "--checked" in args) or "--safe" in args
             _discover(root, ("zig", "lean") if checking else ("zig",))
         return None
     if args in (["-h"], ["--help"]):

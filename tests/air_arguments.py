@@ -9,6 +9,7 @@ from air_contracts import NATIVE, U64, pointer, replay
 from air_graph import FILES, U8, identity, inst, lit, record, ref
 from compiler.air_arguments import Projection, present_facts, project
 from compiler.air_graph import _CONFIG
+from compiler.air_regions import alternatives, descriptor_input
 from compiler.air_proof import Contract, Proof
 from compiler.capture import Unsupported
 
@@ -133,6 +134,64 @@ class Incoming(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "incoming scalar requirement"):
                 replay(self.work, self.prove()[0])
 
+    def test_spill_requires_a_single_reaching_store(self):
+        view, slot = pointer("slice", True), pointer("one")
+        view["layout"]["bytes"] = 16
+        slot.update(child=view, pointeeLayout=view["layout"])
+        nodes = [
+            dict(index=0, tag="arg", type=view, zirParameterIndex=0, opaque=True),
+            dict(index=1, tag="alloc", type=slot, opaque=True),
+            dict(index=2, tag="store", destination=1, storedValue=0, opaque=True),
+            dict(index=3, tag="ptr_cast", type=dict(slot, flags=dict(slot["flags"], isConst=True)),
+                 operand=ref(1), opaque=True),
+            inst(4, "block", dict(kind="bool"), body=[5]),
+            inst(5, "cond_br", condition=ref(8), thenBody=[6], elseBody=[]),
+            dict(index=6, tag="load", type=view, operand=ref(3), opaque=True),
+            dict(index=7, tag="store", destination=1, storedValue=0, opaque=True),
+            dict(index=8, tag="cmp_lte"),
+        ]
+        record = dict(instructions=nodes, body=[0, 1, 2, 3, 8, 4])
+        self.assertEqual(descriptor_input(record, nodes[6]), nodes[0])
+        nodes[5]["thenBody"].insert(0, 7)
+        for effect in ("store", "call", "loop", "assembly"):
+            nodes[7]["tag"] = effect
+            self.assertIsNone(descriptor_input(record, nodes[6]))
+        nodes[5]["thenBody"].remove(7)
+        nodes[2]["destination"] = 3
+        self.assertIsNone(descriptor_input(record, nodes[6]))
+
+    def test_empty_alternative_requires_the_constant_object(self):
+        view = pointer("slice", True)
+        view["layout"]["bytes"] = 16
+        layout = dict(kind="abi", bytes=0, alignment=1)
+        array = dict(kind="array", length=0, child=U8, layout=layout, sentinel=None)
+        ptr = dict(pointer("one", True), child=array, pointeeLayout=layout)
+        obj = dict(kind="unnamedConstant", byteOffset=0, objectType=array, pointerType=ptr)
+        empty = dict(kind="emptySlice", type=view, length=0, origin=obj)
+        nodes = [
+            inst(0, "block", view, body=[1]),
+            inst(1, "cond_br", condition=ref(5), thenBody=[2, 3], elseBody=[4]),
+            dict(index=2, tag="call", opaque=True),
+            inst(3, "br", target=0, operand=ref(2)),
+            inst(4, "br", target=0, operand=empty),
+            inst(5, "cmp_eq", dict(kind="bool"), lhs=lit(1), rhs=lit(1)),
+        ]
+        self.callee["signature"]["parameters"] = [view]
+        p = Proof()
+        p.rec, p.name, p.idx = self.record, "caller", 9
+        c = Contract(self.callee, {})
+        row, = alternatives(p, Projection(nodes), [ref(0)], c)
+        self.assertEqual((row["emptyArm"], row["openResult"]), ("else", 2))
+        self.assertEqual(row["goals"], [0])
+        for field, bad in (("byteOffset", 1), ("kind", "unknown")):
+            empty["origin"] = dict(obj, **{field: bad})
+            with self.assertRaisesRegex(Unsupported, "bad empty slice origin"):
+                alternatives(p, Projection(nodes), [ref(0)], c)
+        empty["origin"] = obj
+        empty["length"] = 1
+        with self.assertRaisesRegex(Unsupported, "bad empty slice origin"):
+            alternatives(p, Projection(nodes), [ref(0)], c)
+
     def test_only_unconditional_optional_producer(self):
         self.callee["signature"]["returnType"] = dict(
             kind="optionalScalar", child=U8, layout=dict(kind="abi", bytes=2, alignment=1))
@@ -199,6 +258,41 @@ class Incoming(unittest.TestCase):
                 replay(self.work, compose()[0])
         wrapper["instructions"][0]["zirParameterIndex"] = 1
         with self.assertRaisesRegex(Unsupported, "argument identity mismatch"):
+            compose()
+
+    def test_nested_forwarding_requires_acyclic_entry_proofs(self):
+        self.record.update(schema="zag.air-caller.v2", name="root.dispatch#8")
+        self.record["instructions"][3]["callee"]["identity"]["name"] = "root.outer#9"
+        self.callee.update(name="root.consume#13", schema="zag.air-focus.v2")
+        rules = {("root.zig", n): dict(forward=["u64"], requires=[pred])
+                 for n, pred in (("outer", "p0 <= 32"), ("inner", "p0 < 33"))}
+        (self.work/"8.caller").write_text(json.dumps(self.record))
+
+        def link(index, caller, target):
+            wrapper = dict(self.record, name=caller, body=[0, 1], instructions=[
+                dict(index=0, tag="arg", opaque=True, type=U64, zirParameterIndex=0),
+                inst(1, "call", U8, arguments=[ref(0)], callee=dict(kind="function", identity=identity(target))),
+            ])
+            (self.work/f"{index}.caller").write_text(json.dumps(wrapper))
+
+        def compose():
+            p = Proof()
+            result = project(p, self.work, self.work, {("root.zig", "consume"): self.contract},
+                             {self.callee["name"]: self.callee}, wrappers=rules)
+            return p, result
+
+        link(9, "root.outer#9", "root.inner#10")
+        link(10, "root.inner#10", "root.consume#13")
+        p, e = compose()
+        self.assertEqual(e["forwardingOrder"], ["root.outer#9", "root.inner#10"])
+        self.assertEqual(len(e["sites"]), 3)
+        if NATIVE:
+            replay(self.work, p)
+            rules["root.zig", "inner"]["requires"] = ["p0 < 32"]
+            with self.assertRaisesRegex(ValueError, "incoming scalar requirement"):
+                replay(self.work, compose()[0])
+        link(10, "root.inner#10", "root.outer#9")
+        with self.assertRaisesRegex(Unsupported, "cyclic forwarding"):
             compose()
 
     def test_absent_caller(self):

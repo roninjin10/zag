@@ -201,8 +201,27 @@ fn writeProjection(w: *Writer, air: *const Air, index: Air.Inst.Index, visited: 
             try w.print(",\"destination\":{d}", .{@backingInt(dst)});
         }
     }
-    if (ty.zigTypeTag(zcu) == .int or (inst.tag == .arg and ty.zigTypeTag(zcu) == .pointer and
-        ty.isSlice(zcu) and ty.childType(zcu).toIntern() == .u8_type))
+    if (inst.tag == .store) {
+        if (inst.data.bin_op.rhs.toIndex()) |src| {
+            try w.print(",\"storedValue\":{d}", .{@backingInt(src)});
+        }
+    }
+    const slice = ty.zigTypeTag(zcu) == .pointer and ty.isSlice(zcu) and ty.childType(zcu).toIntern() == .u8_type;
+    const descriptor = (inst.tag == .alloc or inst.tag == .ptr_cast) and ty.zigTypeTag(zcu) == .pointer and
+        ty.childType(zcu).zigTypeTag(zcu) == .pointer and ty.childType(zcu).isSlice(zcu) and
+        ty.childType(zcu).childType(zcu).toIntern() == .u8_type;
+    if ((inst.tag == .load and slice) or (inst.tag == .ptr_cast and descriptor)) {
+        try w.writeAll(",\"operand\":");
+        try writeRef(w, inst.data.ty_op.operand, zcu);
+    }
+    if (slice) switch (inst.tag) {
+        .call, .call_always_tail, .call_never_tail, .call_never_inline => {
+            try w.writeAll(",\"returnedBy\":");
+            try writeRef(w, air.unwrapCall(index).callee, zcu);
+        },
+        else => {},
+    };
+    if (ty.zigTypeTag(zcu) == .int or slice or descriptor)
     {
         try w.writeAll(",\"type\":");
         try writeType(w, ty, zcu);

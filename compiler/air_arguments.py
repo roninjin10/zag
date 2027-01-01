@@ -4,19 +4,20 @@ A projection is never accepted as an AIR body. In particular no fact about
 liveness, pointer provenance, initialization or caller safety follows here.
 """
 from dataclasses import dataclass
+from graphlib import CycleError, TopologicalSorter
 import json
 from types import SimpleNamespace
 
 from .air import digest
 from .air_graph import _object, _same, _type, DIRECT_CALLS
-from .air_regions import frame_review, transfers
+from .air_regions import alternatives, frame_review, transfers
 from .air_proof import CMP, NEG, Contract, bits, negate, subst
-from .capture import require
+from .capture import Unsupported, require
 
 
 STRAIGHT_LINE = set(CMP) | {
     "bit_cast", "int_cast", "call", "is_non_null", "optional_payload",
-    "ret_ptr", "set_union_tag", "struct_field_ptr_index_0", "store",
+    "ret_ptr", "set_union_tag", "struct_field_ptr_index_0", "store", "load", "ptr_cast",
 }
 
 
@@ -252,6 +253,14 @@ def present_facts(c):
 def project(proof, src, directory, contracts, records, *, wrappers=None):
     """Attach all observed direct scalar requirements to the same kernel run."""
     evidence, sites, inputs, frames = {}, [], {}, {}
+    def bind_source(identity):
+        file = identity["sourceFile"]
+        if file not in inputs:
+            p = src / file
+            require(p.is_relative_to(src) and p.is_file() and p.resolve() == p, "invalid projected source")
+            inputs[file] = digest(p.read_bytes())
+        require(inputs[file] == identity["sourceSha256"], "caller source mismatch")
+
     projections = sorted(directory.glob("*.caller"))
     for path in projections:
         require(path.is_file() and not path.is_symlink() and path.stem.isdecimal(), "bad projection path")
@@ -266,12 +275,7 @@ def project(proof, src, directory, contracts, records, *, wrappers=None):
                 record["capturePoint"] == "after-sema-before-legalize", "bad caller projection")
         if indexed:
             require(record["name"].endswith("#" + path.stem), "projected function id mismatch")
-        file = record["sourceFile"]
-        if file not in inputs:
-            p = src / file
-            require(p.is_relative_to(src) and p.is_file() and p.resolve() == p, "invalid projected source")
-            inputs[file] = digest(p.read_bytes())
-        require(inputs[file] == record["sourceSha256"], "caller source mismatch")
+        bind_source(record)
         evidence[path.stem] = digest(raw)
         calls, summaries = [], {}
         caller = record["name"]
@@ -296,7 +300,6 @@ def project(proof, src, directory, contracts, records, *, wrappers=None):
         for ins, guards, target, c in calls:
             args = ins["arguments"]
             if target in via:
-                require(caller not in via, "nested or cyclic forwarding")
                 incoming[target].append(len(sites))
             if caller in via:
                 outgoing[caller].append(len(sites))
@@ -322,15 +325,30 @@ def project(proof, src, directory, contracts, records, *, wrappers=None):
                                *(negate(subst(f, env)) for f in c.either[:-1]))
             goals = [x["goals"][0] for x in proof.sites[first:]]
             regions = transfers(proof, record, args, c)
+            branches = alternatives(proof, projection, args, c)
+            for row in branches:
+                producer = row["returnedBy"]
+                if producer and producer["kind"] == "function":
+                    # Verify the identity recorded for the outstanding input.
+                    # This is a dependency, never a successful body proof.
+                    bind_source(producer["identity"])
             if regions and path.stem not in frames:
                 frames[path.stem] = frame_review(record)
             sites.append(dict(caller=record["name"], callerId=path.stem, instruction=proof.idx,
-                              callee=target, scalarGoals=goals, regionTransfers=regions,
+                              callee=target, scalarGoals=goals, regionTransfers=regions, regionAlternatives=branches,
                               unprovedRegions=sorted(c.sizes), resultSources=sorted(projection.used),
                               opaqueArguments=[i for i, t in enumerate(c.params) if t == "opaque"]))
     require(evidence and sites, "no incoming caller projections captured")
     require(all(incoming.values()) and all(outgoing.values()), "missing forwarding call path")
+    # Each incoming implication must ultimately begin outside the forwarding
+    # graph. A cycle needs an inductive proof, not an assumed entry condition.
+    dependencies = {name: sorted({sites[i]["caller"] for i in incoming[name]
+                                  if sites[i]["caller"] in via}) for name in via}
+    try:
+        order = list(TopologicalSorter(dependencies).static_order())
+    except CycleError as e:
+        raise Unsupported("cyclic forwarding is not an entry proof") from e
     links = {name: dict(incoming=incoming[name], outgoing=outgoing[name],
                         requires=via[name].requires) for name in via}
     return dict(projections=evidence, sources=inputs, sites=sites, forwarding=links,
-                frameReview=frames)
+                forwardingOrder=order, frameReview=frames)
