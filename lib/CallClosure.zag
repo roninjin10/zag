@@ -141,3 +141,30 @@ pub fn concrete(comptime label: []const u8, comptime i: usize, comptime args: []
         d.theorem(fmt("Zag.checked{d}", .{i}), d.claim(label, d.seq(.{ d.intro(names), d.exact(proof) }))),
     };
 }
+
+// Relate the one-past end of a typed element to an arbitrary natural
+// address limit. The enclosing allocation must itself fit. Static array
+// bounds are discharged here. A slice uses the dominating branch fact.
+pub fn element(comptime label: []const u8, comptime id: usize, comptime fixed: bool, comptime idx: u64, comptime count: u64) [2]d.Decl {
+    const entry = .{ .{ "base", "Nat" }, .{ "width", "Nat" }, .{ "limit", "Nat" } };
+    const vars = if (fixed) entry else entry ++ .{ .{ "pos", "Nat" }, .{ "len", "Nat" } };
+    const pos = if (fixed) d.term(idx) else d.term("pos");
+    const len = if (fixed) d.term(count) else d.term("len");
+    const end = .{ "Nat.succ", pos };
+    const whole = .{ "Nat.add", "base", .{ "Nat.mul", len, "width" } };
+    const part = .{ "Nat.add", "base", .{ "Nat.mul", end, "width" } };
+    const enough = imp(.{ "LE.le", whole, "limit" }, .{ "LE.le", part, "limit" });
+    const goal = all(vars, if (fixed) enough else imp(.{ "LT.lt", pos, len }, enough));
+    const intro = if (fixed) d.intro(.{ "base", "width", "limit", "fits" }) else d.intro(.{ "base", "width", "limit", "pos", "len", "guard", "fits" });
+    const checked = if (fixed) d.arithmetic else d.exact(.{ "Nat.succ_le_of_lt", "guard" });
+    const proof = d.seq(.{
+        intro,
+        d.lemma("within", d.claim(.{ "LE.le", end, len }, checked)),
+        d.obtain("bytes", .{ "Nat.mul_le_mul_right", "width", "within" }),
+        d.exact(.{ "Nat.le_trans", .{ "Nat.add_le_add_left", "bytes", "base" }, "fits" }),
+    });
+    return .{
+        d.define(label, .{}, "Prop", goal),
+        d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),
+    };
+}

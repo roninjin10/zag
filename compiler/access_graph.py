@@ -90,33 +90,75 @@ def solve(bodies):
 
 def audit(bodies, active):
     """Recheck the inductive invariant independently of worklist scheduling."""
-    # Independently enumerate entailment rather than repeating merge().
-    entails = {READ: {READ}, WRITE: {WRITE, STORE}, STORE: {STORE}, UPDATE: {READ, STORE, UPDATE}}
     for k, required in active.items():
         body = bodies[k]
         require(body.barrier is None, "unverified local effect in access certificate")
-        for p, mode in required.items():
-            require(type(p) is int and 0 <= p < len(body.params) and region(body.params[p]) and
-                    mode in entails and (mode == READ or not body.params[p][3]),
-                    "invalid permission in access certificate")
-        require(all(p in required and m in entails[required[p]] for p, m in body.local.items()),
-                "missing local permission")
-        for e in body.calls:
-            require(e.target in active, "certificate is not closed under calls")
-            callee = bodies[e.target]
-            require(len(e.actual) == len(callee.params), "certificate arity mismatch")
-            groups = defaultdict(list)
-            for p, mode in active[e.target].items():
-                ptr = e.actual[p]
-                require(ptr is not None and ptr.ty == callee.params[p], "missing typed argument origin")
-                if ptr.root < 0:
-                    require(mode == READ, "private slots can only be borrowed for reading")
-                else:
-                    require(ptr.root in required and mode in entails[required[ptr.root]],
-                            "missing transferred permission")
-                groups[ptr.root].append(mode)
-            require(all(len(g) == 1 or set(g) == {READ} for g in groups.values()),
-                    "missing argument separation")
+        audit_obligations(bodies, active, body, required, body.local, body.calls)
+
+
+def audit_obligations(bodies, active, body, required, local, calls):
+    # Independently enumerate entailment rather than repeating merge().
+    entails = {READ: {READ}, WRITE: {WRITE, STORE}, STORE: {STORE}, UPDATE: {READ, STORE, UPDATE}}
+    for p, mode in required.items():
+        require(type(p) is int and 0 <= p < len(body.params) and region(body.params[p]) and
+                mode in entails and (mode == READ or not body.params[p][3]),
+                "invalid permission in access certificate")
+    require(all(p in required and m in entails[required[p]] for p, m in local.items()),
+            "missing local permission")
+    for e in calls:
+        require(e.target in active, "certificate is not closed under calls")
+        callee = bodies[e.target]
+        require(len(e.actual) == len(callee.params), "certificate arity mismatch")
+        groups = defaultdict(list)
+        for p, mode in active[e.target].items():
+            ptr = e.actual[p]
+            require(ptr is not None and ptr.ty == callee.params[p], "missing typed argument origin")
+            if ptr.root < 0:
+                require(mode == READ, "private slots can only be borrowed for reading")
+            else:
+                require(ptr.root in required and mode in entails[required[ptr.root]],
+                        "missing transferred permission")
+            groups[ptr.root].append(mode)
+        require(all(len(g) == 1 or set(g) == {READ} for g in groups.values()),
+                "missing argument separation")
+
+
+def prefixes(bodies, active):
+    """Check calls before the first unsupported effect in an open function.
+
+    Stops before entering any loop or any callee outside the closed set.
+    Demand the conjunction of all prior reads and writes across arms. A
+    proof here only covers these sites and never enters the fixed point.
+    """
+    selected = {}
+    for i, b in bodies.items():
+        if i in active:
+            continue
+        calls, previous = [], {}
+        for site in b.prefix:
+            edge, local, nevents, nbounds = site
+            if edge.target not in active:
+                break
+            extra, why = transfer(b, edge, bodies[edge.target], active[edge.target])
+            if why:
+                break
+            required = dict(previous)
+            for p, mode in [*local.items(), *extra.items()]:
+                joined = merge(required.get(p), mode)
+                if not joined:
+                    break
+                required[p] = joined
+            else:
+                calls.append(edge)
+                previous = required
+                selected[i] = calls, required, local, nevents, nbounds
+                continue
+            break
+        if calls:
+            _, required, local, _, _ = selected[i]
+            audit_obligations(bodies, active, b, required, local, calls)
+    return selected
+
 
 
 def reachable(bodies, roots):

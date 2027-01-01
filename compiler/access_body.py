@@ -77,6 +77,9 @@ class Body:
     calls: list = field(default_factory=list)
     local: dict = field(default_factory=dict)
     events: list = field(default_factory=list)
+    prefix: list = field(default_factory=list)
+    post: Origin | str | None = None
+    instantiations: dict = field(default_factory=dict)
     bounds: list = field(default_factory=list)
     barrier: tuple | None = None
     instructions: int = 0
@@ -151,9 +154,11 @@ def parameter_positions(tab, main, params):
     return left if left == right else None
 
 
-def analyze(r, checksum):
+def analyze(r, checksum, results=None):
     params = tuple(map(kind, r["parameters"]))
-    kind(r["result"])
+    result = kind(r["result"])
+    scalar_result = result[1] in {"int", "bool", "enum", "float"}
+    returns = []
     b = Body(r["name"], r["sourceFile"], r["sourceSha256"], checksum, params)
     tab, main = r["instructions"], r["body"]
     require(isinstance(tab, list) and isinstance(main, list) and main, "missing AIR body")
@@ -222,7 +227,26 @@ def analyze(r, checksum):
         b.events.append((pc, op, ptr.root))
         return True
 
+    # Before a loop, structured forward control flow permits the same
+    # overapproximation for a prefix as for a complete body. No suffix
+    # outside that prefix can execute before one of the selected sites.
+    before_loop = True
+    continuing = {}
+
+    def ends(seq):
+        # Only infer facts after a block whose normal continuations can
+        # all be enumerated as explicit branches. A fallthrough path would
+        # otherwise bypass the meet.
+        if not seq:
+            return False
+        last = tab[seq[-1]]
+        if last[0] in {"cond_br", "switch_br"}:
+            return all(ends(arm) for arm in children(last))
+        return last[0] in {"br", "ret", "ret_safe", "ret_load"}
+
+
     def walk(seq, nonnull, enclosing, bounded):
+        nonlocal before_loop
         require(isinstance(seq, list), "bad access block")
         for pc in seq:
             require(integer(pc) and pc < len(tab) and pc not in seen and tab[pc],
@@ -230,6 +254,8 @@ def analyze(r, checksum):
             seen.add(pc)
             node = tab[pc]
             op = node[0]
+            if op == "loop":
+                before_loop = False
             if op == "arg":
                 ty = kind(node[1])
                 idx = positions.get(pc, len(params))
@@ -267,9 +293,25 @@ def analyze(r, checksum):
                     demand(pc, STORE if valid(src) else WRITE, ptr)
                     if src == -2:
                         b.stop(pc, "undefined store")
+            elif op in ("ret", "ret_safe"):
+                src = node[1]
+                ptr = ref(src)
+                if scalar_result and valid(src):
+                    returns.append("scalar")
+                elif (ptr and ptr.root >= 0 and ptr.ty == result and
+                      not any(isinstance(k, tuple) and k[0] == "slice" for k in ptr.path)):
+                    # A static projection of a formal can be renamed into
+                    # the caller. Never export a private address or a path
+                    # containing a callee-local SSA index.
+                    returns.append(ptr)
+                else:
+                    returns.append(None)
             elif op in ("load", "ret_load"):
                 view = ref(node[1])
-                if demand(pc, READ, view) and op == "load":
+                readable = demand(pc, READ, view)
+                if op == "ret_load":
+                    returns.append("scalar" if readable and scalar_result and view.ty[2] == result[0] else None)
+                elif readable:
                     ty = kind(node[2])
                     if ty[0] != view.ty[2]:
                         b.stop(pc, "load type mismatch")
@@ -392,10 +434,27 @@ def analyze(r, checksum):
                 b.calls.append(Edge(pc, target, tuple(
                     ptr if ptr and (ptr.root >= 0 or ready(ptr)) else None
                     for ptr in actual)))
+                if results and target in results and b.barrier is None:
+                    signature, post = results[target]
+                    edge = b.calls[-1]
+                    if post == "scalar":
+                        values.add(pc)
+                        b.instantiations[pc] = "scalar"
+                    else:
+                        p = post.root
+                        base = edge.actual[p] if p < len(edge.actual) else None
+                        if base and base.ty == signature[p]:
+                            origins[pc] = Origin(base.root, post.ty, base.path + post.path)
+                            values.add(pc)
+                            b.instantiations[pc] = origins[pc]
+                if before_loop and not b.barrier:
+                    b.prefix.append((b.calls[-1], dict(b.local), len(b.events), len(b.bounds)))
             elif op == "br":
                 target = node[1]
                 require(integer(target) and target in enclosing, "bad break destination")
                 exits.setdefault(target, []).append(ref(node[2]))
+                if before_loop and not b.barrier:
+                    continuing.setdefault(target, []).append((nonnull, bounded, dict(initialized)))
             elif op in CONTAINERS:
                 saved_slots = initialized.copy()
                 outer_slots = live_slots.copy()
@@ -425,6 +484,18 @@ def analyze(r, checksum):
                     initialized.update(saved_slots)
                     live_slots.intersection_update(outer_slots)
                 options = exits.pop(pc, ())
+                paths = continuing.pop(pc, ())
+                if (paths and len(paths) == len(options) and before_loop and not b.barrier
+                        and op == "block" and ends(node[1])):
+                    # Return arms never reach this point. A fact must hold
+                    # on every arm which actually continues past the block.
+                    nonnull = set.intersection(*(x[0] for x in paths))
+                    bounded = {k: v for k, v in paths[0][1].items()
+                               if all(arm[1].get(k) == v for arm in paths)}
+                    for key, value in paths[0][2].items():
+                        if (key[0] in outer_slots and all(key in arm[2] and arm[2][key] == value for arm in paths)
+                                and (not value or value.root >= 0 or value.root in outer_slots)):
+                            initialized[key] = value
                 if options and options[0] and all(x == options[0] for x in options):
                     if options[0].root < 0 and options[0].root not in live_slots:
                         b.stop(pc, "escaping block slot")
@@ -434,6 +505,8 @@ def analyze(r, checksum):
                 b.stop(pc, op)
     walk(main, set(), set(), {})
     require(len(seen) == sum(v is not None and v != ["opaque_call"] for v in tab), "incomplete AIR traversal")
+    if b.barrier is None and returns and returns[0] and all(v == returns[0] for v in returns):
+        b.post = returns[0]
     b.calls.sort(key=lambda e: e.pc)
     b.instructions = len(seen)
     return b

@@ -31,3 +31,16 @@ export fn fill(p: *u32) void {
 export fn assign(p: *u32) void {
     fill(p);
 }
+noinline fn project(p: *const Pair) *const u32 {
+    return &p.val;
+}
+export fn roundtrip(p: *const Pair) u32 {
+    return read(project(p));
+}
+export fn relay(p: *const Pair) u32 {
+    return forward(roundtrip(p));
+}
+export fn initial(p: *const Pair, list: [*]const u32, pos: usize) u32 {
+    const v = read(project(p));
+    return v +% list[pos];
+}

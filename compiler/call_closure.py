@@ -76,8 +76,15 @@ def bindings(data):
     """Independently reconstruct each renaming from the checked graph."""
     graph = data["records"]
     result = {}
-    for k in sorted(data["conditionalBodies"]):
+    for k in sorted(graph):
         body = graph[k]
+        if "open" in body:
+            if "prefix" not in body:
+                continue
+            body = body["prefix"]
+            origin = "Prefix"
+        else:
+            origin = "Transfer"
         transfers = {(pc, p): (root, mode) for pc, p, root, mode in body["transfers"]}
         require(len(transfers) == len(body["transfers"]), "duplicate permission")
         for pc, target in body["calls"]:
@@ -93,11 +100,21 @@ def bindings(data):
                     key = 2*root
                 rows.append((key, MODES[have], MODES[need]))
             if rows:
-                name = f"Transfer{k}At{pc}To{target}"
+                name = f"{origin}{k}At{pc}To{target}"
                 require(name not in result, "duplicate call proof")
                 result[name] = rows
         require(not transfers, "unmatched permission")
-    require(len(result) == data["counts"]["all"]["withPermissionTransfer"], "transfer count mismatch")
+    counts = data["counts"]["all"]
+    require(len(result) == counts["withPermissionTransfer"] + counts["prefixTransfers"], "transfer count mismatch")
+    for k in sorted(graph):
+        rec = graph[k]
+        if "open" in rec:
+            rec = rec.get("prefix", {})
+        for pc, kind, pos, length in rec.get("bounds", ()):
+            require(kind in ("array", "guard"), "unrecognised bound")
+            name = f"Element{k}At{pc}"
+            require(name not in result, "duplicate element proof")
+            result[name] = (pos, length) if kind == "array" else (None, None)
     for entry in data["entries"].values():
         if entry["status"] == "conditional typed accesses" and entry["requires"]:
             result[f'Foreign{entry["id"]}'] = [
@@ -111,6 +128,21 @@ def statement(rows):
 
     def mk(op, *args):
         return [op, list(args)]
+
+    if isinstance(rows, tuple):
+        pos, length = rows
+        params = ["base", "width", "limit"]
+        dynamic = pos is None
+        if dynamic:
+            pos, length = "pos", "len"
+            params.extend([pos, length])
+
+        def fits(n):
+            return app("LE.le", app("Nat.add", "base", app("Nat.mul", n, "width")), "limit")
+        body = mk("implies", fits(length), fits(app("Nat.succ", pos)))
+        if dynamic:
+            body = mk("implies", app("LT.lt", pos, length), body)
+        return mk("all", app(*(app(a, "Nat") for a in params)), body)
 
     def cap(mode, slot):
         r, w = app("allowed", slot, 0), app("allowed", slot, 1)
@@ -137,6 +169,13 @@ def instantiate(groups):
         return "program()"
     expr = []
     for i, (label, rows) in enumerate(groups.items(), start=len(CLAIMS)):
+        if isinstance(rows, tuple):
+            x, n = rows
+            require((x is None and n is None) or all(type(v) is int and 0 <= v < 2**64 for v in rows),
+                    "invalid element proof")
+            fixed = "false" if x is None else "true"
+            expr.append(f'element("{label}",{i},{fixed},{x or 0},{n or 0})')
+            continue
         args = ",".join(f".{{.key={k},.have=.{h},.need=.{n}}}" for k, h, n in rows)
         expr.append(f'concrete("{label}",{i},&.{{{args}}})')
     # Keep tuple concatenations shallow and the serialization independent

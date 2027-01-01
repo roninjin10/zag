@@ -7,12 +7,17 @@ Run this from an Apple Silicon checkout of Zag with the [pinned tools](install.m
   --record /tmp/access.json
 ```
 
-The fixture contains ten compiled functions from [ordinary Zig](../tests/access-example/src/root.zig).
+The fixture contains fourteen compiled functions from [ordinary Zig](../tests/access-example/src/root.zig).
 The `within` export lends a four-element array to `select`. The callee
 accesses an element only on the branch where the unsigned index is below
 the length of that slice. `forward` lends its own initialized stack slot.
 `compose` passes its argument through `extra`, which projects a field before
-calling `read`. Neither the manifest nor the checker names these functions.
+calling `read`. `roundtrip` obtains a field address from `project` and passes
+it on to `read`. `initial` performs those two calls, then uses a separate
+many-item pointer with no established length. Its first two calls are
+checked, while the body stays open. Thirteen bodies are admitted, ten
+calls occur in those bodies and two more are covered in `initial`.
+Neither the manifest nor the checker names these functions.
 To reproduce the underlying capture, build the compiler below and run it
 from `tests/access-example/src`.
 
@@ -81,6 +86,16 @@ formals. A negative root `-1-pc` denotes the private slot at instruction
 `pc`. A body without any memory operations or calls can be admitted.
 Inspect `withLocalAccesses` and `withPermissionTransfer` separately.
 
+The direct call total partitions into `admittedDirectSites`,
+`prefixDirectSites` and `openDirectSites`. `unresolvedSites` is additional.
+An open body can have a `prefix` with its own requirements and transferred
+permissions. Only calls reached before a loop, an unsupported effect or
+an open callee are eligible. The analysis conservatively accumulates all
+earlier obligations across branch arms. It checks each selected call
+against an admitted callee. It never uses a prefix to justify a call
+*into* that open function. A prefix supplies no proof of the suffix or
+the return. `prefixTransfers` counts prefix calls with nonempty permissions.
+
 ## What is checked
 
 The projection captures structured AIR after semantic analysis, before
@@ -93,7 +108,9 @@ payloads need a non-null branch. Array element pointers need a constant
 index below the static length. A slice access needs a dominating strict
 bound on the same slice and index. The analysis follows private spills
 and checks initialization by subobject. A branch-local initialization
-cannot justify a later read on a different path. A block cannot supply
+cannot justify a later read on a different path. Before loops, an explicit
+branch join retains only guard and initialization facts present on all
+continuing paths. Early return arms do not continue. A block cannot supply
 a private address allocated only inside it. Slots are assumed distinct
 and live in their region, including nested ordinary calls.
 
@@ -118,6 +135,17 @@ and their caller roots until stable. Distinct roots must be separated
 where either writes. Two arguments derived from a single root can share
 only read access. An initialized private slot can supply a read during
 an ordinary call. A forced tail call may discard its frame and stays open.
+Return summaries start empty. A body can establish a defined scalar or a
+specific formal and static subobject path only when every observed return
+agrees. A caller substitutes the actual argument's origin at that call.
+For example, returning `&p.val` to a caller that passed `&s.child` gives
+the origin `s.child.val`. The caller still needs permission to read it.
+Private addresses, unknown values and differing paths cannot seed a summary.
+The checker reprocesses dependent bodies until no result facts are added.
+No cyclic return assumption can bootstrap itself. Inspect `result` and
+`instantiations` in the receipt. The latter lists available facts at calls,
+even when a subsequent instruction ignores the result.
+
 Rejection propagates back through callers. A separate traversal checks the
 inferred invariant, including cycles, before replay.
 
@@ -128,7 +156,17 @@ quantifies over an arbitrary permission relation, projects the requested
 capabilities, and demands distinct root keys for conflicting arguments.
 The same logic checks available single-object permissions on admitted
 foreign starts. `TransferXAtYToZ` identifies the caller, instruction and
-callee. `ForeignX` identifies an export. The backend checks the generated
+callee. `PrefixXAtYToZ` identifies a call in the checked part of an open
+caller. `ForeignX` identifies an export.
+
+Each `ElementXAtY` proof quantifies over a base address, element width and
+address limit. If the entire span fits, then the one-past end of the
+element also fits. The kernel proves the numerical inequality for fixed
+indices and lengths. For slices the theorem uses `index < length`, supplied
+by the structural guard check. These are natural-number bounds. They
+depend on a correct mapping to the enclosing object and target layout.
+
+The backend checks the generated
 statements against independently reconstructed propositions and replays
 the proofs in the kernel. The trusted structural checker supplies the
 mapping of IR instructions to facts, including private-slot initialization.
@@ -147,7 +185,7 @@ inputs, valid active fields, alignment, sufficient fresh stack space,
 separation and absence of outside interference. Trust includes the build,
 compiler types, projection, SSA dominance, control structure, Python checker
 and ABI lowering. The result covers the listed explicit typed accesses.
-It gives no general guarantee about contents on return, pointer escape,
+Beyond the listed summaries, it gives no general guarantee about contents on return, pointer escape,
 allocator or OOM behavior, threads, indirect targets, foreign code, machine
 instructions, other build options or code omitted by Zig's lazy analysis.
 These matters remain open even if a graph has no rejected bodies.

@@ -1,15 +1,16 @@
 """Check typed memory accesses across one resolved Zig compilation."""
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 import re
 import json
-from .air_graph import _object
 import subprocess
 import tempfile
+import zlib
 
 from . import access_capture, air_host, call_closure
-from .access_body import analyze, READ, WRITE, STORE
-from .access_graph import solve, reachable
+from .access_body import analyze, READ, WRITE, STORE, Origin
+from .access_graph import solve, reachable, prefixes
+from .air_graph import _object
 from .air import digest
 from .air_check import encoded
 from .capture import require, Unsupported
@@ -25,20 +26,57 @@ BOUNDARY = [
     "Starting by-value arguments must be defined, including their active fields.",
     "Stack slots are fresh and live throughout their lexical region and nested ordinary calls. "
     "Stack capacity is sufficient. Scalar and register evaluations "
-    "are assumed defined. No termination or returned-value validity is inferred.",
+    "are assumed defined. Only recorded scalar or formal-origin return summaries are available. Termination is open.",
     "All records must be from one trusted compilation. sourceBound checks the named file only, "
     "not imports, code generation, or build options.",
     "Only the explicit operations supported by this projection are covered. Generation, record completeness, "
     "Zig type and field semantics, SSA dominance, structural analysis and ABI lowering are trusted.",
-    "The kernel checks universal walk rules and each nonempty permission implication. The structural checker "
+    "The kernel checks universal walk rules, element end bounds and nonempty permission implications. The structural checker "
     "establishes their premises for the admitted subgraph.",
     "Unresolved calls, open bodies and their callers receive no certificate from the host policy. "
     "Uncompiled code, callback entry coverage, foreign implementations and the linked program remain outside this result.",
 ]
 
 
+def propagate_results(bodies, saved):
+    """Derive a postcondition only when every return already establishes it.
+
+    Iteration starts without any assumed result. Callee status still goes
+    through the normal closure checker. No postcondition can rescue a call
+    to an open body. Snapshot ordering is irrelevant to the fixed point.
+    """
+    users = defaultdict(set)
+    for k in saved:
+        for e in bodies[k].calls:
+            users[e.target].add(k)
+    summaries = {k: (b.params, b.post) for k, b in bodies.items() if b.post is not None}
+    new = set(summaries)
+    while new:
+        affected = set()
+        for k in new:
+            affected.update(users.get(k, ()))
+        new = set()
+        for k in sorted(affected):
+            old = bodies[k]
+            r = access_capture.decode(zlib.decompress(saved[k]))
+            current = analyze(r, old.record, summaries)
+            require(old.post is None or old.post == current.post, "nonmonotone result inference")
+            bodies[k] = current
+            if k not in summaries and current.post is not None:
+                summaries[k] = current.params, current.post
+                new.add(k)
+
+
+def postcondition(post):
+    if isinstance(post, Origin):
+        return dict(root=post.root, type=post.ty, path=post.path)
+    return post
+
+
+
 def read_graph(project, path):
     header, bodies, config, files = {}, {}, None, {}
+    saved = {}
     for raw, r in access_capture.read(path, header):
         name = r["name"]
         label, sep, index = name.rpartition("#")
@@ -61,7 +99,9 @@ def read_graph(project, path):
             files[file] = (digest(src.read_bytes()) if not Path(file).is_absolute() and
                            ".." not in Path(file).parts and src.is_file() and src.resolve() == src else None)
         try:
-            bodies[key] = analyze(r, digest(raw))
+            body = bodies[key] = analyze(r, digest(raw))
+            if body.calls and (body.prefix or body.barrier is None):
+                saved[key] = zlib.compress(raw, 1)
         except (ValueError, IndexError, KeyError, TypeError, AttributeError, RecursionError) as e:
             raise Unsupported(f"invalid access projection for {name}: {e}") from e
     require(bodies, "empty access graph")
@@ -73,6 +113,7 @@ def read_graph(project, path):
         require(header["adapter"] == digest(adapter.read_bytes()), "wrong module adapter")
     bound = {i for i, b in bodies.items() if files[b.source] == b.sha}
     require(bound, "no project source matches the capture")
+    propagate_results(bodies, saved)
     return header, bodies, config, bound
 
 
@@ -158,6 +199,7 @@ def compare_population(header, config, bodies, bound, scope):
 
 def report(bodies, bound, entries):
     active, stopped = solve(bodies)
+    partial = prefixes(bodies, active)
     roots = {}
     for name, (k, permissions) in entries.items():
         if k in active:
@@ -179,13 +221,20 @@ def report(bodies, bound, entries):
                     byvalue += len(edge.actual)
                     if active[edge.target]:
                         transferred += 1
+        pieces = [partial[k][0] for k in keys if k in partial]
+        prefix_calls = sum(map(len, pieces))
+        prefix_transfer = sum(bool(active[e.target]) for piece in pieces for e in piece)
         return dict(bodies=len(keys), sourceBound=len(keys & bound), admitted=len(closed),
                     open=len(keys) - len(closed), withEntryRequirements=sum(bool(active[k]) for k in closed),
                     withLocalAccesses=sum(bool(bodies[k].events) for k in closed),
                     accesses=sum(len(bodies[k].events) for k in closed),
                     bounds=sum(len(bodies[k].bounds) for k in closed), directSites=known,
                     unresolvedSites=sites-known, admittedDirectSites=checked, withPermissionTransfer=transferred,
-                    definedActuals=byvalue, openDirectSites=known-checked)
+                    definedActuals=byvalue, resultSummaries=sum(bodies[k].post is not None for k in closed),
+                    instantiatedResults=sum(len(bodies[k].instantiations) for k in closed),
+                    prefixBodies=len(pieces), prefixDirectSites=prefix_calls,
+                    prefixTransfers=prefix_transfer, prefixBounds=sum(partial[k][4] for k in keys if k in partial),
+                    openDirectSites=known-checked-prefix_calls)
     metrics = dict(all=counts(set(bodies)), source=counts(bound))
     if entries:
         keys = set(k for k, _ in entries.values())
@@ -196,11 +245,20 @@ def report(bodies, bound, entries):
                    sourceBound=k in bound, instructions=b.instructions,
                    calls=[[e.pc, e.target] for e in b.calls])
         if k in active:
-            row.update(requires=active[k], local=b.events, bounds=b.bounds, transfers=[
+            row.update(requires=active[k], local=b.events, bounds=b.bounds, result=postcondition(b.post),
+                       instantiations={pc: postcondition(post) for pc, post in b.instantiations.items()}, transfers=[
                 [edge.pc, p, edge.actual[p].root, mode]
                 for edge in b.calls for p, mode in sorted(active[edge.target].items())])
         else:
             row["open"] = stopped[k]
+            if k in partial:
+                edges, needed, _, nevents, nbounds = partial[k]
+                row["prefix"] = dict(requires=needed, local=b.events[:nevents], bounds=b.bounds[:nbounds],
+                                     instantiations={e.pc: postcondition(b.instantiations[e.pc])
+                                                     for e in edges if e.pc in b.instantiations},
+                                     calls=[[e.pc, e.target] for e in edges], transfers=[
+                                         [e.pc, p, e.actual[p].root, mode]
+                                         for e in edges for p, mode in sorted(active[e.target].items())])
         records[k] = row
     return dict(counts=metrics, entries=roots, barriers=dict(Counter(reason for _, reason in stopped.values())),
                 conditionalBodies=sorted(active), records=records)
@@ -245,13 +303,16 @@ def run(opts, publish):
         print(f"Conditional typed accesses · {c['admitted']} of {c['bodies']} bodies · {c['open']} open")
         print(f"Direct calls within admitted subgraph {c['admittedDirectSites']} · "
               f"with permission transfer {c['withPermissionTransfer']} · unresolved sites {c['unresolvedSites']}")
+        print(f"Additional direct sites before open effects · {c['prefixDirectSites']} · "
+              f"with permission transfer {c['prefixTransfers']} · remaining direct sites {c['openDirectSites']}")
         if "directClosure" in data["counts"]:
             d = data["counts"]["directClosure"]
             bound = sum(v["status"] == "conditional typed accesses" for v in data["entries"].values())
             print(f"From exports · {d['admitted']} of {d['bodies']} reachable bodies · "
-                  f"{d['admittedDirectSites']} of {d['directSites']} direct calls · {d['unresolvedSites']} unresolved")
+                  f"{d['admittedDirectSites']} complete-body and {d['prefixDirectSites']} prefix calls of "
+                  f"{d['directSites']} direct calls · {d['unresolvedSites']} unresolved")
             print(f"Foreign entries with access requirements supplied · {bound} of {len(data['entries'])}")
-        print("Induction and transfer proofs · " + data["induction"]["replay"])
+        print("Call paths, permissions and element bounds · " + data["induction"]["replay"])
         print("Whole-program memory safety · incomplete")
         for reason in data["boundary"]:
             print("  " + reason)

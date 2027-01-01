@@ -36,9 +36,9 @@ class Access(unittest.TestCase):
     def test_native_argument_flow(self):
         bodies = graph()
         ids = named(bodies)
-        self.assertEqual(len(ids), 10)
+        self.assertEqual(len(ids), 14)
         active, rejected = access_graph.solve(bodies)
-        self.assertEqual(rejected, {})
+        self.assertEqual(set(rejected), {ids["initial"]})
         for name in ("compose", "extra", "read", "fixed", "within", "select"):
             self.assertEqual(active[ids[name]], {0: READ}, name)
         for name in ("default", "fill", "assign"):
@@ -56,6 +56,56 @@ class Access(unittest.TestCase):
         for key in ("compose", "extra", "fixed", "forward"):
             self.assertIn(ids[key], rejected)
         self.assertIn(ids["default"], active)
+
+    def test_calls_before_an_open_suffix(self):
+        bodies = graph()
+        ids = named(bodies)
+        data = air_access.report(bodies, set(bodies), {})
+        key = ids["initial"]
+        row = data["records"][key]
+        self.assertIn("open", row)
+        self.assertNotIn("requires", row)
+        self.assertEqual(row["prefix"]["requires"], {0: READ})
+        self.assertEqual(len(row["prefix"]["calls"]), 2)
+        self.assertEqual(len(row["prefix"]["transfers"]), 1)
+        self.assertNotIn(key, data["conditionalBodies"])
+        self.assertEqual(sum(name.startswith("Prefix") for name in call_closure.bindings(data)), 1)
+
+    def test_prefix_never_crosses_an_unknown_effect_loop_or_open_callee(self):
+        leaf = snippet([], [["ret", -4]])
+        call = ["call", 3, [], -1]
+        for code, seq in (([["unknown"], call], [0, 1]),
+                          ([["loop", [1]], call], [0]),
+                          ([["call", 8, [], -1], call], [0, 1]),
+                          ([["call", 1, [], -1], call], [0, 1])):
+            body = snippet([], code + [["unknown"]], seq + [len(code)])
+            data = air_access.report({1: body, 3: leaf}, {1, 3}, {})
+            self.assertNotIn("prefix", data["records"][1])
+
+    def test_returns_rename_projection_without_granting_storage(self):
+        bodies = graph()
+        ids = named(bodies)
+        projected = bodies[ids["project"]].post
+        self.assertEqual((projected.root, projected.path), (0, (1,)))
+        self.assertEqual(bodies[ids["relay"]].post, "scalar")
+        active, _ = access_graph.solve(bodies)
+        for k in ("roundtrip", "relay"):
+            self.assertEqual(active[ids[k]], {0: READ})
+        bodies[ids["project"]].stop(0, "no summary")
+        active, _ = access_graph.solve(bodies)
+        self.assertNotIn(ids["relay"], active)
+        self.assertNotIn(ids["initial"], access_graph.prefixes(bodies, active))
+
+    def test_no_return_postcondition_from_undefined_private_or_inconsistent_answers(self):
+        def post(code, params, seq):
+            return analyze(dict(name="f#1", sourceFile="x", sourceSha256="a"*64, parameters=params,
+                                result=PTR, varargs=False, instructions=code, body=seq), "test").post
+        self.assertIsNone(snippet([], [["ret", -2]]).post)
+        self.assertIsNone(post([["alloc", PTR], ["ret", 0]], [], [0, 1]))
+        self.assertIsNone(post([["arg", PTR, 0], ["arg", PTR, 1], ["ret", 0], ["ret", 1],
+                                ["cond_br", -3, [2], [3]]], [PTR, PTR], [0, 1, 4]))
+        self.assertIsNone(snippet([], [["call", 3, [], -1], ["ret", 0]]).post)
+
 
     def test_cycles_and_audit(self):
         def func(k, dst, extra):
@@ -135,6 +185,24 @@ class Access(unittest.TestCase):
         nodes[4][2] = -4
         self.assertIsNotNone(snippet([SPAN, INT], nodes, main).barrier)
 
+    def test_early_return_keeps_only_guarded_continuations(self):
+        code = [["arg", SPAN, 0], ["arg", INT, 1], ["block", [3, 4, 7]],
+                ["slice_len", 0, INT], ["cmp_gte", 1, 3], ["ret", -4],
+                ["br", 2, -3], ["cond_br", 4, [5], [6]], ["slice_elem_val", 0, 1]]
+        main = [0, 1, 2, 8]
+        self.assertIsNone(snippet([SPAN, INT], code, main).barrier)
+        code[5] = ["br", 2, -3]
+        self.assertIsNotNone(snippet([SPAN, INT], code, main).barrier)
+        code[5] = ["dbg_stmt"]
+        self.assertIsNotNone(snippet([SPAN, INT], code, main).barrier)
+
+    def test_store_required_on_every_continuation(self):
+        nodes = [["alloc", PTR], ["block", [6]], ["store", 0, -4], ["br", 1, -3],
+                 ["store", 0, -8], ["br", 1, -3], ["cond_br", -3, [2, 3], [4, 5]], ["load", 0, INT]]
+        self.assertIsNone(snippet([], nodes, [0, 1, 7]).barrier)
+        nodes[4] = ["dbg_stmt"]
+        self.assertIsNotNone(snippet([], nodes, [0, 1, 7]).barrier)
+
     def test_bad_array_index(self):
         for idx in (-1, -2, -3, -8):
             b = snippet([PTR], [["arg", PTR, 0], ["ptr_elem_ptr", 0, idx, PTR, 4]])
@@ -163,6 +231,11 @@ class Access(unittest.TestCase):
         result = air_access.report(bodies, set(bodies), {"fill": (k, {0: READ})})
         self.assertEqual(result["entries"]["fill"]["status"], "missing foreign premise")
 
+    def test_kernel_rejects_index_at_end_of_array(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(ValueError, "lean failed"):
+                call_closure.verify(Path(tmp), 120, {"PastEnd": (4, 4)})
+
     def test_kernel_rejects_writer_collision(self):
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaisesRegex(ValueError, "lean failed"):
@@ -180,7 +253,7 @@ class Access(unittest.TestCase):
         scope = dict(**pin, roots=[root], configurations={"x": cfg}, records=nodes,
                      schema="zag.air-inventory.v2", format="zag/air-scope/1")
         result = air_access.compare_population(header, cfg, bodies, bound, scope)
-        self.assertEqual(result, dict(bodies=10, directSites=6, unresolvedSites=0))
+        self.assertEqual(result, dict(bodies=14, directSites=12, unresolvedSites=0))
         nodes[root]["calls"][0][0] += 1
         with self.assertRaisesRegex(ValueError, "population mismatch"):
             air_access.compare_population(header, cfg, bodies, bound, scope)
@@ -205,9 +278,12 @@ class Access(unittest.TestCase):
             self.assertEqual(result.returncode, 1, result.stderr)
             data = json.loads(out.read_bytes())
             self.assertFalse(data["complete"])
-            self.assertEqual(data["counts"]["all"]["open"], 0)
+            self.assertEqual(data["counts"]["all"]["open"], 1)
             self.assertGreater(data["counts"]["all"]["withPermissionTransfer"], 3)
-            self.assertEqual(len(data["induction"]["claims"]), 2 + data["counts"]["all"]["withPermissionTransfer"])
+            c = data["counts"]["all"]
+            self.assertEqual((c["prefixDirectSites"], c["prefixTransfers"], c["openDirectSites"]), (2, 1, 0))
+            self.assertEqual(len(data["induction"]["claims"]), 2 + c["withPermissionTransfer"] +
+                             c["prefixTransfers"] + c["bounds"] + c["prefixBounds"])
             subprocess.run([*args, "--against", out], check=True, stdout=subprocess.PIPE)
 
 
