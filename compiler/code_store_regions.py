@@ -162,7 +162,7 @@ def teardown(r):
         first = len(r.claims)
         facts = r.copies["alloc"].result("size")
         r.goal(at, "iteration covers original allocation", facts, f"length + {r.pad} == extent")
-        r.goal(at, "iteration covers original pointer", facts, f"base + length + {r.pad} <= {USIZE}")
+        r.goal(at, "iteration padded end representable", facts, f"base + length + {r.pad} <= {USIZE}")
         r.contract(first, at, "freeAllCodeInMap", "Pass only the overlay map, whose entries own their padded ranges.")
 
     r.declaration("clearOverlaySlow", "(self: *Database) void", "noinline fn")
