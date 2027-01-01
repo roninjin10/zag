@@ -390,3 +390,52 @@ pub fn guardMinimum(comptime label: []const u8, comptime id: usize, comptime req
         d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),
     };
 }
+
+// Closed unsigned calculations used to select a path through a pure
+// scalar invocation. SSA links and the selected instructions come from
+// the structural checker. A minus requires a separate no-underflow test.
+pub const Calculation = struct {
+    op: enum { less, atMost, equal, mask, minus, invert, choose },
+    x: u64,
+    y: u64,
+    result: u64,
+    left: u8,
+    right: u8,
+};
+
+fn calculate(comptime step: Calculation) d.Term {
+    const x = step.x;
+    const y = step.y;
+    const z = step.result;
+    const value = switch (step.op) {
+        .less => d.term(.{ "Nat.blt", x, y }),
+        .atMost => d.term(.{ "Nat.ble", x, y }),
+        .equal => d.term(.{ "Nat.beq", x, y }),
+        .mask => return d.term(.{ "Nat.beq", .{ "Nat.land", x, y }, z }),
+        .minus => return d.term(.{ "Bool.and", .{ "Nat.ble", y, x }, .{ "Nat.beq", .{ "Nat.sub", x, y }, z } }),
+        .invert => d.term(.{ "Bool.not", .{ "Nat.beq", x, 1 } }),
+        .choose => d.term(.{ "Nat.beq", x, 1 }),
+    };
+    return if (z == 1) value else d.term(.{ "Bool.not", value });
+}
+
+pub fn scalarPath(comptime label: []const u8, comptime id: usize, comptime steps: []const Calculation) [2]d.Decl {
+    var checked = d.term("true");
+    for (steps, 0..) |step, i| {
+        // Preserve data dependencies across argument passing, block
+        // results and nested returns, up to the selected branch itself.
+        if (step.left != 0) {
+            const previous = steps[0..i][step.left - 1].result;
+            checked = d.term(.{ "Bool.and", checked, .{ "Nat.beq", previous, step.x } });
+        }
+        if (step.right != 0) {
+            const previous = steps[0..i][step.right - 1].result;
+            checked = d.term(.{ "Bool.and", checked, .{ "Nat.beq", previous, step.y } });
+        }
+        checked = d.term(.{ "Bool.and", checked, calculate(step) });
+    }
+    return .{
+        d.define(label, .{}, "Prop", d.eq(checked, "true")),
+        d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, d.refl)),
+    };
+}

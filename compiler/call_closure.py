@@ -89,6 +89,39 @@ def expected():
 MODES = {"read": "read", "preserving-store": "store", "write": "write", "update": "update"}
 
 
+def scalar_paths(graph, counts):
+    """Bind an exact invocation and its nested calls. Share arithmetic only."""
+    traces = {}
+    total = complete = partial = 0
+    for k, node in sorted(graph.items()):
+        invocations = node.get("scalarInvocations", {})
+        if not invocations:
+            continue
+        sites = dict(node["calls"])
+        prefix = dict(node.get("prefix", {}).get("calls", ()))
+        require(len(sites) == len(node["calls"]), "duplicate scalar site")
+        for pc, trace in sorted(invocations.items()):
+            target = trace["target"]
+            require(sites.get(pc) == target and target in graph and trace["branches"] and trace["steps"]
+                    and any(type(a) is int for a in trace["inputs"]), "unmatched scalar site")
+            for src, site, dst in trace["calls"]:
+                require(dst in graph and [site, dst] in graph[src]["calls"], "unmatched nested scalar call")
+            key = tuple(tuple(row[2:]) for row in trace["steps"])
+            choices = [(src, site, z, i) for i, (src, site, op, x, y, z, a, b)
+                       in enumerate(trace["steps"], 1) if op == "choose"]
+            require(all(type(truth) is bool for _, _, _, truth, _ in trace["branches"]) and
+                    choices == [(src, site, int(truth), step) for src, site, _, truth, step in trace["branches"]],
+                    "wrong scalar branch")
+            name = traces.setdefault(key, f"ScalarPath{len(traces)}")
+            require(trace["claim"] == name, "wrong scalar claim")
+            total += 1
+            complete += "open" not in node
+            partial += pc in prefix
+    require((total, complete, partial) == tuple(counts.get(k, 0) for k in
+            ("scalarSites", "admittedScalarSites", "prefixScalarSites")), "scalar invocation count mismatch")
+    return {name: ("scalar", steps, None) for steps, name in traces.items()}
+
+
 def bindings(data):
     """Independently reconstruct each renaming from the checked graph."""
     graph = data["records"]
@@ -123,6 +156,14 @@ def bindings(data):
         substitutions = {(pc, p): word for pc, p, word in body["countSubstitutions"]}
         require(len(substitutions) == len(body["countSubstitutions"]), "duplicate count substitution")
         for pc, target in body["calls"]:
+            trace = graph[k].get("scalarInvocations", {}).get(pc)
+            if trace is not None:
+                expected = None if trace["resultKind"] == "void" else "specialized"
+                require(trace["target"] == target and body["instantiations"].get(pc) == expected,
+                        "unmatched scalar instantiation")
+                continue
+            require(body.get("instantiations", {}).get(pc) != "specialized" and "open" not in graph[target],
+                    "missing scalar invocation")
             rows = []
             for p, need in sorted(graph[target]["requires"].items()):
                 root, m = transfers.pop((pc, p))
@@ -155,6 +196,7 @@ def bindings(data):
     counts = data["counts"]["all"]
     require(len(result) == counts["withPermissionTransfer"] + counts["prefixTransfers"], "transfer count mismatch")
     result.update(spans)
+    result.update(scalar_paths(graph, counts))
     for k in sorted(graph):
         rec = graph[k]
         if "open" in rec:
@@ -244,6 +286,27 @@ def statement(rows):
 
     if isinstance(rows, tuple):
         kind, pos, length = rows
+        if kind == "scalar":
+            checked = "true"
+            for op, x, y, z, left, right in pos:
+                for index, value in ((left, x), (right, y)):
+                    if index:
+                        checked = app("Bool.and", checked, app("Nat.beq", pos[index-1][3], value))
+                if op == "mask":
+                    fact = app("Nat.beq", app("Nat.land", x, y), z)
+                elif op == "minus":
+                    fact = app("Bool.and", app("Nat.ble", y, x), app("Nat.beq", app("Nat.sub", x, y), z))
+                else:
+                    if op == "choose":
+                        fact = app("Nat.beq", x, 1)
+                    elif op == "invert":
+                        fact = app("Bool.not", app("Nat.beq", x, 1))
+                    else:
+                        fact = app({"less": "Nat.blt", "atMost": "Nat.ble", "equal": "Nat.beq"}[op], x, y)
+                    if z == 0:
+                        fact = app("Bool.not", fact)
+                checked = app("Bool.and", checked, fact)
+            return mk("eq", checked, "true")
         if kind == "floor":
             def end(n):
                 return app("Nat.add", "base", app("Nat.mul", n, "width"))
@@ -326,6 +389,21 @@ def instantiate(groups):
     for i, (label, rows) in enumerate(groups.items(), start=len(CLAIMS)):
         if isinstance(rows, tuple):
             kind, x, n = rows
+            if kind == "scalar":
+                steps = []
+                require(0 < len(x) <= 48, "invalid scalar path length")
+                for offset, (op, a, b, z, left, right) in enumerate(x):
+                    require(all(type(v) is int and 0 <= v <= offset for v in (left, right)),
+                            "invalid scalar dependency")
+                    if op in {"invert", "choose"}:
+                        require(left > 0 and right == 0 and a <= 1 and b == 0 and
+                                x[left-1][0] in {"less", "atMost", "equal", "invert"}, "missing Boolean source")
+                    require(op in {"less", "atMost", "equal", "mask", "minus", "invert", "choose"} and
+                            all(type(v) is int and 0 <= v < 2**64 for v in (a, b, z)) and
+                            (op in {"mask", "minus"} or z <= 1), "invalid scalar calculation")
+                    steps.append(f".{{.op=.{op},.x={a},.y={b},.result={z},.left={left},.right={right}}}")
+                expr.append(f'scalarPath("{label}",{i},&.{{' + ",".join(steps) + "})")
+                continue
             if kind == "floor":
                 require(all(type(z) is int and 0 < z < 2**64 for z in (x, n)), "invalid count guard")
                 expr.append(f'guardMinimum("{label}",{i},{x},{n})')

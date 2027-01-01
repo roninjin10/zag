@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import zlib
 
-from . import access_capture, access_request, access_result, air_host, call_closure
+from . import access_capture, access_request, access_result, access_scalar, air_host, call_closure
 from .access_body import analyze, READ, WRITE, STORE, Origin, counted
 from .access_graph import solve, reachable, prefixes
 from .air_graph import _object
@@ -36,8 +36,8 @@ def boundary(constructed):
         "not imports, code generation, or build options.",
         "Only the explicit operations supported by this projection are covered. Generation, record completeness, "
         "Zig type and field semantics, SSA dominance, structural analysis and ABI lowering are trusted.",
-        "The kernel checks universal walk rules, element end bounds and nonempty permission implications. The structural checker "
-        "establishes their premises for the admitted subgraph.",
+        "The kernel checks universal walk rules, numerical claims and nonempty permission implications. The structural checker "
+        "binds operands, branch decisions and selected instructions to the AIR.",
         "Unresolved calls, open bodies and their callers receive no certificate from the host policy. "
         "Uncompiled code, callback entry coverage, foreign implementations and the linked program remain outside this result.",
     ]
@@ -47,11 +47,18 @@ def propagate_results(bodies, saved):
     """Derive a postcondition only when every return already establishes it.
 
     Iteration starts without any assumed result. Callee status still goes
-    through the normal closure checker. No postcondition can rescue a call
-    to an open body. Snapshot ordering is irrelevant to the fixed point.
+    through the normal closure checker. A call to an open body needs
+    a separate contextual proof even if it has a postcondition. Snapshot ordering is irrelevant to the fixed point.
     """
+    access_scalar.specialize(bodies)
     users = defaultdict(set)
     for k in saved:
+        old = bodies[k]
+        if old.scalar_sites:
+            r = access_capture.decode(zlib.decompress(saved[k]))
+            b = analyze(r, old.record, specialized=old.scalar_sites)
+            b.request, b.scalar_code = old.request, old.scalar_code
+            bodies[k] = b
         for e in bodies[k].calls:
             users[e.target].add(k)
     summaries = {k: (b.params, b.post) for k, b in bodies.items() if b.post is not None}
@@ -64,7 +71,8 @@ def propagate_results(bodies, saved):
         for k in sorted(affected):
             old = bodies[k]
             r = access_capture.decode(zlib.decompress(saved[k]))
-            current = analyze(r, old.record, summaries)
+            current = analyze(r, old.record, summaries, old.scalar_sites)
+            current.scalar_code = old.scalar_code
             require(old.post is None or old.post == current.post, "nonmonotone result inference")
             current.request = old.request
             bodies[k] = current
@@ -109,6 +117,7 @@ def read_graph(project, path):
                            ".." not in Path(file).parts and src.is_file() and src.resolve() == src else None)
         try:
             body = bodies[key] = analyze(r, digest(raw))
+            body.scalar_code = access_scalar.program(r, body)
             body.request = access_request.recognize(r)
             access_result.recognize(r, body)
             if body.calls and (body.prefix or body.barrier is None):
@@ -233,12 +242,19 @@ def report(bodies, bound, entries):
                 if k in closed:
                     checked += 1
                     byvalue += len(edge.actual)
-                    if active[edge.target]:
+                    if edge.pc not in bodies[k].scalar_sites and active[edge.target]:
                         transferred += 1
         pieces = [partial[k][0] for k in keys if k in partial]
         prefix_calls = sum(map(len, pieces))
-        prefix_transfer = sum(bool(active[e.target]) for piece in pieces for e in piece)
-        return dict(bodies=len(keys), sourceBound=len(keys & bound), admitted=len(closed),
+        prefix_transfer = sum(bool(active[e.target]) for k in keys if k in partial
+                              for e in partial[k][0] if e.pc not in bodies[k].scalar_sites)
+        coverage = {}
+        scalar = sum(len(bodies[k].scalar_sites) for k in keys)
+        if scalar:
+            coverage = dict(scalarSites=scalar, admittedScalarSites=sum(len(bodies[k].scalar_sites) for k in closed),
+                            prefixScalarSites=sum(e.pc in bodies[k].scalar_sites for k in keys
+                                                  if k in partial for e in partial[k][0]))
+        return dict(**coverage, bodies=len(keys), sourceBound=len(keys & bound), admitted=len(closed),
                     open=len(keys) - len(closed), withEntryRequirements=sum(bool(active[k]) for k in closed),
                     withLocalAccesses=sum(bool(bodies[k].events) for k in closed),
                     accesses=sum(len(bodies[k].events) for k in closed),
@@ -254,6 +270,7 @@ def report(bodies, bound, entries):
         keys = set(k for k, _ in entries.values())
         metrics.update(entries=counts(keys), directClosure=counts(reachable(bodies, keys)))
     def spans(body, required, edges, nevents):
+        edges = [e for e in edges if e.pc not in body.scalar_sites]
         extent = {p: p+1 for p in required if counted(body.params, p)}
         substitutions = [[e.pc, p, e.counts[p+1]] for e in edges
                          for p in sorted(active[e.target]) if counted(bodies[e.target].params, p)]
@@ -267,11 +284,17 @@ def report(bodies, bound, entries):
                 [pc, p, size] for i, pc, p, size in body.minimum_sites if i < nevents])
         return row
 
-    records = {}
-    for k, b in bodies.items():
+    records, arithmetic = {}, {}
+    for k, b in sorted(bodies.items()):
         row = dict(name=b.name, source=b.source, sourceSha256=b.sha, record=b.record,
                    sourceBound=k in bound, instructions=b.instructions,
                    calls=[[e.pc, e.target] for e in b.calls])
+        if b.scalar_sites:
+            row["scalarInvocations"] = {}
+            for pc, trace in sorted(b.scalar_sites.items()):
+                key = tuple(step[2:] for step in trace["steps"])
+                label = arithmetic.setdefault(key, f"ScalarPath{len(arithmetic)}")
+                row["scalarInvocations"][pc] = dict(trace, claim=label)
         if k in active:
             if b.construction:
                 row["construction"] = b.construction
@@ -279,7 +302,7 @@ def report(bodies, bound, entries):
                        result=postcondition(b.post),
                        instantiations={pc: postcondition(post) for pc, post in b.instantiations.items()}, transfers=[
                 [edge.pc, p, edge.actual[p].root, mode]
-                for edge in b.calls for p, mode in sorted(active[edge.target].items())])
+                for edge in b.calls if edge.pc not in b.scalar_sites for p, mode in sorted(active[edge.target].items())])
         else:
             row["open"] = stopped[k]
             if k in partial:
@@ -290,10 +313,16 @@ def report(bodies, bound, entries):
                                                      for e in edges if e.pc in b.instantiations},
                                      calls=[[e.pc, e.target] for e in edges], transfers=[
                                          [e.pc, p, e.actual[p].root, mode]
-                                         for e in edges for p, mode in sorted(active[e.target].items())])
+                                         for e in edges if e.pc not in b.scalar_sites for p, mode in sorted(active[e.target].items())])
         records[k] = row
     result = dict(counts=metrics, entries=roots, barriers=dict(Counter(reason for _, reason in stopped.values())),
                   conditionalBodies=sorted(active), records=records)
+    if "scalarSites" in metrics["all"]:
+        result["scalarBoundary"] = (
+            "The kernel checks the arithmetic for literal scalar paths. The structural checker binds calculations "
+            "to branch decisions. Defined scalar evaluation and defined other arguments remain premises. "
+            "Only the indicated invocations can use these facts. Invocations beyond checked prefixes do not "
+            "establish caller safety. Nested calls are witnesses only.")
     limited = sum(bool(bodies[k].minima) for k in (*active, *partial))
     if limited:
         result["minimumContracts"] = limited
@@ -365,7 +394,7 @@ def run(opts, publish):
     else:
         c = data["counts"]["all"]
         print(f"Conditional typed accesses · {c['admitted']} of {c['bodies']} bodies · {c['open']} open")
-        print(f"Direct calls within admitted subgraph {c['admittedDirectSites']} · "
+        print(f"Direct calls in admitted callers {c['admittedDirectSites']} · "
               f"with permission transfer {c['withPermissionTransfer']} · unresolved sites {c['unresolvedSites']}")
         print(f"Additional direct sites before open effects · {c['prefixDirectSites']} · "
               f"with permission transfer {c['prefixTransfers']} · remaining direct sites {c['openDirectSites']}")
@@ -376,6 +405,10 @@ def run(opts, publish):
                   f"{d['admittedDirectSites']} complete-body and {d['prefixDirectSites']} prefix calls of "
                   f"{d['directSites']} direct calls · {d['unresolvedSites']} unresolved")
             print(f"Foreign entries with access requirements supplied · {bound} of {len(data['entries'])}")
+        if "scalarSites" in c:
+            print(f"Scalar invocations · {c['scalarSites']} · included in complete bodies {c['admittedScalarSites']} · "
+                  f"in prefixes {c['prefixScalarSites']}")
+            print("  " + data["scalarBoundary"])
         if "minimumContracts" in data:
             print(f"Minimum span contracts including prefixes · {data['minimumContracts']}")
             print("  " + data["minimumBoundary"])

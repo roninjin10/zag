@@ -91,6 +91,59 @@ The structural checker supplies pointer origins and guard dominance.
 A plain host read or write permission never discharges an uncounted
 minimum. It remains a caller obligation.
 
+## Prove a particular call through nested assertions
+
+```sh
+./zag check-access tests/scalar-example --air tests/scalar-example/air \
+  --record /tmp/scalars.json
+```
+
+In the [scalar example](../tests/scalar-example/src/root.zig), `demand`
+asks a predicate to check that its argument has just one set bit. The
+predicate asserts that its argument is nonzero before subtracting one.
+The outer function asserts that the predicate returned true. For 8 the
+first test succeeds and `8 & (8 - 1)` is zero. The two assertion failure
+branches are excluded. For 0 the first assertion remains open. For 3 the
+predicate safely returns false, leaving the outer assertion open. A call
+with an arbitrary parameter has no literal evidence. None of these
+invocations makes the function universally admissible.
+
+Of 18 compiled bodies, five are admitted. Of six specialized invocations,
+four are in admitted callers and one occurs before a barrier. In `before`,
+the same literal 8 occurs **after** an unsupported index. The arithmetic
+still holds if the call is reached with defined arguments. That call does
+not count toward prefix or complete-body coverage. The example also checks
+standard-library alignment helpers. Use the fresh capture command below
+in `tests/scalar-example/src` to regenerate the records.
+
+V5 can specialize small scalar functions by build-local target, call
+position and exact unsigned arguments. A missing body, recursive path,
+unproved branch, reached `unreachable`, or unsupported effect prevents
+specialization. The [structural interpreter](../compiler/access_scalar.py)
+accepts only a finite set of scalar instructions and follows nested ordinary
+direct calls, with at most 12 frames, 256 executed instructions and 48
+calculation steps. It must rule out at least one assertion failure.
+Defined register computation, including additions, casts and dynamic
+arguments, remains a premise. Opaque results cannot decide branches.
+No conclusion about pointer access, overflow of an unrelated calculation
+or the numerical value returned to the caller follows.
+
+For each `scalarInvocations` entry the receipt lists the original inputs,
+nested calls, branch choices and exact arithmetic. A null input denotes
+an unknown value. Each step records the function, instruction, operation,
+two operands, result and two one-based source step numbers. Zero denotes an
+immediate. Branch rows identify the function, instruction, condition,
+chosen truth value and corresponding choice step. The `claim` field names
+the checked `ScalarPath` theorem. Identical numerical traces share a
+theorem. Every site retains its own binding to the original instructions.
+
+[CallClosure.zag](../lib/CallClosure.zag) checks concrete comparisons,
+masks, subtraction without underflow, Boolean inversion, and operand and
+choice equalities across calls and returns by kernel reduction. The
+structural checker maps AIR to these calculations and re-evaluates the
+paths during audit. Replay with `--against` rebuilds those bindings.
+The kernel has no independent semantics for the raw AIR instruction stream.
+
 ## Trace an allocation request
 
 ```sh
@@ -251,9 +304,13 @@ The direct call total partitions into `admittedDirectSites`,
 `prefixDirectSites` and `openDirectSites`. `unresolvedSites` is additional.
 An open body can have a `prefix` with its own requirements and transferred
 permissions. Only calls reached before a loop, an unsupported effect or
-an open callee are eligible. The analysis conservatively accumulates all
-earlier obligations across branch arms. It checks each selected call
-against an admitted callee. It never uses a prefix to justify a call
+a call without a proof are eligible. The analysis conservatively accumulates all
+earlier obligations across branch arms. Each selected call needs an
+admitted callee or an exact scalar specialization. The counters
+`admittedScalarSites` and `prefixScalarSites` are subsets of the first
+two direct counts. `scalarSites` also includes isolated proofs in open
+suffixes. Nested steps in a specialized path add no coverage to the
+underlying raw sites. The checker never uses a prefix to justify a call
 *into* that open function. A prefix supplies no proof of the suffix or
 the return. `prefixTransfers` counts prefix calls with nonempty permissions.
 
@@ -326,7 +383,9 @@ Rejection propagates back through callers. A separate traversal checks the
 inferred invariant, including cycles, before replay.
 
 [CallClosure.zag](../lib/CallClosure.zag) proves closure and preservation
-along every finite call prefix by induction. `InitializedReads` also proves
+along every finite prefix of ordinary calls by induction. A separately
+proved scalar invocation is a local operation in this argument. The raw
+inventory and export reachability still follow its target. `InitializedReads` also proves
 that a borrowed region initialized at entry remains initialized at each
 modeled load. The trace assumptions classify every potentially destructive
 write, separate such writes from required reads and require every other

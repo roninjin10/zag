@@ -75,6 +75,7 @@ class Edge:
     actual: tuple
     counts: tuple = ()
     floors: tuple = ()
+    literals: tuple = ()
 
 
 @dataclass(slots=True)
@@ -96,6 +97,8 @@ class Body:
     minimum_sites: list = field(default_factory=list)
     minima: dict = field(default_factory=dict)
     static_extents: bool = False
+    scalar_code: tuple | None = None
+    scalar_sites: dict = field(default_factory=dict)
     barrier: tuple | None = None
     instructions: int = 0
 
@@ -182,7 +185,7 @@ def parameter_positions(tab, main, params):
     return left if left == right else None
 
 
-def analyze(r, checksum, results=None):
+def analyze(r, checksum, results=None, specialized=None):
     params = tuple(map(kind, r["parameters"]))
     result = kind(r["result"])
     v4 = r.get("schema") in {"zag.air-access.v4", "zag.air-access.v5"}
@@ -190,6 +193,7 @@ def analyze(r, checksum, results=None):
     scalar_result = result[1] in {"int", "bool", "enum", "float"}
     returns = []
     b = Body(r["name"], r["sourceFile"], r["sourceSha256"], checksum, params)
+    b.scalar_sites = specialized or {}
     b.static_extents = r.get("schema") == "zag.air-access.v5"
     tab, main = r["instructions"], r["body"]
     require(isinstance(tab, list) and isinstance(main, list) and main, "missing AIR body")
@@ -617,7 +621,16 @@ def analyze(r, checksum, results=None):
                     ptr if ptr and (ptr.root >= 0 or ready(ptr)) else None
                     for ptr in actual), tuple(count_arg(k) for k in argv),
                     tuple(count_floor(ptr, bounded) for ptr in actual) if bounded else ()))
-                if results and target in results and b.barrier is None:
+                if (b.static_extents and op in DIRECT_CALLS and target is not None and
+                        all(i not in (-1, -2) for i in argv) and any(literal(i) is not None for i in argv)):
+                    b.calls[-1].literals = tuple(map(literal, argv))
+                if pc in b.scalar_sites and b.barrier is None:
+                    # Only this invocation has a checked control path. No
+                    # numerical return value or pointer authority escapes.
+                    values.add(pc)
+                    if b.scalar_sites[pc]["resultKind"] != "void":
+                        b.instantiations[pc] = "specialized"
+                elif results and target in results and b.barrier is None:
                     signature, post = results[target]
                     edge = b.calls[-1]
                     if post in ("scalar", "aggregate"):

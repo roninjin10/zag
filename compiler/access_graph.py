@@ -6,6 +6,7 @@ is intentionally absent here, including when a Zig call targets an export.
 """
 from collections import defaultdict, deque
 
+from . import access_scalar
 from .access_body import READ, WRITE, STORE, UPDATE, merge, region, counted, fixed_span
 from .capture import require
 
@@ -66,9 +67,13 @@ def solve(bodies):
     rejected = {}
     callers = defaultdict(list)
     for i, body in bodies.items():
+        if body.scalar_sites:
+            access_scalar.audit(bodies, body)
         if body.barrier is not None:
             rejected[i] = body.barrier
         for e in body.calls:
+            if e.pc in body.scalar_sites:
+                continue
             if e.target in bodies:
                 callers[e.target].append((i, e))
             else:
@@ -152,6 +157,8 @@ def audit(bodies, active):
     """Recheck the inductive invariant independently of worklist scheduling."""
     for k, required in active.items():
         body = bodies[k]
+        if body.scalar_sites:
+            access_scalar.audit(bodies, body)
         require(body.barrier is None, "unverified local effect in access certificate")
         audit_obligations(bodies, active, body, required, body.local, body.calls)
 
@@ -175,6 +182,8 @@ def audit_obligations(bodies, active, body, required, local, calls, end=None):
     require(all(p in required and m in entails[required[p]] for p, m in local.items()),
             "missing local permission")
     for e in calls:
+        if e.pc in body.scalar_sites:
+            continue
         require(e.target in active, "certificate is not closed under calls")
         callee = bodies[e.target]
         require(len(e.actual) == len(callee.params), "certificate arity mismatch")
@@ -219,11 +228,14 @@ def prefixes(bodies, active):
         calls, previous = [], {}
         for site in b.prefix:
             edge, local, nevents, nbounds = site
-            if edge.target not in active:
-                break
-            extra, why = transfer(b, edge, bodies[edge.target], active[edge.target])
-            if why:
-                break
+            if edge.pc in b.scalar_sites:
+                extra = {}
+            else:
+                if edge.target not in active:
+                    break
+                extra, why = transfer(b, edge, bodies[edge.target], active[edge.target])
+                if why:
+                    break
             required = dict(previous)
             for p, mode in [*local.items(), *extra.items()]:
                 joined = merge(required.get(p), mode)
@@ -239,7 +251,11 @@ def prefixes(bodies, active):
         if calls:
             _, required, local, end, _ = selected[i]
             b.minima = local_minima(b, end)
+            if b.scalar_sites:
+                access_scalar.audit(bodies, b)
             for e in calls:
+                if e.pc in b.scalar_sites:
+                    continue
                 for p, size in bodies[e.target].minima.items():
                     root = e.actual[p].root
                     if fixed_span(b, root):
