@@ -52,7 +52,8 @@ recursively, with unknown pointer, union and packed representations left
 opaque. V4 adds overflow operands, error payload sources, try inputs and
 constant error returns. V5 records the element stride on pointer addition
 and the layout of aggregate result slots. V6 retains immutable scalar array
-storage and operands of division and remainder. V2 through V5 fixtures remain
+storage and operands of division and remainder. V7 adds struct constructor
+types, constant empty views, union tag and error-cast operands. V2 through V6 fixtures remain
 readable. Rebuild the patched compiler for new captures. Mixing projection
 versions in one graph is rejected.
 
@@ -338,6 +339,53 @@ effects. The ABI must provide fresh storage with the declared layout and
 field alignment. A caller can forward the resulting value as a defined
 aggregate. A pointer within it still needs an independent origin and
 permission before use. Padding has no initialization guarantee.
+
+## Follow a struct returned by value into the caller
+
+```sh
+./zag check-access tests/value-example --air tests/value-example/air \
+  --record /tmp/values.json
+```
+
+Rebuild the access compiler below and use the fixture capture command with
+`-fstrip` and fresh caches in [the source directory](../tests/value-example/src)
+to obtain V7. In the example, `cold` constructs an outcome with empty
+bytes and logs. `remaining` stores that result in a fresh local slot and
+lends the slot to `read`. The loan needs a defined representation of
+the result. It supplies no permission to access the logs or bytes.
+
+The checker follows a direct structure constructor of up to 64 fields
+at **every normal return**. Each operand must already be defined or
+have evidence of an empty constant slice for that exact field. The
+exporter records a concrete pointer and element type for each of these
+ordinary, non-sentinel, read-only views. Its length must be zero.
+The compiler supplies field order, types, defined constants and SSA
+identity. The structural checker binds those facts to the return and
+call sites. No field assignment may use an unrelated empty constant.
+
+The checker separately enumerates the normal exits in the instruction
+table under `normalExits` and compares them with the structured walk.
+Each `directReturns` item identifies the return, constructor, type,
+arity, ordinary operands and empty views. A `Direct` proof checks that
+the covered positions form exactly the range of field indices and that
+all reported empty lengths are zero. A missing or repeated field fails
+that equality. The `record` summary participates in the same fixed point
+as scalar and in-place results. A single path with an undefined field in
+`broken` prevents a summary, so `missing` cannot use one. A defined
+result has no implied padding, ownership or pointee-liveness guarantee.
+
+For each covered store of the direct call result, `directStores` records
+the store, producing call, destination root and destination type.
+A `Copy` proof for each pair of type IDs checks their equality and
+transfers any representation invariant indexed by that type. Caller
+permission and local initialization checks still apply separately.
+`directUses` counts checked calls and `directCopies` counts the covered
+stores. In an open function the prefix ends at its last admitted call.
+A store after that call has no prefix proof. Reading from the empty
+view in `noAuthority` remains open. The guarded version in `guardedView`
+also stays open. In `noPointeePermission` the raw pointer field lacks
+a verified origin for the read. The fixture contains three direct
+constructors, six checked calls to them and three covered result stores.
 
 ## Both Guillotine library compilations
 

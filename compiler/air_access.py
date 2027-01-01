@@ -304,6 +304,9 @@ def report(bodies, bound, entries):
         if k in active:
             if b.construction:
                 row["construction"] = b.construction
+            if b.post == "record":
+                row["directReturns"] = b.direct_returns
+                row["normalExits"] = b.direct_exits
             row.update(**spans(b, active[k], b.calls, len(b.events)), requires=active[k], local=b.events, bounds=b.bounds,
                        result=postcondition(b.post),
                        instantiations={pc: postcondition(post) for pc, post in b.instantiations.items()}, transfers=[
@@ -321,6 +324,11 @@ def report(bodies, bound, entries):
                                          [e.pc, p, e.actual[p].root, mode]
                                          for e in edges if e.pc not in b.scalar_sites for p, mode in sorted(active[e.target].items())])
         scope = row if k in active else row.get("prefix")
+        if scope and b.direct_stores:
+            events = {pc for pc, _, _ in scope["local"]}
+            stores = [item for item in b.direct_stores if item[0] in events]
+            if stores:
+                scope["directStores"] = stores
         if scope and (b.static_tables or b.ceilings or b.reduced_indices):
             pcs = {q[0] for q in scope["bounds"]}
             for name, facts in (("staticTables", b.static_tables), ("guardCeilings", b.ceilings),
@@ -354,6 +362,17 @@ def report(bodies, bound, entries):
             "Uncounted many-item pointers with fixed indices require an explicit minimum number of live, "
             "initialized elements starting at the formal. A write needs exclusive storage. Caller requirements "
             "cover all local and transferred demands. These minima are never granted at a foreign entry.")
+    direct = sum(bodies[k].post == "record" for k in active)
+    if direct:
+        result["directResults"] = direct
+        result["directUses"] = sum(post == "record" for row in records.values()
+                                   for post in row.get("prefix", row).get("instantiations", {}).values())
+        result["directCopies"] = sum(len(row.get("prefix", row).get("directStores", [])) for row in records.values())
+        result["directBoundary"] = (
+            "The compiler and structural checker supply struct fields, defined operands, empty constant views "
+            "and all normal returns. The kernel checks complete field coverage, zero lengths and type identity "
+            "for recorded stores. A caller can use the returned representation. Embedded pointers receive "
+            "no access or lifetime permission.")
     fresh = sum(bodies[k].construction is not None for k in active)
     if fresh:
         result["constructedResults"] = fresh
@@ -399,7 +418,7 @@ def verify(opts):
     with tempfile.TemporaryDirectory(prefix="zag-access-") as work:
         theorem = call_closure.verify(Path(work), opts.timeout, call_closure.bindings(data))
     return dict(format="zag/air-access/1", status="conditional", complete=False, scope=header,
-                host=host, population=population, configuration=config, boundary=boundary("constructedResults" in data), induction=theorem, **data)
+                host=host, population=population, configuration=config, boundary=boundary("constructedResults" in data or "directResults" in data), induction=theorem, **data)
 
 
 def run(opts, publish):
@@ -449,6 +468,10 @@ def run(opts, publish):
         if "minimumContracts" in data:
             print(f"Minimum span contracts including prefixes · {data['minimumContracts']}")
             print("  " + data["minimumBoundary"])
+        if "directResults" in data:
+            print(f"Direct struct results · {data['directResults']} callees · {data['directUses']} calls including prefixes · "
+                  f"{data['directCopies']} typed stores")
+            print("  " + data["directBoundary"])
         if "constructedResults" in data:
             print(f"Initialized aggregate results · {data['constructedResults']}")
             print("  " + data["resultBoundary"])

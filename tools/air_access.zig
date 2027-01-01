@@ -154,6 +154,29 @@ fn accessTable(ref: Air.Inst.Ref, zcu: *Zcu) ?[6]u64 {
     return .{ @backingInt(slice.ptr), @backingInt(info.child), count, array.arrayLen(zcu), elem.abiSize(zcu), array.abiSize(zcu) };
 }
 
+// Empty views occur in ordinary aggregate results. Keep the pointer
+// identity for auditing, but never grant access to its storage. A value
+// with an undefined pointer or length cannot use this representation rule.
+fn accessEmpty(ref: Air.Inst.Ref, zcu: *Zcu) ?[3]u64 {
+    const ip = &zcu.intern_pool;
+    const id = ref.toInterned() orelse return null;
+    if (id == .none) return null;
+    const slice = switch (ip.indexToKey(id)) {
+        .slice => |s| s,
+        else => return null,
+    };
+    const ty = Type.fromInterned(slice.ty);
+    const info = ty.ptrInfo(zcu);
+    if (!info.flags.is_const or info.flags.is_volatile or info.flags.is_allowzero or
+        info.flags.address_space != .generic or info.flags.vector_index != .none or
+        info.packed_offset.host_size != 0 or info.packed_offset.bit_offset != 0 or
+        info.flags.alignment.toByteUnits() != null or ty.sentinel(zcu) != null) return null;
+    if (slice.len == .none or ip.indexToKey(slice.len) != .int) return null;
+    const count = Value.fromInterned(slice.len).getUnsignedInt(zcu) orelse return null;
+    if (count != 0 or slice.ptr == .none or ip.indexToKey(slice.ptr) != .ptr) return null;
+    return .{ @backingInt(slice.ptr), @backingInt(info.child), count };
+}
+
 fn writeInstruction(w: *Writer, air: *const Air, index: Air.Inst.Index, visited: bool, zcu: *Zcu) Writer.Error!void {
     if (!visited) return w.writeAll(switch (air.instructions.get(@backingInt(index)).tag) {
         .call, .call_always_tail, .call_never_inline, .call_never_tail => "[\"opaque_call\"]",
@@ -203,6 +226,8 @@ fn writeInstruction(w: *Writer, air: *const Air, index: Air.Inst.Index, visited:
             try accessRef(w, call.callee, zcu);
         },
         .load,
+        .error_cast,
+        .get_union_tag,
         .wrap_optional,
         .unwrap_errunion_payload,
         .unwrap_errunion_err,
@@ -245,6 +270,17 @@ fn writeInstruction(w: *Writer, air: *const Air, index: Air.Inst.Index, visited:
             for (elems, 0..) |elem, i| {
                 if (i != 0) try w.writeByte(',');
                 try accessRef(w, elem, zcu);
+            }
+            try w.writeAll("],");
+            try accessType(w, ty, zcu);
+            try w.writeAll(",[");
+            var comma = false;
+            for (elems, 0..) |elem, i| {
+                if (accessEmpty(elem, zcu)) |view| {
+                    if (comma) try w.writeByte(',');
+                    try w.print("[{d},{d},{d},{d}]", .{ i, view[0], view[1], view[2] });
+                    comma = true;
+                }
             }
             try w.writeByte(']');
         },

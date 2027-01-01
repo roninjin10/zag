@@ -156,6 +156,7 @@ def bindings(data):
     """Independently reconstruct each renaming from the checked graph."""
     graph = data["records"]
     result, spans = {}, {}
+    direct_uses = direct_copies = 0
 
     def cover(want, have):
         require(type(want) is int and type(have) is int and 0 < want <= have < 2**64,
@@ -173,6 +174,19 @@ def bindings(data):
             origin = "Prefix"
         else:
             origin = "Transfer"
+        if "directStores" in body:
+            calls = dict(body["calls"])
+            stored = {(pc, root) for pc, mode, root in body["local"] if mode in ("initialize", "preserving-store")}
+            seen = set()
+            for pc, source, root, ty in body["directStores"]:
+                require((pc, root) in stored and pc not in seen and source in calls and
+                        body["instantiations"].get(source) == "record", "unbound direct result store")
+                direct_copies += 1
+                seen.add(pc)
+                callee = graph[calls[source]]
+                require(callee.get("directReturns") and type(ty) is int and ty >= 0, "missing store source")
+                result_type = callee["directReturns"][0]["type"]
+                spans[f"Copy{result_type}Into{ty}"] = ("copy", result_type, ty)
         minima = body.get("minimumElements", {})
         guards = {(pc, p): (slot, size, test) for pc, p, slot, size, test in body.get("minimumGuards", ())}
         require(len(guards) == len(body.get("minimumGuards", ())), "duplicate minimum guard")
@@ -194,6 +208,9 @@ def bindings(data):
                 continue
             require(body.get("instantiations", {}).get(pc) != "specialized" and "open" not in graph[target],
                     "missing scalar invocation")
+            use = body["instantiations"].get(pc) == "record"
+            require(use == (graph[target].get("result") == "record"), "missing direct result binding")
+            direct_uses += int(use)
             rows = []
             for p, need in sorted(graph[target]["requires"].items()):
                 root, m = transfers.pop((pc, p))
@@ -228,6 +245,9 @@ def bindings(data):
     result.update(spans)
     result.update(scalar_paths(graph, counts))
     result.update(loan_paths(data))
+    require(direct_copies == data.get("directCopies", 0), "missing direct result store")
+    require(direct_uses == data.get("directUses", 0), "wrong direct use count")
+    direct_results = 0
     ceiling_count = reduced_count = 0
     for k in sorted(graph):
         rec = graph[k]
@@ -241,6 +261,29 @@ def bindings(data):
                 # Identical offsets and extents share a universal theorem.
                 label = f"Field{start}Size{size}In{obj['bytes']}"
                 result[label] = ("field", (start, size), obj["bytes"])
+        if rec.get("result") == "record":
+            direct_results += 1
+            returns = rec.get("directReturns", [])
+            require(returns and len({r["at"] for r in returns}) == len(returns) and
+                    len({(r["type"], r["arity"]) for r in returns}) == 1,
+                    "missing or inconsistent direct returns")
+            exits = sorted((r["at"], r["constructor"]) for r in returns)
+            require(tuple(exits) == rec.get("normalExits"), "incomplete normal return coverage")
+            for r in returns:
+                positions = [pos for pos, v in r["operands"] if type(v) is int and v not in {-1, -2}]
+                require(len(positions) == len(r["operands"]), "undefined aggregate operand")
+                sizes = []
+                for pos, pointer, child, count in r["emptyViews"]:
+                    require(all(type(i) is int and 0 <= i < 2**64 for i in (pointer, child, count)),
+                            "invalid empty view")
+                    positions.append(pos)
+                    sizes.append(count)
+                name = f"Direct{k}At{r['at']}From{r['constructor']}Type{r['type']}"
+                require(all(type(r[a]) is int and r[a] >= 0 for a in ("at", "constructor", "type")),
+                        "invalid direct return identity")
+                result[name] = ("direct", (r["arity"], sorted(positions)), sizes)
+        else:
+            require("directReturns" not in rec and "normalExits" not in rec, "unmatched direct result")
         tables = dict(rec.get("staticTables", {}))
         guards = dict(rec.get("guardCeilings", {}))
         ceiling_count += len(guards)
@@ -278,6 +321,7 @@ def bindings(data):
             require(name not in result, "duplicate element proof")
             result[name] = (kind, pos, length) if kind != "guard" else (kind, 0, 0)
         require(not tables and not guards and not reductions, "unmatched table, reduction or upper guard")
+    require(direct_results == data.get("directResults", 0), "missing direct result")
     require(reduced_count == data.get("reducedIndices", 0), "missing index reduction")
     require(ceiling_count == data.get("guardCeilings", 0), "missing upper guard")
     require(sum(name.startswith("Table") for name in result) == data.get("staticTables", 0),
@@ -430,12 +474,22 @@ def statement(rows):
             args = app(*(app(a, "Nat") for a in ("base", "width", "limit", "count")))
             fits = mk("implies", app("LE.le", end("count"), "limit"), app("LE.le", end(pos), "limit"))
             return mk("all", args, mk("implies", app("LE.le", length, "count"), fits))
-        if kind == "leaves":
+        if kind == "copy":
+            pred = mk("implies", "Nat", "Prop")
+            transfer = mk("implies", app("valid", pos), app("valid", length))
+            return mk("both", mk("eq", pos, length), mk("all", app(app("valid", pred)), transfer))
+        if kind in {"leaves", "direct"}:
             def seq(items):
                 out = "List.nil"
                 for item in reversed(items):
                     out = app("List.cons", item, out)
                 return out
+
+            if kind == "direct":
+                count, slots = pos
+                fields = mk("eq", app("List.range", count), seq(slots))
+                views = mk("eq", app("List.replicate", len(length), 0), seq(length))
+                return mk("both", fields, views)
 
             def paths(items):
                 return seq([seq((0, *p)) for p in items])
@@ -551,6 +605,18 @@ def instantiate(groups):
             if kind == "floor":
                 require(all(type(z) is int and 0 < z < 2**64 for z in (x, n)), "invalid count guard")
                 expr.append(f'guardMinimum("{label}",{i},{x},{n})')
+                continue
+            if kind == "copy":
+                require(all(type(z) is int and 0 <= z < 2**64 for z in (x, n)), "invalid copy type")
+                expr.append(f'copyResult("{label}",{i},{x},{n})')
+                continue
+            if kind == "direct":
+                arity, positions = x
+                require(type(arity) is int and 0 < arity <= 64 and len(positions) <= 64 and len(n) <= 64 and
+                        all(type(z) is int and 0 <= z < 2**64 for z in (*positions, *n)), "invalid direct fields")
+                slots = "&.{" + ",".join(map(str, positions)) + "}"
+                views = "&.{" + ",".join(map(str, n)) + "}"
+                expr.append(f'directResult("{label}",{i},{arity},{slots},{views})')
                 continue
             if kind == "leaves":
                 def encode_paths(items):

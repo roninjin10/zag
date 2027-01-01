@@ -561,3 +561,37 @@ pub fn upperAt(comptime label: []const u8, comptime id: usize, comptime strict: 
         d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),
     };
 }
+
+// At a direct struct return, every position needs an operand or a
+// compiler-supplied empty view. Empty views supply zero readable elements.
+// No ownership or liveness flows out of this representation theorem.
+fn naturals(comptime values: []const u64) d.Term {
+    var out = d.term("List.nil");
+    for (0..values.len) |i| {
+        out = d.term(.{ "List.cons", values[values.len - 1 - i], out });
+    }
+    return out;
+}
+
+pub fn directResult(comptime label: []const u8, comptime id: usize, comptime count: u64, comptime slots: []const u64, comptime views: []const u64) [2]d.Decl {
+    const complete = d.eq(.{ "List.range", count }, naturals(slots));
+    const empty = d.eq(.{ "List.replicate", views.len, 0 }, naturals(views));
+    const goal = d.both(complete, empty);
+    const proof = d.exact(.{ "And.intro", "rfl", "rfl" });
+    return .{
+        d.define(label, .{}, "Prop", goal),
+        d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),
+    };
+}
+
+// A direct store must preserve the exact Zig type of a returned value.
+// Any representation invariant indexed by that type then transfers.
+pub fn copyResult(comptime label: []const u8, comptime id: usize, comptime srcType: u64, comptime dstType: u64) [2]d.Decl {
+    const transfer = imp(.{ "valid", srcType }, .{ "valid", dstType });
+    const goal = d.both(d.eq(srcType, dstType), all(.{.{ "valid", pred }}, transfer));
+    const proof = d.seq(.{ d.apply("And.intro"), d.refl, d.intro(.{ "valid", "ok" }), d.exact("ok") });
+    return .{
+        d.define(label, .{}, "Prop", goal),
+        d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),
+    };
+}

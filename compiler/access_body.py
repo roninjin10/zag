@@ -98,6 +98,9 @@ class Body:
     request: dict | None = None
     loan: dict | None = None
     construction: dict | None = None
+    direct_returns: list = field(default_factory=list)
+    direct_exits: tuple = ()
+    direct_stores: list = field(default_factory=list)
     minimum_sites: list = field(default_factory=list)
     minima: dict = field(default_factory=dict)
     static_extents: bool = False
@@ -192,7 +195,8 @@ def parameter_positions(tab, main, params):
 def analyze(r, checksum, results=None, specialized=None):
     params = tuple(map(kind, r["parameters"]))
     result = kind(r["result"])
-    v6 = r.get("schema") == "zag.air-access.v6"
+    v7 = r.get("schema") == "zag.air-access.v7"
+    v6 = v7 or r.get("schema") == "zag.air-access.v6"
     v4 = v6 or r.get("schema") in {"zag.air-access.v4", "zag.air-access.v5"}
     extended = v4 or r.get("schema") == "zag.air-access.v3"
     scalar_result = result[1] in {"int", "bool", "enum", "float"}
@@ -230,6 +234,7 @@ def analyze(r, checksum, results=None, specialized=None):
     words = {(9, "int"), (15, "int")}
     unsigned = set()
     reductions = {}
+    constructors = {}
 
     # Slots are keyed by their allocation and the exact typed subobject
     # path. Initializing a field does not initialize its enclosing struct.
@@ -373,6 +378,8 @@ def analyze(r, checksum, results=None, specialized=None):
             elif op in ("store", "store_safe"):
                 dst, src = node[1:]
                 ptr, val = ref(dst), ref(src)
+                if ptr and b.instantiations.get(src) == "record":
+                    b.direct_stores.append((pc, src, ptr.root, ptr.ty[2]))
                 if ptr and ptr.root < 0 and single(ptr.ty) and not ptr.ty[3] and not ptr.ty[4]:
                     slot = -ptr.root-1
                     whole = (ptr.root, ())
@@ -392,7 +399,10 @@ def analyze(r, checksum, results=None, specialized=None):
             elif op in ("ret", "ret_safe"):
                 src = node[1]
                 ptr = ref(src)
-                if scalar_result and valid(src):
+                if v7 and src in constructors:
+                    b.direct_returns.append(dict(at=pc, constructor=src, **constructors[src]))
+                    returns.append("record")
+                elif scalar_result and valid(src):
                     returns.append("scalar")
                 elif (ptr and ptr.root >= 0 and ptr.ty == result and
                       not any(isinstance(k, tuple) and k[0] in ("slice", "bounded", "span", "fixed") for k in ptr.path)):
@@ -569,6 +579,24 @@ def analyze(r, checksum, results=None, specialized=None):
                     ref(src)
                 if all(valid(src) for src in node[1]):
                     values.add(pc)
+                # Field-specific empty-view evidence is used only at a
+                # direct return of this exact struct. It never upgrades
+                # other opaque constants or establishes an address origin.
+                if v7 and result[1] == "struct" and kind(node[2]) == result and 0 < len(node[1]) <= 64:
+                    empty = {}
+                    for pos, pointer, child, count in node[3]:
+                        require(all(integer(n) and n < 2**64 for n in (pos, pointer, child, count)) and
+                                pos < len(node[1]) and pos not in empty and node[1][pos] == -1 and
+                                count == 0, "invalid empty view")
+                        empty[pos] = (pointer, child, count)
+                    if all(valid(src) or pos in empty for pos, src in enumerate(node[1])):
+                        constructors[pc] = dict(type=result[0], arity=len(node[1]),
+                            operands=[(i, v) for i, v in enumerate(node[1]) if i not in empty],
+                            emptyViews=[(i, *val) for i, val in sorted(empty.items())])
+            elif v7 and op in {"error_cast", "get_union_tag"}:
+                ref(node[1])
+                if valid(node[1]):
+                    values.add(pc)
             elif extended and op == "union_init":
                 ref(node[1])
                 require(integer(node[2]), "invalid union field")
@@ -680,7 +708,7 @@ def analyze(r, checksum, results=None, specialized=None):
                 elif results and target in results and b.barrier is None:
                     signature, post = results[target]
                     edge = b.calls[-1]
-                    if post in ("scalar", "aggregate"):
+                    if post in ("scalar", "aggregate", "record"):
                         # A constructed result supplies a defined representation,
                         # never the right to dereference an embedded pointer.
                         values.add(pc)
@@ -762,6 +790,13 @@ def analyze(r, checksum, results=None, specialized=None):
     require(len(seen) == sum(v is not None and v != ["opaque_call"] for v in tab), "incomplete AIR traversal")
     if b.barrier is None and returns and returns[0] and all(v == returns[0] for v in returns):
         b.post = returns[0]
+        if b.post == "record":
+            # Enumerate the raw table independently of the structured
+            # traversal so a return can never disappear from a summary.
+            b.direct_exits = tuple((pc, n[1]) for pc, n in enumerate(tab)
+                                   if n and n[0] in ("ret", "ret_safe", "ret_load"))
+            require(b.direct_exits == tuple(sorted((r["at"], r["constructor"]) for r in b.direct_returns)),
+                    "missing direct return")
     b.calls.sort(key=lambda e: e.pc)
     b.instructions = len(seen)
     return b

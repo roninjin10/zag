@@ -41,7 +41,7 @@ def layouts(node, origin, path, cells):
 
 def recognize(record, body):
     """Only refine a body rejected at its first hidden return slot."""
-    if (record.get("schema") not in {"zag.air-access.v5", "zag.air-access.v6"} or body.calls or not body.barrier or
+    if (record.get("schema") not in {"zag.air-access.v5", "zag.air-access.v6", "zag.air-access.v7"} or body.calls or not body.barrier or
             body.barrier[1] != "ret_ptr" or record["result"][1] != "struct"):
         return
     tab, main = record["instructions"], record["body"]
