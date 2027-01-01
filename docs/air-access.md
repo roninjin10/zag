@@ -464,6 +464,44 @@ checker supplies the store, exclusive freshness, order, lexical lifetime
 and later uses. A successful output call gives no permission to read
 through pointers contained in the result.
 
+## Prove a complete array fill by induction
+
+```sh
+./zag check-access tests/fill-example --air tests/fill-example/air \
+  --record /tmp/fills.json
+```
+
+The [fixture](../tests/fill-example/src/root.zig) returns arrays of bytes
+or words in a struct. The caller stores the returned struct and reads an
+element. Three constructors and their three callers pass the conditional
+checks. The short fill, the loop with a skipped element and both callers
+stay open. Use the V7 compiler and the fixture capture command above with
+`-fstrip` and fresh caches to regenerate the records.
+
+The [structural checker](../compiler/access_fill.py) matches a fresh,
+uninitialized array and a separate zero-initialized `usize` counter.
+The loop runs while the counter is strictly below the array length.
+The successful arm stores exactly once at that index before incrementing
+the counter by one. The other arm exits to the whole-array load.
+The returned struct has one runtime field containing that exact array.
+The body can contain up to 256 projected instructions. The scalar
+expression can branch inside the computation of the stored value. A
+branch out of the expression, a call, another memory effect or a missing
+operand prevents this proof.
+
+Each `arrayFill` entry links the array, counter, loop, comparison, store,
+increment, exit, load and result copy. The `Fill` theorem proves by
+induction that after any number of completed iterations up to the bound,
+every earlier element is initialized. The base case requires no readable
+element. The step assumes the current element becomes initialized and
+earlier elements keep their state. The checker supplies those premises
+from the isolated store. The theorem checks the bound equals the element
+count and the element count times the stride equals the field size.
+Separate element, field and result claims check indexing and the final
+copy. Defined scalar evaluation, the compiler's unsigned integer layout
+and the exact correspondence between AIR and the loop steps remain
+premises. This rule covers neither arbitrary loop bodies nor padding.
+
 ## Both Guillotine library compilations
 
 Use a clean [Guillotine checkout](https://github.com/evmts/guillotine/tree/2cf86f4ffcdb82a450870753c1ccde5cf079e673)

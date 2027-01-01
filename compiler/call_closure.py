@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+from .access_fill import WIDTH as FILL_WIDTH
 from .capture import require
 from .comptime import plan_section
 from .project import LIB
@@ -344,7 +345,7 @@ def bindings(data):
     result.update(choice_paths(data))
     require(direct_copies == data.get("directCopies", 0), "missing direct result store")
     require(direct_uses == data.get("directUses", 0), "wrong direct use count")
-    direct_results = 0
+    direct_results = fills = 0
     ceiling_count = reduced_count = 0
     for k in sorted(graph):
         rec = graph[k]
@@ -358,6 +359,30 @@ def bindings(data):
                 # Identical offsets and extents share a universal theorem.
                 label = f"Field{start}Size{size}In{obj['bytes']}"
                 result[label] = ("field", (start, size), obj["bytes"])
+        initialized = sum(op == "initialize-element" for _, op, _ in rec.get("local", ()))
+        require(initialized == int("arrayFill" in rec), "array fill missing or spurious")
+        if "arrayFill" in rec:
+            f = rec["arrayFill"]
+            fills += 1
+            arr, counter = -f["array"]-1, -f["counter"]-1
+            obj = rec.get("construction")
+            require(obj and rec.get("result") == "aggregate" and not rec["calls"] and not rec["requires"] and
+                    arr != counter and rec["freshSlots"] == {arr: (f["array"], f["declaration"], f["arrayPointer"])} and
+                    FILL_WIDTH.get(f["elementType"]) == f["stride"] and
+                    rec.get("guardCeilings") == {f["element"]: (f["index"], f["bound"]-1,
+                                                               f["comparison"], True, f["bound"])} and
+                    obj["leaves"] == [(0,)] and len(obj["stores"]) == 1 and
+                    obj["stores"][0] == [f["finish"], f["offset"], f["bytes"], (0,)],
+                    "unbound array fill")
+            require(rec["local"] == [(f["declaration"], "declare", arr), (f["zero"], "initialize", counter),
+                                     (f["index"], "read", counter), (f["store"], "initialize-element", arr),
+                                     (f["advance"], "initialize", counter), (f["load"], "read", arr),
+                                     (f["finish"], "initialize-result", -obj["slot"]-1),
+                                     (obj["load"], "read-result", -obj["slot"]-1)] and
+                    rec["bounds"] == [(f["element"], "bounded", f["bound"]-1, f["length"])],
+                    "array fill event mismatch")
+            label = f"Fill{k}Loop{f['loop']}Write{f['store']}Read{f['load']}"
+            result[label] = ("fill", (f["bound"], f["length"], f["stride"]), f["bytes"])
         if rec.get("result") == "record":
             direct_results += 1
             returns = rec.get("directReturns", [])
@@ -418,6 +443,7 @@ def bindings(data):
             require(name not in result, "duplicate element proof")
             result[name] = (kind, pos, length) if kind != "guard" else (kind, 0, 0)
         require(not tables and not guards and not reductions, "unmatched table, reduction or upper guard")
+    require(fills == data.get("arrayFills", 0), "missing array fill")
     require(direct_results == data.get("directResults", 0), "missing direct result")
     require(reduced_count == data.get("reducedIndices", 0), "missing index reduction")
     require(ceiling_count == data.get("guardCeilings", 0), "missing upper guard")
@@ -495,6 +521,19 @@ def statement(rows):
 
     if isinstance(rows, tuple):
         kind, pos, length = rows
+        if kind == "fill":
+            limit, count, stride = pos
+            i, j = app(app("i", "Nat")), app(app("j", "Nat"))
+            nxt = app("Nat.succ", "i")
+            before = app("LT.lt", "j", "i")
+            live = app("ready", "i", "j")
+            keep = mk("all", j, mk("implies", before, mk("implies", live, app("ready", nxt, "j"))))
+            step = mk("all", i, mk("implies", app("LT.lt", "i", limit), mk("both", app("ready", nxt, "i"), keep)))
+            inv = mk("all", i, mk("implies", app("LE.le", "i", count), mk("all", j, mk("implies", before, live))))
+            rel = mk("implies", "Nat", mk("implies", "Nat", "Prop"))
+            induction = mk("all", app(app("ready", rel)), mk("implies", step, inv))
+            size = mk("eq", app("Nat.mul", count, stride), length)
+            return mk("both", mk("eq", limit, count), mk("both", size, induction))
         if kind == "output":
             slot, actual = pos
             current = app("ready", "i")
@@ -684,6 +723,11 @@ def instantiate(groups):
     for i, (label, rows) in enumerate(groups.items(), start=len(CLAIMS)):
         if isinstance(rows, tuple):
             kind, x, n = rows
+            if kind == "fill":
+                require(len(x) == 3 and all(type(v) is int and 0 < v < 2**64 for v in (*x, n)),
+                        "invalid array fill")
+                expr.append(f'fullArray("{label}",{i},{x[0]},{x[1]},{x[2]},{n})')
+                continue
             if kind == "output":
                 require(len(x) == len(n) == 2 and all(type(v) is int and 0 <= v < 2**64 for v in (*x, *n)),
                         "invalid private output")

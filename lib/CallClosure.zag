@@ -657,3 +657,44 @@ pub fn wholeOutput(comptime label: []const u8, comptime id: usize, comptime slot
         d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),
     };
 }
+
+// At every loop head, all earlier elements are initialized. No premise
+// grants even the first element at entry. At the exit the loop bound is
+// exactly the array length and the entire logical array can be copied.
+pub fn fullArray(comptime label: []const u8, comptime id: usize, comptime limit: u64, comptime length: u64, comptime stride: u64, comptime width: u64) [2]d.Decl {
+    const j = .{.{ "j", "Nat" }};
+    const before = .{ "LT.lt", "j", "i" };
+    const live = .{ "ready", "i", "j" };
+    const keep = all(j, imp(before, imp(live, .{ "ready", next, "j" })));
+    const mark = .{ "ready", next, "i" };
+    const step = all(.{index}, imp(.{ "LT.lt", "i", limit }, d.both(mark, keep)));
+    const invariant = all(.{index}, imp(.{ "LE.le", "i", length }, all(j, imp(before, live))));
+    const induction = all(.{.{ "ready", relation }}, imp(step, invariant));
+    const goal = d.both(d.eq(limit, length), d.both(d.eq(.{ "Nat.mul", length, stride }, width), induction));
+    const proof = d.seq(.{
+        d.unfold(label),
+        d.apply("And.intro"),
+        d.refl,
+        d.apply("And.intro"),
+        d.refl,
+        d.intro(.{ "ready", "step", "i" }),
+        d.induction("i", .{}),
+        d.branch(.{"zero"}, d.seq(.{ d.intro(.{ "bound", "j", "before" }), d.arithmetic })),
+        d.branch(.{ "succ", "i", "ih" }, d.seq(.{
+            d.intro(.{ "bound", "j", "before" }),
+            d.obtain("now", .{ "step", "i", "bound" }),
+            d.byCases("last", d.eq("j", "i"), d.seq(.{
+                d.simp(.{"last"}, null),
+                d.exact("now.1"),
+            }), d.seq(.{
+                d.lemma("earlier", d.claim(.{ "LT.lt", "j", "i" }, d.arithmetic)),
+                d.obtain("prev", .{ "ih", d.by(d.arithmetic), "j", "earlier" }),
+                d.exact(.{ "now.2", "j", "earlier", "prev" }),
+            })),
+        })),
+    });
+    return .{
+        d.define(label, .{}, "Prop", goal),
+        d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),
+    };
+}

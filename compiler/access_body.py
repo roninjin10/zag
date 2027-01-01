@@ -108,6 +108,7 @@ class Body:
     direct_stores: list = field(default_factory=list)
     fresh: dict = field(default_factory=dict)
     writer: tuple | None = None
+    fill: dict | None = None
     minimum_sites: list = field(default_factory=list)
     minima: dict = field(default_factory=dict)
     static_extents: bool = False

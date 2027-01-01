@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import zlib
 
-from . import access_capture, access_loan, access_request, access_result, access_scalar, air_host, call_closure
+from . import access_capture, access_fill, access_loan, access_request, access_result, access_scalar, air_host, call_closure
 from .access_body import analyze, READ, WRITE, STORE, Origin, counted
 from .access_graph import solve, reachable, prefixes
 from .air_graph import _object
@@ -124,6 +124,7 @@ def read_graph(project, path):
             body.request = access_request.recognize(r)
             body.loan = access_loan.recognize(r)
             access_result.recognize(r, body)
+            access_fill.recognize(r, body)
             if body.calls and (body.prefix or body.barrier is None):
                 saved[key] = zlib.compress(raw, 1)
         except (ValueError, IndexError, KeyError, TypeError, AttributeError, RecursionError) as e:
@@ -305,6 +306,8 @@ def report(bodies, bound, entries):
                 label = arithmetic.setdefault(key, f"ScalarPath{len(arithmetic)}")
                 row["scalarInvocations"][pc] = dict(trace, claim=label)
         if k in active:
+            if b.fill:
+                row["arrayFill"] = b.fill
             if b.construction:
                 row["construction"] = b.construction
             if b.post == "tagged":
@@ -367,6 +370,13 @@ def report(bodies, bound, entries):
                 outputs += 1
     result = dict(counts=metrics, entries=roots, barriers=dict(Counter(reason for _, reason in stopped.values())),
                   conditionalBodies=sorted(active), records=records)
+    fills = sum(bodies[k].fill is not None for k in active)
+    if fills:
+        result["arrayFills"] = fills
+        result["fillBoundary"] = (
+            "The structural checker binds a zero-based loop, one unconditional store per step, no skipped "
+            "elements and a full-array result copy. The kernel proves initialization by induction, bounds "
+            "and the byte extent. Scalar arithmetic within each stored expression remains a premise.")
     if declarations:
         result["freshDeclarations"] = declarations
         result["outputCalls"] = outputs
@@ -516,6 +526,9 @@ def run(opts, publish):
         if "minimumContracts" in data:
             print(f"Minimum span contracts including prefixes · {data['minimumContracts']}")
             print("  " + data["minimumBoundary"])
+        if "arrayFills" in data:
+            print(f"Private arrays fully initialized by loops · {data['arrayFills']}")
+            print("  " + data["fillBoundary"])
         if "outputBoundary" in data:
             print(f"Fresh declarations including prefixes · {data['freshDeclarations']} · "
                   f"whole-object output calls {data['outputCalls']}")
