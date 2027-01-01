@@ -45,6 +45,11 @@ It also checks [caller requirements](docs/caller-regions.md) at selected real ca
 Open `regions.html` offline to search by function, inspect Zig source lines
 and compare each path with the proof goals. Coverage is partial. Add `--require-complete` to reject it in CI.
 
+Review the [external host requirements](docs/host-abi.md) with
+`./zag check-host "$GUILLOTINE" --policy examples/guillotine/Host.zag --json`.
+The manifest binds permissions, extents and callback obligations to the
+77 C and EVMC exports. It grants no assumptions to internal callers.
+
 For resolved interprocedural checks, [check-air](docs/air.md) compiles
 Guillotine’s nine upstream verification units unchanged. It checks the
 direct caller contracts and loop invariants in [Air.zag](examples/guillotine/Air.zag)

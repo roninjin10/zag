@@ -1,5 +1,9 @@
 # Unreleased
 
+The [host manifest](docs/host-abi.md) makes foreign entry assumptions
+explicit. Run `zag check-host` against Guillotine 2cf86f4 to check the 77
+export declarations. Existing proof receipts remain separate.
+
 The new [caller checks](docs/caller-regions.md) instantiate callee entry
 conditions at real calls, track exit evidence and cover selected dispatch
 and C ABI requirements. `StackPrefixes` proves operand availability and

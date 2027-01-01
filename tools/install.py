@@ -21,6 +21,7 @@ PAYLOAD = ("zag", ".zigversion", "lean-toolchain", "compiler", "lib", "templates
            "docs/air.md", "docs/air-scope.md", "examples/guillotine/Air.zag", "examples/guillotine/Native.zag",
            "examples/guillotine/LICENSE", "examples/guillotine/air-v3.json.gz", "examples/guillotine/evmc-air.json.gz",
            "examples/guillotine/evmc-callers.json.gz", "examples/guillotine/Shared.zag",
+           "examples/guillotine/Host.zag", "docs/host-abi.md",
            "examples/guillotine/shared-air.json.gz", "examples/guillotine/shared-callers.json.gz",
            "tools/build-air", "tools/patch.py", "tools/air_focus.py", "tools/guillotine_air.py", "tools/guillotine_modules.zig",
            "docs/accum-regions.md", "docs/entry-regions.md", "docs/operand-regions.md",

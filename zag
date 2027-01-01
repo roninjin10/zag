@@ -358,6 +358,11 @@ def main():
         epilog="Start with 'zag doctor' and 'zag init counter'. Run 'zag COMMAND --help' for details.")
     parser.add_argument("--version", action="store_true", help="show revision and toolchain pins")
     sub = parser.add_subparsers(dest="command", required=True)
+    host = sub.add_parser("check-host", help="validate external host assumptions against Guillotine declarations")
+    host.add_argument("checkout", type=Path)
+    host.add_argument("--policy", type=Path, required=True)
+    host.add_argument("--json", action="store_true")
+    host.add_argument("--timeout", type=float, default=180)
     native = sub.add_parser("check-native", help="check supplied production AIR with Zag contracts")
     native.add_argument("source", type=Path, help="root relative to the sourceFile paths in the capture")
     native.add_argument("--policy", type=Path, required=True, help="Zag comptime native policy")
@@ -439,6 +444,17 @@ def main():
             p.add_argument("--against", type=Path, help="require a matching receipt and recheck")
             p.add_argument("--timeout", type=float, default=90, help="seconds per proof phase")
     opts = parser.parse_args()
+    if opts.command == "check-host":
+        from compiler import air_host
+        result = air_host.verify(opts.checkout.resolve(strict=True), opts.policy.read_bytes(), opts.timeout)
+        if opts.json:
+            print(json.dumps(result, sort_keys=True))
+        else:
+            print(f"External assumptions · {len(result['entries'])} declarations · {result['revision']}")
+            for condition in result["requires"]:
+                print("  " + condition)
+            print("Use --json for per-entry premises. Internal calls still require proofs.")
+        return 0
     if opts.command == "check-native":
         from compiler import air_native
         return air_native.run(opts, publish)
@@ -556,7 +572,7 @@ def main():
 
 
 def fail(message, status="failed"):
-    if "--json" in sys.argv and len(sys.argv) > 1 and sys.argv[1] in ("build", "check", "check-regions", "check-air", "check-native"):
+    if "--json" in sys.argv and len(sys.argv) > 1 and sys.argv[1] in ("build", "check", "check-regions", "check-air", "check-native", "check-host"):
         print(json.dumps({"status": status, "error": str(message)}))
     else:
         print(f"zag: {message}", file=sys.stderr)

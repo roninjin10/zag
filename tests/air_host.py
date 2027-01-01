@@ -1,0 +1,141 @@
+"""Regression and rejection checks for the pinned external ABI manifest."""
+from collections import Counter
+from copy import deepcopy
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from compiler import air_host as host
+from compiler.air import digest
+from compiler.air_check import encoded
+from compiler.capture import Unsupported
+
+POLICY = ROOT / "examples/guillotine/Host.zag"
+
+
+class Host(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.files = host._sources(PROJECT)
+        cls.policy = POLICY.read_bytes()
+        cls.data = host.verify(PROJECT, cls.policy, 90)
+
+    def setUp(self):
+        self.units = {key: deepcopy(self.data[key]) for key in ("revision", "requires", "entries")}
+        self.entries = self.units["entries"]
+        self.by_name = {e["name"]: e for e in self.entries}
+
+    def test_only_explicit_host_assumptions(self):
+        self.assertEqual(self.data["status"], "explicit assumptions only")
+        self.assertIs(self.data["proof"], False)
+        self.assertIs(self.data["complete"], False)
+        self.assertEqual(self.data["policy"], digest(self.policy))
+        self.assertEqual(self.data["manifest"], digest(encoded(self.units)))
+        self.assertEqual(self.data["revision"], "2cf86f4ffcdb82a450870753c1ccde5cf079e673")
+        self.assertEqual(self.data["zig"], "0.17.1")
+        self.assertEqual(len(self.files), 9)
+        self.assertEqual(self.data["sources"], {k: digest(v) for k, v in self.files.items()})
+        self.assertEqual(len(self.by_name), 77)
+        self.assertEqual(Counter(e["file"] for e in self.entries), {
+            "src/evm_c_api.zig": 67, "src/evm_c_api_chains.zig": 7, "src/evmc_c_api.zig": 3,
+        })
+        modes = Counter(mode for e in self.entries if e["pointers"] for mode, _ in e["pointers"].values())
+        self.assertEqual(modes, dict(read=74, write=17, borrow=42, callback=23, release=31))
+
+    def test_closed_schema_and_entry_set(self):
+        for change, reason in [
+            (lambda u: u.update(revision="main"), "revision"),
+            (lambda u: u.update(proof=True), "revision"),
+            (lambda u: u["entries"].pop(), "missing host"),
+            (lambda u: u["entries"].append(u["entries"][0]), "duplicate host"),
+            (lambda u: u["entries"][0].update(name="other"), "unknown"),
+            (lambda u: u["entries"][0].pop("requires"), "fields"),
+            (lambda u: u["entries"][0].update(internal=True), "fields"),
+            (lambda u: u["entries"][0].update(file="src/evmc_c_api.zig"), "signature"),
+            (lambda u: u["entries"][0].update(signature="exportfnguillotine_init()u8"), "signature"),
+            (lambda u: u.update(requires=[]), "requirements"),
+            (lambda u: u["requires"].append(u["requires"][0]), "duplicate"),
+            (lambda u: u["entries"][0].update(requires=[" "]), "requirements"),
+            (lambda u: u["entries"][0].update(requires=["Always valid."]), "pinned manifest"),
+            (lambda u: u["requires"].pop(), "pinned manifest"),
+        ]:
+            with self.subTest(reason=reason):
+                units = deepcopy(self.units)
+                change(units)
+                with self.assertRaisesRegex(Unsupported, reason):
+                    host._validate(units, self.files)
+
+    def test_permissions_and_extents(self):
+        for symbol, path, replacement in [
+            ("guillotine_set_storage", "key", ["write", "1"]),
+            ("guillotine_get_storage", "value_out", ["read", "1"]),
+            ("guillotine_evm_destroy", "handle", ["borrow", "1"]),
+            ("guillotine_evm_create_with_host_v2", "vtable.has_storage", None),
+            ("guillotine_evmc_execute_with_code_hash", "host.call", ["callback", "0"]),
+            ("guillotine_execute_block_parallel", "txs[].params.input", ["read", "tx_count"]),
+            ("guillotine_free_state_dump", "dump.accounts[].storage_keys", ["release", "1"]),
+            ("guillotine_free_result", "result.error_message", ["release", "result.output_len"]),
+            ("evm_bytecode_free_analysis", "analysis", ["release", "1"]),
+            ("evm_bytecode_pretty_print", "buffer", ["write", "data_len"]),
+            ("evm_bytecode_pretty_print", "data", ["any", "data_len"]),
+            ("evm_bytecode_pretty_print", "buffer_len", ["borrow", "1"]),
+        ]:
+            with self.subTest(symbol=symbol, path=path):
+                entry = self.by_name[symbol]
+                original = entry["pointers"]
+                entry["pointers"] = original.copy()
+                if replacement is None:
+                    del entry["pointers"][path]
+                else:
+                    entry["pointers"][path] = replacement
+                with self.assertRaisesRegex(Unsupported, "permissions or extents"):
+                    host._validate(self.units, self.files)
+                entry["pointers"] = original
+
+    def test_read_source_declarations_independently(self):
+        for name, before, after, reason in [
+            ("evm_c_api.zig", b"guillotine_init() void", b"guillotine_init() u8", "signature"),
+            ("evmc_types.zig", b"get_storage: *const fn", b"other: *const fn", "permissions"),
+            ("evm_c_api_block.zig", b"access_list_len: usize", b"access_list_len: bool", "element count"),
+        ]:
+            with self.subTest(name=name), self.assertRaisesRegex(Unsupported, reason):
+                host._validate(self.units, {**self.files, name: self.files[name].replace(before, after)})
+
+    def test_all_source_pins_and_checkout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp).resolve()
+            for name, raw in self.files.items():
+                path = project / "src" / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(raw)
+            self.assertEqual(host._sources(project), self.files)
+            with self.assertRaisesRegex(Unsupported, "checkout"):
+                host.verify(project, self.policy, 90)
+            for name, raw in self.files.items():
+                path = project / "src" / name
+                path.write_bytes(raw + b"\n")
+                with self.subTest(name=name), self.assertRaisesRegex(Unsupported, "source mismatch"):
+                    host._sources(project)
+                path.write_bytes(raw)
+            path.unlink()
+            path.symlink_to(PROJECT / "src" / name)
+            with self.assertRaisesRegex(Unsupported, "ordinary host source"):
+                host._sources(project)
+
+    def test_compiled_policy_must_match(self):
+        changed = self.policy.replace(b"Use the pinned LP64 C layouts", b"Assume all layouts")
+        self.assertNotEqual(changed, self.policy)
+        with self.assertRaisesRegex(Unsupported, "pinned manifest"):
+            host.verify(PROJECT, changed, 90)
+        with self.assertRaisesRegex(Unsupported, "compilation failed"):
+            host.verify(PROJECT, b'pub const units = .{ .entries = .{}, .entries = .{} };', 90)
+        with self.assertRaisesRegex(Unsupported, "expected Zig"):
+            host._compile(self.policy, b"", "wrong-version", 90)
+
+
+if __name__ == "__main__":
+    PROJECT = Path(sys.argv.pop(1)).resolve(strict=True)
+    unittest.main()

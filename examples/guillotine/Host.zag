@@ -1,0 +1,359 @@
+//! Foreign callers of evmts/guillotine. Each entry carries its exact Zig declaration,
+//! a map of pointer paths to (operation, element count), and caller requirements.
+//! Only the foreign side may supply these premises. See docs/host-abi.md.
+const Str = []const u8;
+const Api = enum { evm, chains, evmc };
+
+fn Entry(comptime Pointers: type, comptime Requirements: type) type {
+    return struct {
+        file: Str,
+        name: Str,
+        signature: Str,
+        pointers: Pointers,
+        requires: Requirements,
+    };
+}
+
+fn entry(comptime api: Api, comptime decl: Str, comptime pointers: anytype, comptime requirements: anytype) Entry(@TypeOf(pointers), @TypeOf(requirements)) {
+    const name = for (decl, 0..) |ch, i| {
+        if (ch == '(') break decl[0..i];
+    } else @compileError("expected a function declaration");
+    var signature: Str = if (api == .evmc) "pubexportfn" else "exportfn";
+    var start: usize = 0;
+    for (decl, 0..) |ch, i| {
+        if (ch == ' ') {
+            signature = signature ++ decl[start..i];
+            start = i + 1;
+        }
+    }
+    return .{
+        .file = switch (api) {
+            .evm => "src/evm_c_api.zig",
+            .chains => "src/evm_c_api_chains.zig",
+            .evmc => "src/evmc_c_api.zig",
+        },
+        .name = name,
+        .signature = signature ++ decl[start..],
+        .pointers = pointers,
+        .requires = requirements,
+    };
+}
+
+const read = .{ "read", "1" };
+const write = .{ "write", "1" };
+const borrow = .{ "borrow", "1" };
+const release = .{ "release", "1" };
+const callback = .{ "callback", "1" };
+
+const common = .{
+    "Use the pinned LP64 C layouts, natural alignment, calling conventions and field widths. Supply initialized scalar inputs, including valid bool, enum and pointer representations.",
+    "Apply each path only under a present parent. Repeat [] for every element of its parent array. Extents count complete pointed-to elements, including inline arrays.",
+    "Each nonempty data span needs a non-null aligned base in one live allocation. The byte extent fits usize and base plus extent is at most 2^64. Empty spans need no storage.",
+    "A nullable single pointer may be absent unless required by its entry. Null carries no storage or ownership. Positive array counts require present pointers.",
+    "Read spans have all input fields initialized. Keep their contents and addresses stable through return, including worker and callback use.",
+    "Write spans are exclusively writable through return, disjoint from all other active spans. Initialize any named input fields first. Read only initialized output on success.",
+    "Borrow the exact live receiver or context from its named origin. Keep it available for its stated lifetime. Never dereference, fabricate or mix opaque token types.",
+    "For release, surrender the original object or base and exact extent once, after all users finish. Preserve all returned descriptors and nested fields until then. Never free a child separately or reuse released storage.",
+    "Call only present callback pointers with their declared C types. Keep callback code loaded, synchronize host state, respect argument extents and return normally without unwinding across the ABI.",
+    "Keep the issuing library loaded through every call, borrowed result and release. Do not invalidate, race or mutate active loans, including from other threads or callbacks.",
+};
+
+const create = .{
+    "Call guillotine_init before creating an EVM. Supply block_info. Retire any returned token once with guillotine_evm_destroy, its tracing alias or guillotine_cleanup.",
+};
+const optionsInput = "If options is present, supply an initialized ExecutionOptionsFFI with struct_size equal to the actual record size, at least 24 bytes.";
+const evm = .{
+    "Use a live EvmHandle from a guillotine_evm_create variant in this library. End host access before retirement. Keep any registered callbacks and context available through the last call.",
+};
+const retire = .{
+    "For a present token, relinquish the live EvmHandle once. Start no further uses. Keep registered callbacks and context alive until retirement and all outstanding calls finish.",
+};
+const hostCallbacks = create ++ .{
+    "Supply vtable for the constructor call. Keep each installed function and user_ctx valid through token retirement and the last outstanding call. Null user_ctx requires context-free callbacks.",
+    "Use the GuillotineHostVTable signatures. The three base callbacks are optional. Do not reenter the same EVM or retain callback arguments. Read only the 20-byte address and any supplied 32-byte key.",
+    "On true, get_account initializes the complete GuillotineHostAccount and get_storage initializes 32 big-endian bytes, zero for an absent slot. Report I/O failure with false.",
+    "On a null buffer or zero capacity, get_code returns the byte count without writing. Otherwise initialize only the reported prefix within capacity. For a full copy return exactly the queried size with the same bytes. Code lengths fit u32.",
+};
+const bytecode = .{
+    "Borrow a live BytecodeHandle returned by evm_bytecode_create in this library. Finish all uses before evm_bytecode_destroy.",
+};
+const data = .{ "read", "data_len" };
+const buffer = .{ "write", "buffer_len" };
+const pretty = .{
+    "Keep data stable and separate from the entire output buffer. Count capacity in bytes including any terminator. A zero-capacity query supplies no output storage.",
+};
+const borrowedString = .{
+    "Use the returned NUL-terminated string read-only while the library stays loaded. Never free it.",
+};
+const setCode = evm ++ .{
+    "Supply address. code_len counts bytes and fits u32. No suffix or sentinel is promised by the caller.",
+};
+const paramsInput = .{ "read", "params.input_len" };
+const execution = evm ++ .{
+    "Supply params with its input byte count and any corresponding initialized bytes. Preserve the record and input through return.",
+    "For any non-null EvmResult, keep the record and its nested views together and give it back once to guillotine_free_result.",
+};
+const dump = evm ++ .{
+    "Give any returned StateDumpFFI back once to guillotine_free_state_dump after all account, code and storage views expire.",
+};
+
+// The factories publish additional callable methods. Attach their host-side
+// requirements to both factories and share the execution clauses with the export.
+const evmcExecution = .{
+    "Use the original live EvmcVm pointer from either Guillotine EVMC factory in this library. Never copy the receiver, replace its fields or destroy it during use.",
+    "Supply an initialized EVMC v12 message. Keep code[0..code_size], msg.input_data[0..msg.input_size] and msg.code[0..msg.code_size] readable and stable through return, with null allowed for empty spans. code_size fits u32. No padding is required.",
+    "For stateless execution omit host. Otherwise keep the initialized EvmcHostInterface, all 16 C functions and the matching ctx live throughout execution. A null ctx requires context-free callbacks.",
+    "Use the EVMC v12 signatures in src/evmc_types.zig. Do not retain borrowed arguments or reenter the same VM. Return initialized values of the exact declared types, including bool, storage status and access status.",
+    "Read only supplied addresses, words, message fields and their declared ranges. For emit_log read at most the given byte and topic counts. Never write through const arguments.",
+    "Return consistent code sizes, hashes and bytes. Code sizes fit u32. copy_code writes only the requested portion at the given code offset, initializes the reported byte prefix and returns at most the destination capacity.",
+    "get_tx_context supplies live, initialized arrays of blob_hashes_count and initcodes_count EvmcBytes32 elements for the duration of execution, with null allowed for empty arrays.",
+    "For host.call return an initialized EvmcResult with valid status and gas, and output_size readable bytes. Keep these live until its release callback or through execution if release is absent. Any release callback accepts the unmodified result once and releases only its own storage.",
+    "For the VM result, read at most output_size bytes. After all reads call its release function exactly once if present with an unchanged result. Never free the buffer separately.",
+};
+const factory = evmcExecution ++ .{
+    "On a non-null return keep name and version read-only. Pass the same live pointer to execute, get_capabilities, set_option and destroy. Call destroy exactly once after all uses finish.",
+    "For execute supply non-null vm and msg. For set_option check the method is present and supply a non-null name and optional value, each readable through an in-bounds NUL for the call.",
+};
+
+pub const units = blk: {
+    @setEvalBranchQuota(200000);
+    break :blk .{
+        .revision = "2cf86f4ffcdb82a450870753c1ccde5cf079e673",
+        .requires = common,
+        .entries = .{
+            // C library and EVM lifecycle.
+            entry(.evm, "guillotine_init() void", .{}, .{
+                "Initialize this library before the first EVM creation and again after cleanup.",
+            }),
+            entry(.evm, "guillotine_cleanup() void", .{}, .{
+                "Retire all remaining EvmHandle tokens. Stop new uses of those tokens and keep their callback code and contexts alive until outstanding calls finish.",
+            }),
+            entry(.evm, "guillotine_evm_create_with_config(block_info: ?*const BlockInfoFFI, config: u8) ?*EvmHandle",
+                .{ .block_info = read }, create),
+            entry(.evm, "guillotine_evm_create(block_info: ?*const BlockInfoFFI) ?*EvmHandle",
+                .{ .block_info = read }, create),
+            entry(.evm, "guillotine_evm_create_mainnet(block_info: ?*const BlockInfoFFI) ?*EvmHandle",
+                .{ .block_info = read }, create),
+            entry(.evm, "guillotine_evm_create_tracing(block_info: ?*const BlockInfoFFI) ?*EvmHandle",
+                .{ .block_info = read }, create),
+            entry(.evm, "guillotine_evm_create_test(block_info: ?*const BlockInfoFFI) ?*EvmHandle",
+                .{ .block_info = read }, create),
+            entry(.evm, "guillotine_evm_create_call_tracer(block_info: ?*const BlockInfoFFI) ?*EvmHandle",
+                .{ .block_info = read }, create),
+            entry(.evm, "guillotine_evm_create_with_fork(block_info: ?*const BlockInfoFFI, hardfork_id: u8) ?*EvmHandle",
+                .{ .block_info = read }, create),
+            entry(.evm, "guillotine_evm_create_with_host(block_info: ?*const BlockInfoFFI, vtable: ?*const GuillotineHostVTable, user_ctx: ?*anyopaque) ?*EvmHandle", .{
+                .block_info = read, .vtable = read, .user_ctx = borrow,
+                .@"vtable.get_account" = callback, .@"vtable.get_storage" = callback, .@"vtable.get_code" = callback,
+            }, hostCallbacks),
+            entry(.evm, "guillotine_evm_create_with_host_v2(block_info: ?*const BlockInfoFFI, vtable: ?*const GuillotineHostVTableV2, user_ctx: ?*anyopaque) ?*EvmHandle", .{
+                .block_info = read, .vtable = read, .user_ctx = borrow,
+                .@"vtable.base.get_account" = callback, .@"vtable.base.get_storage" = callback,
+                .@"vtable.base.get_code" = callback, .@"vtable.has_storage" = callback,
+            }, hostCallbacks ++ .{
+                "Supply has_storage. Borrow at most count excluded 32-byte keys for that callback. On success initialize the output bool for nonzero storage outside those keys. Return false on I/O failure.",
+            }),
+            entry(.evm, "guillotine_execution_options_default(options: ?*ExecutionOptionsFFI) void",
+                .{ .options = write }, .{"If present reserve a complete 24-byte ExecutionOptionsFFI."}),
+            entry(.evm, "guillotine_jit_supported() bool", .{}, .{"Only the common ABI requirements apply."}),
+            entry(.evm, "guillotine_evm_create_with_options(block_info: ?*const BlockInfoFFI, options: ?*const ExecutionOptionsFFI) ?*EvmHandle",
+                .{ .block_info = read, .options = read }, create ++ .{optionsInput}),
+            entry(.evm, "guillotine_get_execution_options(handle: ?*EvmHandle, options: ?*ExecutionOptionsFFI) bool",
+                .{ .handle = borrow, .options = write }, evm ++ .{
+                    "If present reserve a complete ExecutionOptionsFFI. Initialize options.struct_size to zero or the true record size of at least 24 bytes before entry.",
+                }),
+            entry(.evm, "guillotine_get_jit_stats(handle: ?*EvmHandle, stats: ?*JitStatsFFI) bool",
+                .{ .handle = borrow, .stats = write }, evm),
+
+            // Block context and transaction extensions.
+            entry(.evm, "guillotine_set_block_info(handle: ?*EvmHandle, block_info: ?*const BlockInfoFFI) bool",
+                .{ .handle = borrow, .block_info = read }, evm),
+            entry(.evm, "guillotine_set_gas_price(handle: ?*EvmHandle, gas_price: ?*const [32]u8) bool",
+                .{ .handle = borrow, .gas_price = read }, evm),
+            entry(.evm, "guillotine_set_blob_base_fee(handle: ?*EvmHandle, blob_base_fee: ?*const [32]u8) bool",
+                .{ .handle = borrow, .blob_base_fee = read }, evm),
+            entry(.evm, "guillotine_set_block_hashes(handle: ?*EvmHandle, hashes: ?[*]const [32]u8, count: usize) bool",
+                .{ .handle = borrow, .hashes = .{ "read", "count" } }, evm ++ .{"Supply at most 256 complete 32-byte hashes, newest first."}),
+            entry(.evm, "guillotine_set_block_hash(handle: ?*EvmHandle, block_number: u64, hash: ?*const [32]u8) bool",
+                .{ .handle = borrow, .hash = read }, evm),
+            entry(.evm, "guillotine_set_blob_hashes(handle: ?*EvmHandle, hashes: ?[*]const [32]u8, count: usize) bool",
+                .{ .handle = borrow, .hashes = .{ "read", "count" } }, evm),
+            entry(.evm, "guillotine_set_max_fee_per_blob_gas(handle: ?*EvmHandle, max_fee: ?*const [32]u8) bool",
+                .{ .handle = borrow, .max_fee = read }, evm),
+            entry(.evm, "guillotine_set_access_list(handle: ?*EvmHandle, entries: ?[*]const AccessListEntryFFI, count: usize) bool", .{
+                .handle = borrow, .entries = .{ "read", "count" },
+                .@"entries[].storage_keys" = .{ "read", "entries[].storage_keys_len" },
+            }, evm ++ .{"Each storage_keys_len counts 32-byte big-endian keys for that entry."}),
+            entry(.evm, "guillotine_set_authorization_list(handle: ?*EvmHandle, authorizations: ?[*]const AuthorizationFFI, count: usize) bool",
+                .{ .handle = borrow, .authorizations = .{ "read", "count" } }, evm),
+            entry(.evm, "guillotine_reset_touched(handle: ?*EvmHandle) bool", .{ .handle = borrow }, evm),
+            entry(.evm, "guillotine_set_trace_limits(handle: ?*EvmHandle, max_steps: u64, max_bytes: u64) bool",
+                .{ .handle = borrow }, evm),
+            entry(.evm, "guillotine_evm_destroy(handle: ?*EvmHandle) void", .{ .handle = release }, retire),
+            entry(.evm, "guillotine_evm_destroy_tracing(handle: ?*EvmHandle) void", .{ .handle = release }, retire),
+
+            // Account state. code_out is one pointer slot owned by the host.
+            entry(.evm, "guillotine_set_balance(handle: ?*EvmHandle, address: ?*const [20]u8, balance: ?*const [32]u8) bool",
+                .{ .handle = borrow, .address = read, .balance = read }, evm),
+            entry(.evm, "guillotine_set_balance_tracing(handle: ?*EvmHandle, address: ?*const [20]u8, balance: ?*const [32]u8) bool",
+                .{ .handle = borrow, .address = read, .balance = read }, evm),
+            entry(.evm, "guillotine_set_nonce(handle: ?*EvmHandle, address: ?*const [20]u8, nonce: u64) bool",
+                .{ .handle = borrow, .address = read }, evm),
+            entry(.evm, "guillotine_set_nonce_tracing(handle: ?*EvmHandle, address: ?*const [20]u8, nonce: u64) bool",
+                .{ .handle = borrow, .address = read }, evm),
+            entry(.evm, "guillotine_get_nonce(handle: ?*EvmHandle, address: ?*const [20]u8, nonce_out: ?*u64) bool",
+                .{ .handle = borrow, .address = read, .nonce_out = write }, evm),
+            entry(.evm, "guillotine_set_code(handle: ?*EvmHandle, address: ?*const [20]u8, code: ?[*]const u8, code_len: usize) bool",
+                .{ .handle = borrow, .address = read, .code = .{ "read", "code_len" } }, setCode),
+            entry(.evm, "guillotine_set_code_tracing(handle: ?*EvmHandle, address: ?*const [20]u8, code: ?[*]const u8, code_len: usize) bool",
+                .{ .handle = borrow, .address = read, .code = .{ "read", "code_len" } }, setCode),
+            entry(.evm, "guillotine_get_balance(handle: ?*EvmHandle, address: ?*const [20]u8, balance_out: ?*[32]u8) bool",
+                .{ .handle = borrow, .address = read, .balance_out = write }, evm),
+            entry(.evm, "guillotine_get_code(handle: ?*EvmHandle, address: ?*const [20]u8, code_out: ?*[*]u8, len_out: ?*usize) bool",
+                .{ .handle = borrow, .address = read, .code_out = write, .len_out = write }, evm ++ .{
+                    "Reserve distinct pointer and length slots. On success release a nonempty copy once with guillotine_free_code using that exact pair. Never access or free an empty placeholder.",
+                }),
+            entry(.evm, "guillotine_free_code(code: ?[*]u8, len: usize) void",
+                .{ .code = .{ "release", "len" } }, .{
+                    "For positive len return the unchanged base and byte count from one successful guillotine_get_code in this library.",
+                }),
+            entry(.evm, "guillotine_set_storage(handle: ?*EvmHandle, address: ?*const [20]u8, key: ?*const [32]u8, value: ?*const [32]u8) bool",
+                .{ .handle = borrow, .address = read, .key = read, .value = read }, evm),
+            entry(.evm, "guillotine_get_storage(handle: ?*EvmHandle, address: ?*const [20]u8, key: ?*const [32]u8, value_out: ?*[32]u8) bool",
+                .{ .handle = borrow, .address = read, .key = read, .value_out = write }, evm),
+
+            // Calls, transactions and results.
+            entry(.evm, "guillotine_call(handle: ?*EvmHandle, params: ?*const CallParams) ?*EvmResult",
+                .{ .handle = borrow, .params = read, .@"params.input" = paramsInput }, execution),
+            entry(.evm, "guillotine_call_tracing(handle: ?*EvmHandle, params: ?*const CallParams) ?*EvmResult",
+                .{ .handle = borrow, .params = read, .@"params.input" = paramsInput }, execution),
+            entry(.evm, "guillotine_simulate(handle: ?*EvmHandle, params: ?*const CallParams) ?*EvmResult",
+                .{ .handle = borrow, .params = read, .@"params.input" = paramsInput }, execution),
+            entry(.evm, "guillotine_execute_tx(handle: ?*EvmHandle, params: ?*const TxParamsFFI) ?*EvmResult",
+                .{ .handle = borrow, .params = read, .@"params.input" = paramsInput }, execution),
+            entry(.evm, "guillotine_simulate_tx(handle: ?*EvmHandle, params: ?*const TxParamsFFI) ?*EvmResult",
+                .{ .handle = borrow, .params = read, .@"params.input" = paramsInput }, execution),
+            entry(.evm, "guillotine_execute_block_parallel(handle: ?*EvmHandle, txs: ?[*]const BlockTxFFI, tx_count: usize, threads: u32) ?*BlockResultFFI", .{
+                .handle = borrow,
+                .txs = .{ "read", "tx_count" },
+                .@"txs[].params.input" = .{ "read", "txs[].params.input_len" },
+                .@"txs[].access_list" = .{ "read", "txs[].access_list_len" },
+                .@"txs[].access_list[].storage_keys" = .{ "read", "txs[].access_list[].storage_keys_len" },
+                .@"txs[].blob_hashes" = .{ "read", "txs[].blob_hashes_len" },
+                .@"txs[].max_fee_per_blob_gas" = read,
+                .@"txs[].authorizations" = .{ "read", "txs[].authorizations_len" },
+            }, evm ++ .{
+                "Use an Osaka in-memory handle and 1 to 256 threads. Make the entire nested graph available to all workers through return. Each optional fee points to one 32-byte word when present.",
+                "Give any returned BlockResultFFI back once to guillotine_free_block_result after all transaction and log views expire.",
+            }),
+            entry(.evm, "guillotine_free_block_result(result: ?*BlockResultFFI) void", .{
+                .result = release,
+                .@"result.results" = .{ "release", "result.results_len" },
+                .@"result.results[].output" = .{ "release", "result.results[].output_len" },
+                .@"result.results[].logs" = .{ "release", "result.results[].logs_len" },
+                .@"result.results[].logs[].topics" = .{ "release", "result.results[].logs[].topics_len" },
+                .@"result.results[].logs[].data" = .{ "release", "result.results[].logs[].data_len" },
+            }, .{"Return only an intact BlockResultFFI from guillotine_execute_block_parallel or null."}),
+            entry(.evm, "guillotine_free_result(result: ?*EvmResult) void", .{
+                .result = release,
+                .@"result.output" = .{ "release", "result.output_len" },
+                .@"result.error_message" = .{ "release", "NUL" },
+                .@"result.logs" = .{ "release", "result.logs_len" },
+                .@"result.logs[].topics" = .{ "release", "result.logs[].topics_len" },
+                .@"result.logs[].data" = .{ "release", "result.logs[].data_len" },
+                .@"result.selfdestructs" = .{ "release", "result.selfdestructs_len" },
+                .@"result.accessed_addresses" = .{ "release", "result.accessed_addresses_len" },
+                .@"result.accessed_storage" = .{ "release", "result.accessed_storage_len" },
+                .@"result.trace_json" = .{ "release", "result.trace_json_len" },
+            }, .{
+                "Return only an intact EvmResult from a call, simulation or transaction in this library or null. Preserve error_message through the original NUL and all empty placeholders.",
+            }),
+            entry(.evm, "guillotine_free_output(output: ?[*]u8, len: usize) void",
+                .{ .output = .{ "release", "len" } }, .{
+                    "A positive len requires a standalone byte allocation transferred by this library for guillotine_free_output with that exact base and length. Without such a transfer use only zero length. Never pass EvmResult.output or another nested view.",
+                }),
+            entry(.evm, "guillotine_get_last_error() [*:0]const u8", .{}, .{
+                "Borrow the NUL-terminated diagnostic read-only on the calling thread. Finish before the next failing call on that thread or thread exit. Never free it.",
+            }),
+            entry(.evm, "guillotine_dump_state(handle: ?*EvmHandle) ?*StateDumpFFI", .{ .handle = borrow }, dump),
+            entry(.evm, "guillotine_dump_state_test(handle: ?*EvmHandle) ?*StateDumpFFI", .{ .handle = borrow }, dump),
+            entry(.evm, "guillotine_free_state_dump(dump: ?*StateDumpFFI) void", .{
+                .dump = release,
+                .@"dump.accounts" = .{ "release", "dump.accounts_count" },
+                .@"dump.accounts[].code" = .{ "release", "dump.accounts[].code_len" },
+                .@"dump.accounts[].storage_keys" = .{ "release", "dump.accounts[].storage_count" },
+                .@"dump.accounts[].storage_values" = .{ "release", "dump.accounts[].storage_count" },
+            }, .{"Return only an intact StateDumpFFI from guillotine_dump_state or its test alias, or null."}),
+
+            // Bytecode operations use a different token type.
+            entry(.evm, "evm_bytecode_create(data: ?[*]const u8, data_len: usize) ?*BytecodeHandle",
+                .{ .data = data }, .{"Release any returned token exactly once with evm_bytecode_destroy."}),
+            entry(.evm, "evm_bytecode_destroy(handle: ?*BytecodeHandle) void",
+                .{ .handle = release }, .{"Return a live token from evm_bytecode_create once after all uses, or null."}),
+            entry(.evm, "evm_bytecode_get_length(handle: ?*const BytecodeHandle) usize", .{ .handle = borrow }, bytecode),
+            entry(.evm, "evm_bytecode_get_runtime_data(handle: ?*const BytecodeHandle, buffer: ?[*]u8, buffer_len: usize) usize",
+                .{ .handle = borrow, .buffer = buffer }, bytecode ++ .{"Read only the returned byte count from buffer."}),
+            entry(.evm, "evm_bytecode_get_opcode_at(handle: ?*const BytecodeHandle, position: usize) u8",
+                .{ .handle = borrow }, bytecode),
+            entry(.evm, "evm_bytecode_analyze(handle: ?*const BytecodeHandle, analysis_out: ?*CBytecodeAnalysis) c_int",
+                .{ .handle = borrow, .analysis_out = write }, bytecode ++ .{
+                    "Use a fresh output record with no outstanding ownership. After success hand its unchanged contents once to evm_bytecode_free_analysis.",
+                }),
+            entry(.evm, "evm_bytecode_free_analysis(analysis: ?*CBytecodeAnalysis) void", .{
+                .analysis = write,
+                .@"analysis.push_pcs" = .{ "release", "analysis.push_pcs_count" },
+                .@"analysis.jumpdests" = .{ "release", "analysis.jumpdests_count" },
+                .@"analysis.basic_blocks" = .{ "release", "analysis.basic_blocks_count" },
+                .@"analysis.jump_fusions" = .{ "release", "analysis.jump_fusions_count" },
+                .@"analysis.advanced_fusions" = .{ "release", "analysis.advanced_fusions_count" },
+            }, .{"If present provide the readable and exclusively writable host record initialized by evm_bytecode_analyze. Return its intact owned arrays together. The host retains the record."}),
+            entry(.evm, "evm_bytecode_opcode_name(opcode_value: u8) [*:0]const u8", .{}, borrowedString),
+            entry(.evm, "evm_bytecode_opcode_info(opcode_value: u8) COpcodeInfo", .{}, .{"Pass a single opcode byte."}),
+            entry(.evm, "evm_bytecode_is_valid_opcode(opcode_value: u8) c_int", .{}, .{"Pass a single opcode byte."}),
+            entry(.evm, "evm_bytecode_error_string(error_code: c_int) [*:0]const u8", .{}, borrowedString),
+            entry(.evm, "evm_bytecode_pretty_print(data: ?[*]const u8, data_len: usize, buffer: ?[*]u8, buffer_len: usize) usize",
+                .{ .data = data, .buffer = buffer }, pretty),
+            entry(.evm, "evm_dispatch_pretty_print(data: ?[*]const u8, data_len: usize, buffer: ?[*]u8, buffer_len: usize) usize",
+                .{ .data = data, .buffer = buffer }, pretty),
+
+            // Chain-specific C exports.
+            entry(.chains, "guillotine_chain_count() usize", .{}, .{"Only the common ABI requirements apply."}),
+            entry(.chains, "guillotine_get_chain_id(handle: ?*api.EvmHandle, chain_id_out: ?*u64) bool",
+                .{ .handle = borrow, .chain_id_out = write }, evm),
+            entry(.chains, "guillotine_chain_info(chain_id: u64, out: ?*ChainInfoFFI) bool",
+                .{ .out = write }, .{"If present reserve the full 96-byte ChainInfoFFI, including the inline name."}),
+            entry(.chains, "guillotine_chain_info_at(index: usize, out: ?*ChainInfoFFI) bool",
+                .{ .out = write }, .{"If present reserve the full 96-byte ChainInfoFFI, including the inline name."}),
+            entry(.chains, "guillotine_chain_id_from_name(name: ?[*]const u8, name_len: usize, chain_id_out: ?*u64) bool",
+                .{ .name = .{ "read", "name_len" }, .chain_id_out = write }, .{"Count name bytes without any trailing terminator."}),
+            entry(.chains, "guillotine_evm_create_for_chain(block_info: ?*const api.BlockInfoFFI, chain_id: u64, options: ?*const api.ExecutionOptionsFFI) ?*api.EvmHandle",
+                .{ .block_info = read, .options = read }, create ++ .{optionsInput}),
+            entry(.chains, "guillotine_execute_chain_tx(handle: ?*api.EvmHandle, params: ?*const api.TxParamsFFI, meta: ?*const ChainTxMeta) ?*api.EvmResult", .{
+                .handle = borrow, .params = read, .@"params.input" = paramsInput,
+                .meta = read, .@"meta.tx_envelope" = .{ "read", "meta.tx_envelope_len" },
+            }, execution ++ .{
+                "Use a guillotine_evm_create_for_chain token. For L2 user transactions supply the actual wire envelope. Keep any metadata and envelope bytes live through return.",
+            }),
+
+            // EVMC v12. These callbacks belong to the caller. The returned VM
+            // methods and result release function run in the opposite direction.
+            entry(.evmc, "guillotine_evmc_execute_with_code_hash(vm_ptr: ?*EvmcVm, host: ?*const EvmcHostInterface, ctx: ?*EvmcHostContext, rev: EvmcRevision, msg: ?*const EvmcMessage, code: ?[*]const u8, code_size: usize, code_hash: ?*const EvmcBytes32) callconv(.c) EvmcResult", .{
+                .vm_ptr = borrow, .host = read, .ctx = borrow, .msg = read,
+                .@"msg.input_data" = .{ "read", "msg.input_size" }, .@"msg.code" = .{ "read", "msg.code_size" },
+                .code = .{ "read", "code_size" }, .code_hash = read,
+                .@"host.account_exists" = callback, .@"host.get_storage" = callback,
+                .@"host.set_storage" = callback, .@"host.get_balance" = callback,
+                .@"host.get_code_size" = callback, .@"host.get_code_hash" = callback,
+                .@"host.copy_code" = callback, .@"host.selfdestruct" = callback,
+                .@"host.call" = callback, .@"host.get_tx_context" = callback,
+                .@"host.get_block_hash" = callback, .@"host.emit_log" = callback,
+                .@"host.access_account" = callback, .@"host.access_storage" = callback,
+                .@"host.get_transient_storage" = callback, .@"host.set_transient_storage" = callback,
+            }, evmcExecution ++ .{
+                "For nonempty code outside CREATE and CREATE2, a supplied non-sentinel code_hash must be the canonical Keccak-256 digest of exactly code[0..code_size]. Null, zero and the empty-code digest are fallback markers.",
+            }),
+            entry(.evmc, "evmc_create_guillotine_evmc() callconv(.c) ?*EvmcVm", .{}, factory),
+            entry(.evmc, "evmc_create_guillotine() callconv(.c) ?*EvmcVm", .{}, factory),
+        },
+    };
+};
