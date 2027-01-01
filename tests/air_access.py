@@ -234,7 +234,7 @@ class Access(unittest.TestCase):
     def test_kernel_rejects_index_at_end_of_array(self):
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaisesRegex(ValueError, "lean failed"):
-                call_closure.verify(Path(tmp), 120, {"PastEnd": (4, 4)})
+                call_closure.verify(Path(tmp), 120, {"PastEnd": ("array", 4, 4)})
 
     def test_kernel_rejects_writer_collision(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -270,6 +270,65 @@ class Access(unittest.TestCase):
             call_closure.bindings(data)
 
 
+    def test_counted_span_transfer_depends_on_exact_actual(self):
+        ptr, word = [30, "many", 7, True, False, True], [15, "int"]
+        args = [ptr, word, word]
+        params = [["arg", t, i] for i, t in enumerate(args)]
+        read = snippet(args, params + [["cmp_lt", 2, 1], ["ptr_elem_val", 0, 2],
+                                      ["cond_br", 3, [4], []]], [0, 1, 2, 3, 5])
+        self.assertEqual(read.local, {0: READ})
+        for n in (1, 2, -4):
+            caller = snippet(args, params + [["call", 3, [0, n, 2], -1]])
+            data = air_access.report({1: caller, 3: read}, {1, 3}, {})
+            row = data["records"][1]
+            if n == 1:
+                self.assertEqual(row["countSubstitutions"], [[3, 0, 1]])
+                self.assertEqual(row["extents"], {0: 1})
+                self.assertEqual(call_closure.bindings(data)["Count1At3Arg0"], ("count", 1, 1))
+            else:
+                self.assertIn("count substitution", row["open"][1])
+                self.assertNotIn("prefix", row)
+
+    def test_no_implicit_grant_from_unknown_or_short_extent(self):
+        ptr, word = [30, "many", 7, True, False, True], [15, "int"]
+        for params, index in (([ptr, word, word], 2), ([ptr, INT], 1), ([ptr], -4)):
+            args = [["arg", t, i] for i, t in enumerate(params)]
+            b = snippet(params, args + [["slice", 0, index, SPAN]])
+            self.assertIsNotNone(b.barrier)
+
+    def test_compiled_slice_aggregate_and_word_bound(self):
+        src = ROOT/"tests/span-example"
+        bodies = air_access.read_graph(src, src/"air")[1]
+        ids = named(bodies)
+        data = air_access.report(bodies, set(bodies), {})
+        self.assertEqual(set(ids), {"relayCount", "independentCount", "readBounded", "lookup",
+                                    "asSlice", "select", "range", "width"})
+        self.assertEqual(data["counts"]["all"]["open"], 1)
+        rejected = data["records"][ids["independentCount"]]
+        self.assertIn("count substitution", rejected["open"][1])
+        self.assertEqual(data["records"][ids["relayCount"]]["extents"], {0: 1})
+        self.assertEqual(data["records"][ids["asSlice"]]["extents"], {0: 1})
+        self.assertEqual(bodies[ids["lookup"]].bounds[0][1:], ("bounded", 255, 256))
+        self.assertEqual(bodies[ids["range"]].post, "scalar")
+        with tempfile.TemporaryDirectory() as tmp:
+            proof = call_closure.verify(Path(tmp), 120, call_closure.bindings(data))
+            self.assertTrue(any(c.startswith("Count") for c in proof["claims"]))
+
+    def test_kernel_rejects_unrelated_count_and_too_small_array(self):
+        for bad in (("count", 1, 2), ("bounded", 255, 255)):
+            with tempfile.TemporaryDirectory() as tmp:
+                with self.assertRaisesRegex(ValueError, "lean failed"):
+                    call_closure.verify(Path(tmp), 120, {"Incorrect": bad})
+
+    def test_partial_aggregate_cannot_supply_a_defined_argument(self):
+        for leaf in (-2, -4):
+            code = [["aggregate_init", [-8, leaf]], ["call", 8, [0], -1]]
+            record = dict(schema="zag.air-access.v3", name="f#1", sourceFile="x", sourceSha256="a"*64,
+                          parameters=[], result=INT, varargs=False, instructions=code, body=[0, 1])
+            b = analyze(record, "test")
+            self.assertEqual(b.barrier is None, leaf == -4)
+
+
     def test_cli_never_certifies_whole_program(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)/"access.json"
@@ -282,7 +341,7 @@ class Access(unittest.TestCase):
             self.assertGreater(data["counts"]["all"]["withPermissionTransfer"], 3)
             c = data["counts"]["all"]
             self.assertEqual((c["prefixDirectSites"], c["prefixTransfers"], c["openDirectSites"]), (2, 1, 0))
-            self.assertEqual(len(data["induction"]["claims"]), 2 + c["withPermissionTransfer"] +
+            self.assertEqual(len(data["induction"]["claims"]), 3 + c["withPermissionTransfer"] +
                              c["prefixTransfers"] + c["bounds"] + c["prefixBounds"])
             subprocess.run([*args, "--against", out], check=True, stdout=subprocess.PIPE)
 

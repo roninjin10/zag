@@ -4,7 +4,10 @@
 accesses and caller permissions on structured Zig AIR. Generate the new
 projection with `ZAG_AIR_ACCESS=1`. The checker tracks scalar and pointer
 return summaries, checks calls before unsupported effects separately,
-and replays element end bounds. Regenerate access receipts after upgrading.
+replays element end bounds and checks counted pointer forwarding. The V3
+projection supports aggregate operands and unsigned subscript bounds.
+The kernel also checks initialization preservation for borrowed regions.
+Regenerate access receipts after upgrading.
 The original AIR and inventory formats are unchanged.
 
 The [host manifest](docs/host-abi.md) makes foreign entry assumptions

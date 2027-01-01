@@ -29,6 +29,14 @@ SCALAR = DEBUG_ONLY | set("""
     wrap_errunion_payload unwrap_errunion_err unwrap_errunion_payload
     ret ret_safe repeat ptr_to_int slice_len slice_ptr error_cast agg_field_val
 """.split())
+UNARY = set("""
+    wrap_errunion_payload wrap_errunion_err not int_cast trunc ctz clz byte_swap bit_reverse popcount
+    int_from_ptr is_null is_non_null is_err is_non_err
+""".split())
+BINARY = set("""
+    add add_wrap sub sub_wrap mul mul_wrap bit_and bit_or xor shl shr min max
+    cmp_eq cmp_neq cmp_lt cmp_lte cmp_gt cmp_gte
+""".split())
 PTR = {"one", "many", "slice", "c"}
 READ = "read"
 WRITE = "write"
@@ -65,6 +73,7 @@ class Edge:
     pc: int
     target: int | None
     actual: tuple
+    counts: tuple = ()
 
 
 @dataclass(slots=True)
@@ -107,7 +116,14 @@ def single(t):
 
 
 def region(t):
-    return len(t) == 6 and t[1] in {"one", "slice"} and t[5]
+    return len(t) == 6 and t[1] in {"one", "slice", "many"} and t[5]
+
+
+def counted(params, i):
+    # This is an inferred input precondition, never a fact derived merely
+    # from the signature. Every caller must provide the *same* extent.
+    return (0 <= i < len(params)-1 and region(params[i]) and params[i][1] == "many"
+            and params[i+1] == (15, "int"))
 
 
 def literal(k):
@@ -157,6 +173,7 @@ def parameter_positions(tab, main, params):
 def analyze(r, checksum, results=None):
     params = tuple(map(kind, r["parameters"]))
     result = kind(r["result"])
+    extended = r.get("schema") == "zag.air-access.v3"
     scalar_result = result[1] in {"int", "bool", "enum", "float"}
     returns = []
     b = Body(r["name"], r["sourceFile"], r["sourceSha256"], checksum, params)
@@ -199,6 +216,25 @@ def analyze(r, checksum, results=None):
         return k <= -3 or k in values
 
 
+    def subscript(src, size, ceiling):
+        ref(src)
+        known = literal(src)
+        if known is not None:
+            return ("array", known) if integer(size) and known < size else None
+        if (src >= 0 and valid(src) and integer(size) and integer(ceiling)
+                and ceiling < size and ceiling < 2**64):
+            return "bounded", ceiling
+        return None
+
+    def count_arg(k):
+        p = positions.get(equal_word.get(k, k))
+        return p if p is not None and params[p] == (15, "int") else None
+
+    def count_guard(ptr, index, bounded):
+        if ptr and counted(params, ptr.root):
+            return bounded.get((("count", ptr.root+1), index))
+        return None
+
     def ref(k):
         require(type(k) is int and (k < 0 or (k in seen and tab[k])), "bad SSA reference")
         ptr = origins.get(k)
@@ -216,6 +252,9 @@ def analyze(r, checksum, results=None):
                 b.stop(pc, "unproved stack " + op)
                 return False
         else:
+            if b.params[ptr.root][1] == "many" and not counted(params, ptr.root):
+                b.stop(pc, "unknown extent")
+                return False
             mode = merge(b.local.get(ptr.root), op)
             if not mode:
                 b.stop(pc, "read with non-preserving write")
@@ -266,7 +305,7 @@ def analyze(r, checksum, results=None):
                         unsigned.add(pc)
                     declared.add(node[2])
                     values.add(pc)
-                    if region(ty):
+                    if region(ty) and (ty[1] != "many" or counted(params, idx)):
                         origins[pc] = Origin(idx, ty)
             elif op == "alloc":
                 ty = kind(node[1])
@@ -299,7 +338,7 @@ def analyze(r, checksum, results=None):
                 if scalar_result and valid(src):
                     returns.append("scalar")
                 elif (ptr and ptr.root >= 0 and ptr.ty == result and
-                      not any(isinstance(k, tuple) and k[0] == "slice" for k in ptr.path)):
+                      not any(isinstance(k, tuple) and k[0] in ("slice", "bounded", "span") for k in ptr.path)):
                     # A static projection of a formal can be renamed into
                     # the caller. Never export a private address or a path
                     # containing a callee-local SSA index.
@@ -377,16 +416,97 @@ def analyze(r, checksum, results=None):
                     lengths[pc] = ptr
                     unsigned.add(pc)
                     values.add(pc)
-            elif op == "ptr_elem_ptr":
-                ptr, index, ty, size = ref(node[1]), literal(node[2]), kind(node[3]), node[4]
-                if (ptr and single(ptr.ty) and not ptr.ty[4] and single(ty) and not ty[4]
-                        and integer(size) and index is not None and index < size
-                        and (not ptr.ty[3] or ty[3])):
-                    origins[pc] = ptr.project(ty, ("array", index))
+            elif op == "ptr_add":
+                ptr, ty = ref(node[1]), kind(node[3])
+                if (ptr and ptr.ty == ty and ty[1] == "many" and not ty[4]
+                        and literal(node[2]) == 0 and counted(params, ptr.root)):
+                    origins[pc] = ptr
                     values.add(pc)
-                    b.bounds.append((pc, "array", index, size))
+                else:
+                    b.stop(pc, "unproved pointer displacement")
+            elif op == "slice":
+                ptr, n, ty = ref(node[1]), node[2], kind(node[3])
+                ref(n)
+                if (ptr and ptr.ty[1] == "many" and not ptr.ty[4] and counted(params, ptr.root)
+                        and count_arg(n) == ptr.root + 1 and region(ty) and ty[1] == "slice"
+                        and not ty[4] and ty[2] == ptr.ty[2] and (not ptr.ty[3] or ty[3])):
+                    # Creating the slice already needs a span. Requiring a
+                    # readable span is conservative even for a write-only view.
+                    if demand(pc, READ, ptr, span=True):
+                        origins[pc] = ptr.project(ty, ("span", ptr.root + 1))
+                        values.add(pc)
+                else:
+                    b.stop(pc, "unproved slice extent")
+            elif op in ("ptr_elem_ptr", "ptr_elem_val") and ref(node[1]) and ref(node[1]).ty[1] == "many":
+                ptr = ref(node[1])
+                ref(node[2])
+                idx = equal_word.get(node[2], node[2])
+                guard = count_guard(ptr, idx, bounded)
+                if not valid(idx) or idx == -3 or guard is None or ptr.ty[4]:
+                    b.stop(pc, "unproved counted index")
+                elif op == "ptr_elem_val":
+                    if demand(pc, READ, ptr, span=True):
+                        values.add(pc)
+                        b.bounds.append((pc, "guard", idx, guard))
+                else:
+                    ty = kind(node[3])
+                    if single(ty) and not ty[4] and ty[2] == ptr.ty[2] and (not ptr.ty[3] or ty[3]):
+                        demand(pc, READ, ptr, span=True)
+                        origins[pc] = ptr.project(ty, ("bounded", idx))
+                        values.add(pc)
+                        b.bounds.append((pc, "guard", idx, guard))
+                    else:
+                        b.stop(pc, "unknown counted result")
+            elif op == "ptr_elem_ptr":
+                ptr, ty, size = ref(node[1]), kind(node[3]), node[4]
+                limit = subscript(node[2], size, node[5] if extended else None)
+                if (ptr and single(ptr.ty) and not ptr.ty[4] and single(ty) and not ty[4]
+                        and limit and (not ptr.ty[3] or ty[3])):
+                    how, bound = limit
+                    token = bound if how == "array" else node[2]
+                    origins[pc] = ptr.project(ty, (how, token))
+                    values.add(pc)
+                    b.bounds.append((pc, how, bound, size))
                 else:
                     b.stop(pc, "unproved array or pointer index")
+            elif extended and op == "array_elem_val":
+                ref(node[1])
+                limit = subscript(node[2], node[3], node[4])
+                if not limit or not valid(node[1]):
+                    b.stop(pc, "unproved array value or index")
+                else:
+                    b.bounds.append((pc, *limit, node[3]))
+                    values.add(pc)
+            elif extended and op == "aggregate_init":
+                require(isinstance(node[1], list), "invalid aggregate payload")
+                for src in node[1]:
+                    ref(src)
+                if all(valid(src) for src in node[1]):
+                    values.add(pc)
+            elif extended and op == "union_init":
+                ref(node[1])
+                require(integer(node[2]), "invalid union field")
+                if valid(node[1]):
+                    values.add(pc)
+            elif extended and op == "agg_field_val":
+                ref(node[1])
+                require(integer(node[2]) and type(node[3]) is bool, "invalid value field")
+                if node[3] and valid(node[1]):
+                    values.add(pc)
+            elif extended and op == "wrap_optional":
+                ptr, ty = ref(node[1]), kind(node[2])
+                if valid(node[1]):
+                    values.add(pc)
+                    if ptr and region(ty) and ty[4] and not ptr.ty[4] and ptr.ty[1:4] == ty[1:4]:
+                        origins[pc] = Origin(ptr.root, ty, ptr.path)
+            elif extended and op in UNARY:
+                ref(node[1])
+                if valid(node[1]):
+                    values.add(pc)
+                    if op == "int_cast" and kind(node[2]) in words:
+                        unsigned.add(pc)
+                        if node[1] in unsigned:
+                            equal_word[pc] = equal_word.get(node[1], node[1])
             elif op in {"slice_elem_ptr", "slice_elem_val"}:
                 ptr, index = ref(node[1]), node[2]
                 ref(index)
@@ -408,11 +528,14 @@ def analyze(r, checksum, results=None):
                         b.bounds.append((pc, "guard", index, bounded[ptr, index]))
                     else:
                         b.stop(pc, "unknown slice result")
-            elif op in {"add", "sub", "min", "cmp_eq", "cmp_neq", "cmp_lt", "cmp_gt", "cmp_lte", "cmp_gte"}:
+            elif op in BINARY and (extended or len(node) == 3):
                 ref(node[1])
                 ref(node[2])
                 if valid(node[1]) and valid(node[2]):
                     values.add(pc)
+                    if op == "sub" and literal(node[2]) == 0 and node[1] in unsigned:
+                        unsigned.add(pc)
+                        equal_word[pc] = equal_word.get(node[1], node[1])
             elif op in CALL:
                 target, argv, callee = node[1:]
                 require((target is None or integer(target)) and isinstance(argv, list), "invalid call edge")
@@ -433,7 +556,7 @@ def analyze(r, checksum, results=None):
                         b.stop(pc, f"unproved by-value argument {p}")
                 b.calls.append(Edge(pc, target, tuple(
                     ptr if ptr and (ptr.root >= 0 or ready(ptr)) else None
-                    for ptr in actual)))
+                    for ptr in actual), tuple(count_arg(k) for k in argv)))
                 if results and target in results and b.barrier is None:
                     signature, post = results[target]
                     edge = b.calls[-1]
@@ -473,11 +596,13 @@ def analyze(r, checksum, results=None):
                                 cmp = {"cmp_lt": "cmp_gte", "cmp_gte": "cmp_lt",
                                        "cmp_gt": "cmp_lte", "cmp_lte": "cmp_gt",
                                        "cmp_eq": "cmp_neq", "cmp_neq": "cmp_eq"}.get(cmp)
-                            if cmp == "cmp_gt" or (cmp == "cmp_neq" and x in lengths):
+                            if cmp == "cmp_gt" or (cmp == "cmp_neq" and literal(y) == 0):
                                 x, y = y, x
-                            if y in lengths and (cmp in {"cmp_lt", "cmp_gt"} or
-                                                 (cmp == "cmp_neq" and literal(x) == 0)):
-                                facts = {**bounded, (lengths[y], x): cond}
+                            if cmp in {"cmp_lt", "cmp_gt"} or (cmp == "cmp_neq" and literal(x) == 0):
+                                if y in lengths:
+                                    facts = {**bounded, (lengths[y], x): cond}
+                                elif count_arg(y) is not None:
+                                    facts = {**bounded, (("count", count_arg(y)), x): cond}
                     walk(branch, guards, enclosing | {pc} if op == "block" else enclosing, facts)
                     # A store on only one branch cannot supply a later load.
                     initialized.clear()

@@ -12,12 +12,12 @@ from .air_check import encoded
 from .air_graph import _object
 from .capture import require
 
-SCHEMA = "zag.air-access.v2"
+SCHEMAS = {"zag.air-access.v2", "zag.air-access.v3"}
 
 
 def decode(raw):
     record = json.loads(raw, object_pairs_hook=_object)
-    require(isinstance(record, dict) and record.get("schema") == SCHEMA and
+    require(isinstance(record, dict) and record.get("schema") in SCHEMAS and
             record.get("capturePoint") == "after-sema-before-legalize", "expected access AIR")
     return record
 

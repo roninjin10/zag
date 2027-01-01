@@ -8,7 +8,7 @@ import tempfile
 import zlib
 
 from . import access_capture, air_host, call_closure
-from .access_body import analyze, READ, WRITE, STORE, Origin
+from .access_body import analyze, READ, WRITE, STORE, Origin, counted
 from .access_graph import solve, reachable, prefixes
 from .air_graph import _object
 from .air import digest
@@ -23,6 +23,7 @@ BOUNDARY = [
     "A read is of a live initialized typed object, including only active fields. Active union tags and "
     "by-value argument validity are premises. An update requires initialized exclusive storage.",
     "An optional region is required only when present. Slice permissions cover the full span. "
+    "For counted pointers the extent is in elements and must fit the address space. "
     "Starting by-value arguments must be defined, including their active fields.",
     "Stack slots are fresh and live throughout their lexical region and nested ordinary calls. "
     "Stack capacity is sufficient. Scalar and register evaluations "
@@ -77,7 +78,10 @@ def postcondition(post):
 def read_graph(project, path):
     header, bodies, config, files = {}, {}, None, {}
     saved = {}
+    schema = None
     for raw, r in access_capture.read(path, header):
+        schema = schema or r["schema"]
+        require(schema == r["schema"], "mixed access projection versions")
         name = r["name"]
         label, sep, index = name.rpartition("#")
         require(label and sep and re.fullmatch(r"0|[1-9][0-9]*", index), "expected indexed AIR")
@@ -147,8 +151,10 @@ def bind(project, header, bodies, bound, host, target):
                 mode, extent = e["pointers"][arg]
                 ty = body.params[i]
                 # Never treat opaque handles, callback tables whose effects are
-                # unknown, release tokens or counted arrays as typed cells.
-                if (mode in (READ, WRITE) and extent == "1" and ty[1] == "one" and
+                # unknown or release tokens as typed cells.
+                cell = extent == "1" and ty[1] == "one"
+                span = counted(body.params, i) and extent == params[i+1][0] and params[i+1][1] == "usize"
+                if (mode in (READ, WRITE) and (cell or span) and
                         ty[4] == spelling.startswith("?") and ty[5] and
                         (mode == READ or not ty[3])):
                     permissions[i] = mode
@@ -239,13 +245,20 @@ def report(bodies, bound, entries):
     if entries:
         keys = set(k for k, _ in entries.values())
         metrics.update(entries=counts(keys), directClosure=counts(reachable(bodies, keys)))
+    def spans(body, required, edges):
+        extent = {p: p+1 for p in required if counted(body.params, p)}
+        substitutions = [[e.pc, p, e.counts[p+1]] for e in edges
+                         for p in sorted(active[e.target]) if counted(bodies[e.target].params, p)]
+        return dict(extents=extent, countSubstitutions=substitutions)
+
     records = {}
     for k, b in bodies.items():
         row = dict(name=b.name, source=b.source, sourceSha256=b.sha, record=b.record,
                    sourceBound=k in bound, instructions=b.instructions,
                    calls=[[e.pc, e.target] for e in b.calls])
         if k in active:
-            row.update(requires=active[k], local=b.events, bounds=b.bounds, result=postcondition(b.post),
+            row.update(**spans(b, active[k], b.calls), requires=active[k], local=b.events, bounds=b.bounds,
+                       result=postcondition(b.post),
                        instantiations={pc: postcondition(post) for pc, post in b.instantiations.items()}, transfers=[
                 [edge.pc, p, edge.actual[p].root, mode]
                 for edge in b.calls for p, mode in sorted(active[edge.target].items())])
@@ -253,7 +266,8 @@ def report(bodies, bound, entries):
             row["open"] = stopped[k]
             if k in partial:
                 edges, needed, _, nevents, nbounds = partial[k]
-                row["prefix"] = dict(requires=needed, local=b.events[:nevents], bounds=b.bounds[:nbounds],
+                row["prefix"] = dict(**spans(b, needed, edges), requires=needed, local=b.events[:nevents],
+                                     bounds=b.bounds[:nbounds],
                                      instantiations={e.pc: postcondition(b.instantiations[e.pc])
                                                      for e in edges if e.pc in b.instantiations},
                                      calls=[[e.pc, e.target] for e in edges], transfers=[

@@ -1,4 +1,4 @@
-"""Regression tests for the two conditional, graph-independent walk rules."""
+"""Regression tests for the conditional, graph-independent walk rules."""
 import json
 from pathlib import Path
 import sys
@@ -26,8 +26,8 @@ class CallClosure(unittest.TestCase):
             (work / "Proof.olean").write_bytes(b"other proof")
             result = closure.verify(work, 60)
             self.assertEqual((work / "Proof.olean").read_bytes(), b"other proof")
-        self.assertEqual(result["claims"], ["CallClosure", "CapabilityTransfer"])
-        self.assertEqual(result["replay"], "kernel replay accepted 2")
+        self.assertEqual(result["claims"], ["CallClosure", "CapabilityTransfer", "InitializedReads"])
+        self.assertEqual(result["replay"], "kernel replay accepted 3")
         self.assertRegex(result["theory"], r"^[a-f0-9]{64}$")
         self.assertEqual(result, json.loads(json.dumps(result)))
 
@@ -52,7 +52,7 @@ class CallClosure(unittest.TestCase):
 
     def test_terminal_body_cannot_be_excluded(self):
         plan = json.dumps(candidate())
-        self.assertEqual(plan.count('"LE.le"'), 2)
+        self.assertEqual(plan.count('"LE.le"'), 3)
         with self.assertRaisesRegex(ValueError, "changed call closure proposition"):
             closure.script(json.loads(plan.replace('"LE.le"', '"LT.lt"')))
 
@@ -69,7 +69,7 @@ class CallClosure(unittest.TestCase):
 
         def omit_transfer(obj):
             plan = plan_section(obj)
-            plan[-1][-1] = reuse_caller(plan[-1][-1])
+            plan[-2][-1] = reuse_caller(plan[-2][-1])
             return plan
 
         with tempfile.TemporaryDirectory() as tmp, patch.object(closure, "plan_section", omit_transfer):

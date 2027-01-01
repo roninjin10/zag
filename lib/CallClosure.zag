@@ -81,8 +81,10 @@ pub fn program() []const u8 {
     return d.theory(.{
         d.define("CallClosure", .{}, "Prop", callClosure()),
         d.define("CapabilityTransfer", .{}, "Prop", capabilityTransfer()),
+        d.define("InitializedReads", .{}, "Prop", initializedReads()),
         d.theorem("Zag.checked0", prove(false)),
         d.theorem("Zag.checked1", prove(true)),
+        d.theorem("Zag.checked2", proveReads()),
     });
 }
 
@@ -145,24 +147,112 @@ pub fn concrete(comptime label: []const u8, comptime i: usize, comptime args: []
 // Relate the one-past end of a typed element to an arbitrary natural
 // address limit. The enclosing allocation must itself fit. Static array
 // bounds are discharged here. A slice uses the dominating branch fact.
-pub fn element(comptime label: []const u8, comptime id: usize, comptime fixed: bool, comptime idx: u64, comptime count: u64) [2]d.Decl {
+pub const Extent = enum { array, guard, bounded };
+
+pub fn element(comptime label: []const u8, comptime id: usize, comptime variant: Extent, comptime idx: u64, comptime count: u64) [2]d.Decl {
+    const fixed = variant == .array;
+    const bounded = variant == .bounded;
     const entry = .{ .{ "base", "Nat" }, .{ "width", "Nat" }, .{ "limit", "Nat" } };
-    const vars = if (fixed) entry else entry ++ .{ .{ "pos", "Nat" }, .{ "len", "Nat" } };
+    const vars = if (fixed) entry else if (bounded) entry ++ .{.{ "pos", "Nat" }} else entry ++ .{ .{ "pos", "Nat" }, .{ "len", "Nat" } };
     const pos = if (fixed) d.term(idx) else d.term("pos");
-    const len = if (fixed) d.term(count) else d.term("len");
+    const len = if (fixed or bounded) d.term(count) else d.term("len");
     const end = .{ "Nat.succ", pos };
     const whole = .{ "Nat.add", "base", .{ "Nat.mul", len, "width" } };
     const part = .{ "Nat.add", "base", .{ "Nat.mul", end, "width" } };
     const enough = imp(.{ "LE.le", whole, "limit" }, .{ "LE.le", part, "limit" });
-    const goal = all(vars, if (fixed) enough else imp(.{ "LT.lt", pos, len }, enough));
-    const intro = if (fixed) d.intro(.{ "base", "width", "limit", "fits" }) else d.intro(.{ "base", "width", "limit", "pos", "len", "guard", "fits" });
-    const checked = if (fixed) d.arithmetic else d.exact(.{ "Nat.succ_le_of_lt", "guard" });
+    const goal = all(vars, if (fixed) enough else if (bounded) imp(.{ "LE.le", pos, idx }, enough) else imp(.{ "LT.lt", pos, len }, enough));
+    const intro = if (fixed) d.intro(.{ "base", "width", "limit", "fits" }) else if (bounded) d.intro(.{ "base", "width", "limit", "pos", "guard", "fits" }) else d.intro(.{ "base", "width", "limit", "pos", "len", "guard", "fits" });
+    const checked = if (fixed or bounded) d.arithmetic else d.exact(.{ "Nat.succ_le_of_lt", "guard" });
     const proof = d.seq(.{
         intro,
         d.lemma("within", d.claim(.{ "LE.le", end, len }, checked)),
         d.obtain("bytes", .{ "Nat.mul_le_mul_right", "width", "within" }),
         d.exact(.{ "Nat.le_trans", .{ "Nat.add_le_add_left", "bytes", "base" }, "fits" }),
     });
+    return .{
+        d.define(label, .{}, "Prop", goal),
+        d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),
+    };
+}
+
+// Treat the initialized state of a borrowed region as a bit at each
+// boundary in a finite trace. Destructive writes are *all* operations
+// which may clear that bit. This separates a preserving update from an
+// unrestricted write, including when a nested call performs the write.
+fn initializedReads() d.Term {
+    const cell = .{ "x", "Nat" };
+    const x = .{cell};
+    const event = .{ index, cell };
+    const read = .{ "readable", "x" };
+    const ruin = .{ "maySpoil", "x" };
+    const init = .{ "ready", "i", "x" };
+    const lost = .{ "spoils", "i", "x" };
+    const load = .{ "loads", "i", "x" };
+    const within = .{ "LT.lt", "i", "n" };
+    const permissions = .{ .{ "readable", pred }, .{ "maySpoil", pred } };
+    const trace = .{ .{ "ready", relation }, .{ "spoils", relation }, .{ "loads", relation }, .{ "n", "Nat" } };
+    const separate = all(x, imp(read, imp(ruin, "False")));
+    const enter = all(x, imp(read, .{ "ready", 0, "x" }));
+    const reads = all(event, imp(within, imp(load, read)));
+    const writes = all(event, imp(within, imp(lost, ruin)));
+    const evolves = all(event, imp(within, imp(init, imp(imp(lost, "False"), .{ "ready", next, "x" }))));
+    const holds = imp(read, init);
+    const access = imp(within, imp(load, init));
+    const result = all(event, imp(.{ "LE.le", "i", "n" }, d.both(holds, access)));
+    return all(permissions ++ trace, imp(separate, imp(enter, imp(reads, imp(writes, imp(evolves, result))))));
+}
+
+fn proveReads() d.Claim {
+    const base = d.seq(.{
+        d.intro(.{ "x", "bound" }),
+        d.apply("And.intro"),
+        d.exact(.{ "enter", "x" }),
+        d.intro(.{ "time", "load" }),
+        d.exact(.{ "enter", "x", .{ "reads", 0, "x", "time", "load" } }),
+    });
+    const keep = d.claim(imp(.{ "readable", "x" }, .{ "ready", next, "x" }), d.seq(.{
+        d.intro(.{"permit"}),
+        d.apply(.{ "evolves", "i", "x", "bound", .{ "prev.1", "permit" } }),
+        d.intro(.{"lost"}),
+        d.exact(.{ "separate", "x", "permit", .{ "writes", "i", "x", "bound", "lost" } }),
+    }));
+    const later = d.seq(.{
+        d.intro(.{ "x", "bound" }),
+        d.obtain("prev", .{ "ih", "x", d.by(d.arithmetic) }),
+        d.lemma("preserved", keep),
+        d.apply("And.intro"),
+        d.exact("preserved"),
+        d.intro(.{ "time", "load" }),
+        d.exact(.{ "preserved", .{ "reads", next, "x", "time", "load" } }),
+    });
+    return d.claim("InitializedReads", d.seq(.{
+        d.unfold("InitializedReads"),
+        d.intro(.{ "readable", "maySpoil", "ready", "spoils", "loads", "n", "separate", "enter", "reads", "writes", "evolves", "i" }),
+        d.induction("i", .{}),
+        d.branch(.{"zero"}, base),
+        d.branch(.{ "succ", "i", "ih" }, later),
+    }));
+}
+
+// Serializing a long array with a growing prefix keeps quadratically
+// many bytes alive in Zig's comptime pool. Join complete subtrees instead.
+pub fn theoryTree(comptime declarations: anytype) []const u8 {
+    if (declarations.len <= 4) return d.theory(declarations);
+    const mid = declarations.len / 2;
+    const left = theoryTree(declarations[0..mid].*);
+    const right = theoryTree(declarations[mid..].*);
+    return left[0 .. left.len - 1] ++ "," ++ right[1..];
+}
+
+// The caller span covers the callee's element count for every possible
+// assignment of lengths, base address, stride and address-space limit.
+pub fn countSubstitution(comptime label: []const u8, comptime id: usize, comptime owner: u64, comptime sent: u64) [2]d.Decl {
+    const slots = imp("Nat", "Nat");
+    const binders = .{ .{ "word", slots }, .{ "base", "Nat" }, .{ "width", "Nat" }, .{ "limit", "Nat" } };
+    const a = .{ "Nat.add", "base", .{ "Nat.mul", .{ "word", owner }, "width" } };
+    const b = .{ "Nat.add", "base", .{ "Nat.mul", .{ "word", sent }, "width" } };
+    const goal = all(binders, imp(.{ "LE.le", a, "limit" }, .{ "LE.le", b, "limit" }));
+    const proof = d.seq(.{ d.intro(.{ "word", "base", "width", "limit", "valid" }), d.exact("valid") });
     return .{
         d.define(label, .{}, "Prop", goal),
         d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),

@@ -12,7 +12,7 @@ from .project import LIB
 from .safe_policy import Lower
 
 
-CLAIMS = ("CallClosure", "CapabilityTransfer")
+CLAIMS = ("CallClosure", "CapabilityTransfer", "InitializedReads")
 
 
 def expected():
@@ -65,8 +65,25 @@ def expected():
     actual = app("step", here, there, app("caps", "i"), app("caps", nxt))
     result = prefixes(both(call, actual), covers(here, app("caps", "i")))
     capabilities = forall(state, arrow(closed, transfer, start, initial, result))
+    x = [("x", "Nat")]
+    event = [i, *x]
+    permit = app("readable", "x")
+    ruin = app("maySpoil", "x")
+    ready = app("ready", "i", "x")
+    lost = app("spoils", "i", "x")
+    load = app("loads", "i", "x")
+    time = app("LT.lt", "i", "n")
+    trace = [("readable", pred), ("maySpoil", pred), ("ready", relation), ("spoils", relation),
+             ("loads", relation), ("n", "Nat")]
+    separate = forall(x, arrow(permit, ruin, "False"))
+    entry = forall(x, arrow(permit, app("ready", 0, "x")))
+    reads = forall(event, arrow(time, load, permit))
+    writes = forall(event, arrow(time, lost, ruin))
+    update = forall(event, arrow(time, ready, arrow(lost, "False"), app("ready", nxt, "x")))
+    conclusion = forall(event, arrow(app("LE.le", "i", "n"), both(arrow(permit, ready), arrow(time, load, ready))))
+    initialized = forall(trace, arrow(separate, entry, reads, writes, update, conclusion))
     return [["define", key, app(), "Prop", goal]
-            for key, goal in zip(CLAIMS, (closure, capabilities), strict=True)]
+            for key, goal in zip(CLAIMS, (closure, capabilities, initialized), strict=True)]
 
 
 MODES = {"read": "read", "preserving-store": "store", "write": "write", "update": "update"}
@@ -75,7 +92,7 @@ MODES = {"read": "read", "preserving-store": "store", "write": "write", "update"
 def bindings(data):
     """Independently reconstruct each renaming from the checked graph."""
     graph = data["records"]
-    result = {}
+    result, spans = {}, {}
     for k in sorted(graph):
         body = graph[k]
         if "open" in body:
@@ -87,11 +104,17 @@ def bindings(data):
             origin = "Transfer"
         transfers = {(pc, p): (root, mode) for pc, p, root, mode in body["transfers"]}
         require(len(transfers) == len(body["transfers"]), "duplicate permission")
+        substitutions = {(pc, p): word for pc, p, word in body["countSubstitutions"]}
+        require(len(substitutions) == len(body["countSubstitutions"]), "duplicate count substitution")
         for pc, target in body["calls"]:
             rows = []
             for p, need in sorted(graph[target]["requires"].items()):
                 root, m = transfers.pop((pc, p))
                 require(m == need, "wrong callee permission")
+                if p in graph[target]["extents"]:
+                    require(graph[target]["extents"][p] == p + 1 and body["extents"].get(root) == root + 1,
+                            "missing extent relation")
+                    spans[f"Count{k}At{pc}Arg{p}"] = ("count", root + 1, substitutions.pop((pc, p)))
                 if root < 0:
                     have = "read"
                     key = -2*root - 1
@@ -103,18 +126,19 @@ def bindings(data):
                 name = f"{origin}{k}At{pc}To{target}"
                 require(name not in result, "duplicate call proof")
                 result[name] = rows
-        require(not transfers, "unmatched permission")
+        require(not transfers and not substitutions, "unmatched permission or count")
     counts = data["counts"]["all"]
     require(len(result) == counts["withPermissionTransfer"] + counts["prefixTransfers"], "transfer count mismatch")
+    result.update(spans)
     for k in sorted(graph):
         rec = graph[k]
         if "open" in rec:
             rec = rec.get("prefix", {})
         for pc, kind, pos, length in rec.get("bounds", ()):
-            require(kind in ("array", "guard"), "unrecognised bound")
+            require(kind in ("array", "guard", "bounded"), "unrecognised bound")
             name = f"Element{k}At{pc}"
             require(name not in result, "duplicate element proof")
-            result[name] = (pos, length) if kind == "array" else (None, None)
+            result[name] = (kind, pos, length) if kind != "guard" else (kind, 0, 0)
     for entry in data["entries"].values():
         if entry["status"] == "conditional typed accesses" and entry["requires"]:
             result[f'Foreign{entry["id"]}'] = [
@@ -130,18 +154,29 @@ def statement(rows):
         return [op, list(args)]
 
     if isinstance(rows, tuple):
-        pos, length = rows
+        kind, pos, length = rows
         params = ["base", "width", "limit"]
-        dynamic = pos is None
+        if kind == "count":
+            def span(slot):
+                end = app("Nat.add", "base", app("Nat.mul", app("word", slot), "width"))
+                return app("LE.le", end, "limit")
+            args = app(app("word", mk("implies", "Nat", "Nat")), *(app(a, "Nat") for a in params))
+            return mk("all", args, mk("implies", span(pos), span(length)))
+        dynamic = kind == "guard"
         if dynamic:
             pos, length = "pos", "len"
             params.extend([pos, length])
+        if kind == "bounded":
+            pos = "pos"
+            params.append(pos)
 
         def fits(n):
             return app("LE.le", app("Nat.add", "base", app("Nat.mul", n, "width")), "limit")
         body = mk("implies", fits(length), fits(app("Nat.succ", pos)))
         if dynamic:
             body = mk("implies", app("LT.lt", pos, length), body)
+        if kind == "bounded":
+            body = mk("implies", app("LE.le", pos, rows[1]), body)
         return mk("all", app(*(app(a, "Nat") for a in params)), body)
 
     def cap(mode, slot):
@@ -170,11 +205,13 @@ def instantiate(groups):
     expr = []
     for i, (label, rows) in enumerate(groups.items(), start=len(CLAIMS)):
         if isinstance(rows, tuple):
-            x, n = rows
-            require((x is None and n is None) or all(type(v) is int and 0 <= v < 2**64 for v in rows),
-                    "invalid element proof")
-            fixed = "false" if x is None else "true"
-            expr.append(f'element("{label}",{i},{fixed},{x or 0},{n or 0})')
+            kind, x, n = rows
+            require(kind in {"array", "guard", "bounded", "count"} and
+                    all(type(v) is int and 0 <= v < 2**64 for v in (x, n)), "invalid element proof")
+            if kind == "count":
+                expr.append(f'countSubstitution("{label}",{i},{x},{n})')
+            else:
+                expr.append(f'element("{label}",{i},.{kind},{x},{n})')
             continue
         args = ",".join(f".{{.key={k},.have=.{h},.need=.{n}}}" for k, h, n in rows)
         expr.append(f'concrete("{label}",{i},&.{{{args}}})')
@@ -182,7 +219,7 @@ def instantiate(groups):
     # of the number of call sites.
     while len(expr) > 1:
         expr = ["(" + " ++ ".join(expr[i:i+2]) + ")" for i in range(0, len(expr), 2)]
-    return 'program()[0..program().len-1] ++ "," ++ d.theory(' + expr[0] + ')[1..]'
+    return 'program()[0..program().len-1] ++ "," ++ theoryTree(' + expr[0] + ')[1..]'
 
 
 

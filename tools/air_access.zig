@@ -16,6 +16,53 @@ fn accessType(w: *Writer, ty: Type, zcu: *Zcu) Writer.Error!void {
     try w.print(",{d},{},{},{}]", .{ @backingInt(base.childType(zcu).toIntern()), p.flags.is_const, opt, plain });
 }
 
+// A defined *representation* is never a grant to dereference a pointer.
+// Stay conservative for pointer-bearing, packed and untagged constants.
+fn accessDefined(value: Value, zcu: *Zcu, depth: usize) bool {
+    const id = value.toIntern();
+    if (depth == 32 or id == .none or value.isUndef(zcu)) return false;
+    switch (zcu.intern_pool.indexToKey(id)) {
+        .aggregate => |a| {
+            for (a.storage.values()) |e| {
+                if (!accessDefined(.fromInterned(e), zcu, depth + 1)) return false;
+            }
+            // Byte string storage has no undef elements.
+            return true;
+        },
+        .opt => |o| return o.val == .none or accessDefined(.fromInterned(o.val), zcu, depth + 1),
+        .un => |u| return u.tag != .none and accessDefined(.fromInterned(u.val), zcu, depth + 1),
+        .err, .int, .float, .enum_tag => return true,
+        .simple_value => return switch (value.typeOf(zcu).zigTypeTag(zcu)) {
+            .bool, .void => true,
+            else => false,
+        },
+        else => return false,
+    }
+}
+
+// Maximum unsigned subscript implied by its representation. A defined
+// int_cast preserves its mathematical value. Never strip a bit_cast here.
+fn accessMax(w: *Writer, air: *const Air, operand: Air.Inst.Ref, zcu: *Zcu) Writer.Error!void {
+    var it = operand;
+    var bits: u16 = 64;
+    const ip = &zcu.intern_pool;
+    for (0..12) |_| {
+        if (it == .none) break;
+        const ty = air.typeOf(it, ip);
+        if (ty.zigTypeTag(zcu) != .int) break;
+        const info = ty.intInfo(zcu);
+        if (info.signedness != .unsigned) break;
+        bits = @min(bits, info.bits);
+        const index = it.toIndex() orelse break;
+        const source = air.instructions.get(@backingInt(index));
+        if (source.tag != .int_cast) break;
+        it = source.data.ty_op.operand;
+    }
+    if (bits >= 64) return w.writeAll("null");
+    const ceiling: u64 = (@as(u64, 1) << @intCast(bits)) - 1;
+    try w.print("{d}", .{ceiling});
+}
+
 // SSA references are nonnegative. Separate defined scalar constants from
 // literal undefined operands and all other non-instruction references.
 fn accessRef(w: *Writer, ref: Air.Inst.Ref, zcu: *Zcu) Writer.Error!void {
@@ -28,10 +75,7 @@ fn accessRef(w: *Writer, ref: Air.Inst.Ref, zcu: *Zcu) Writer.Error!void {
     if (zcu.intern_pool.indexToKey(value.toIntern()) == .int) {
         if (value.getUnsignedInt(zcu)) |n| return w.print("{d}", .{-4 - @as(i128, n)});
     }
-    return w.writeAll(switch (value.typeOf(zcu).zigTypeTag(zcu)) {
-        .int, .bool, .void, .@"enum", .float => "-3",
-        else => "-1",
-    });
+    return w.writeAll(if (accessDefined(value, zcu, 0)) "-3" else "-1");
 }
 
 fn writeInstruction(w: *Writer, air: *const Air, index: Air.Inst.Index, visited: bool, zcu: *Zcu) Writer.Error!void {
@@ -77,6 +121,18 @@ fn writeInstruction(w: *Writer, air: *const Air, index: Air.Inst.Index, visited:
             try accessRef(w, call.callee, zcu);
         },
         .load,
+        .wrap_optional,
+        .wrap_errunion_payload,
+        .wrap_errunion_err,
+        .int_cast,
+        .int_from_ptr,
+        .not,
+        .trunc,
+        .ctz,
+        .clz,
+        .byte_swap,
+        .bit_reverse,
+        .popcount,
         .ptr_cast,
         .bit_cast,
         .optional_payload,
@@ -97,6 +153,38 @@ fn writeInstruction(w: *Writer, air: *const Air, index: Air.Inst.Index, visited:
             try w.writeByte(',');
             try accessType(w, air.typeOfIndex(index, ip), zcu);
         },
+        .aggregate_init => {
+            const ty = air.typeOfIndex(index, ip);
+            const n: usize = @intCast(ty.arrayLen(zcu));
+            const elems: []const Air.Inst.Ref = @ptrCast(air.extra.items[inst.data.ty_pl.payload..][0..n]);
+            try w.writeAll(",[");
+            for (elems, 0..) |elem, i| {
+                if (i != 0) try w.writeByte(',');
+                try accessRef(w, elem, zcu);
+            }
+            try w.writeByte(']');
+        },
+        .union_init => {
+            const u = air.extraData(Air.UnionInit, inst.data.ty_pl.payload).data;
+            try w.writeByte(',');
+            try accessRef(w, u.init, zcu);
+            try w.print(",{d}", .{u.field_index});
+        },
+        .agg_field_val => {
+            const f = air.extraData(Air.StructField, inst.data.ty_pl.payload).data;
+            try w.writeByte(',');
+            try accessRef(w, f.struct_operand, zcu);
+            try w.print(",{d},{}", .{ f.field_index, air.typeOf(f.struct_operand, ip).zigTypeTag(zcu) == .@"struct" });
+        },
+        .array_elem_val => {
+            const op = inst.data.bin_op;
+            try w.writeByte(',');
+            try accessRef(w, op.lhs, zcu);
+            try w.writeByte(',');
+            try accessRef(w, op.rhs, zcu);
+            try w.print(",{d},", .{air.typeOf(op.lhs, ip).arrayLen(zcu)});
+            try accessMax(w, air, op.rhs, zcu);
+        },
         .struct_field_ptr => {
             const f = air.extraData(Air.StructField, inst.data.ty_pl.payload).data;
             try w.writeByte(',');
@@ -105,7 +193,7 @@ fn writeInstruction(w: *Writer, air: *const Air, index: Air.Inst.Index, visited:
             try accessType(w, air.typeOfIndex(index, ip), zcu);
             try w.print(",{d}", .{f.field_index});
         },
-        .ret, .ret_safe, .ret_load, .is_non_null, .is_null => {
+        .ret, .ret_safe, .ret_load, .is_non_null, .is_null, .is_err, .is_non_err => {
             try w.writeByte(',');
             try accessRef(w, inst.data.un_op, zcu);
         },
@@ -124,6 +212,16 @@ fn writeInstruction(w: *Writer, air: *const Air, index: Air.Inst.Index, visited:
         .slice_elem_val,
         .ptr_elem_val,
         .add,
+        .add_wrap,
+        .sub_wrap,
+        .mul,
+        .mul_wrap,
+        .bit_and,
+        .bit_or,
+        .xor,
+        .shl,
+        .shr,
+        .max,
         .sub,
         .min,
         => {
@@ -146,6 +244,10 @@ fn writeInstruction(w: *Writer, air: *const Air, index: Air.Inst.Index, visited:
                 if (base.zigTypeTag(zcu) == .pointer and base.ptrInfo(zcu).flags.size == .one and base.childType(zcu).zigTypeTag(zcu) == .array) {
                     try w.print("{d}", .{base.childType(zcu).arrayLen(zcu)});
                 } else try w.writeAll("null");
+                if (inst.tag == .ptr_elem_ptr) {
+                    try w.writeByte(',');
+                    try accessMax(w, air, bin.rhs, zcu);
+                }
             }
         },
         .loop, .block => {

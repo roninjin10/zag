@@ -27,6 +27,31 @@ mkdir /tmp/example-air
   --semantic-export=/tmp/example-air
 ```
 
+## Check a pointer and its element count
+
+```sh
+./zag check-access tests/span-example --air tests/span-example/air \
+  --record /tmp/spans.json
+```
+
+This [second example](../tests/span-example/src/root.zig) compares two
+callers with the same pointer type. `relayCount` passes `bytes` and its
+`n` to a checked reader. `independentCount` passes `bytes` and a different
+`usize`. The receipt leaves the second caller open because it has no
+evidence that the second count fits. The example also contains a guarded
+optional pointer converted to a slice, a struct passed by value, and a
+256-element table indexed by a widened `u8`. Seven bodies are admitted
+and one remains open. Repeat the fixture capture command in
+`tests/span-example/src` with `-fstrip` and a fresh output directory
+to regenerate this projection.
+
+The V3 exporter retains the operands of aggregate constructors, selected
+scalar operations and the unsigned upper limit on array subscripts, including
+through value-preserving integer casts. It distinguishes defined constants
+recursively, with unknown pointer, union and packed representations left
+opaque. V2 fixtures remain readable. Rebuild the patched compiler for new
+captures. Mixing projection versions in one graph is rejected.
+
 ## Both Guillotine library compilations
 
 Use a clean [Guillotine checkout](https://github.com/evmts/guillotine/tree/2cf86f4ffcdb82a450870753c1ccde5cf079e673)
@@ -105,7 +130,7 @@ static array limits and nested control flow. Unvisited call tags remain
 opaque. An unknown effect blocks the enclosing body. A typed access needs
 a live ordinary object with adequate extent and alignment. Optional pointer
 payloads need a non-null branch. Array element pointers need a constant
-index below the static length. A slice access needs a dominating strict
+index or a proven unsigned upper bound below the static length. A slice access needs a dominating strict
 bound on the same slice and index. The analysis follows private spills
 and checks initialization by subobject. A branch-local initialization
 cannot justify a later read on a different path. Before loops, an explicit
@@ -130,6 +155,21 @@ a private slot. Undefined operands and opaque results cannot justify it.
 `definedActuals` counts these operands on admitted calls. A defined pointer
 value alone grants no permission to dereference it.
 
+For an ordinary many-item pointer followed by a `usize`, the checker can
+infer a requirement for that many readable or writable elements. The
+signature merely suggests a candidate count. Accesses require a matching
+bound or a checked full-span slice construction. Pointer addition is
+limited to the zero displacement in these rules. At a foreign entry the
+policy must name that very count and grant the requested permission. At
+an internal call the binding must forward the original pointer and the
+same count. The receipt's `extents` maps pointer positions to count
+positions. Each `countSubstitutions` row contains the call instruction,
+callee pointer formal and caller count formal. Every `CountXAtYArgZ`
+kernel goal requires the enclosing span limit to imply the forwarded
+span limit for all assignments to caller words, element widths and bases.
+The structural checker establishes those word identities. An unrelated
+count, a nonzero displacement or a missing extent remains open.
+
 Pointer requirements propagate from callee formals to actual arguments
 and their caller roots until stable. Distinct roots must be separated
 where either writes. Two arguments derived from a single root can share
@@ -150,11 +190,17 @@ Rejection propagates back through callers. A separate traversal checks the
 inferred invariant, including cycles, before replay.
 
 [CallClosure.zag](../lib/CallClosure.zag) proves closure and preservation
-along every finite call prefix by induction. For each admitted call with
+along every finite call prefix by induction. `InitializedReads` also proves
+that a borrowed region initialized at entry remains initialized at each
+modeled load. The trace assumptions classify every potentially destructive
+write, separate such writes from required reads and require every other
+step to preserve initialization. Applying these facts to AIR and proving
+initialization of fresh stack slots belong to the structural checker.
+For each admitted call with
 nonempty requirements it also builds a specific entailment. The theorem
 quantifies over an arbitrary permission relation, projects the requested
 capabilities, and demands distinct root keys for conflicting arguments.
-The same logic checks available single-object permissions on admitted
+The same logic checks available cell and counted permissions on admitted
 foreign starts. `TransferXAtYToZ` identifies the caller, instruction and
 callee. `PrefixXAtYToZ` identifies a call in the checked part of an open
 caller. `ForeignX` identifies an export.
@@ -162,7 +208,8 @@ caller. `ForeignX` identifies an export.
 Each `ElementXAtY` proof quantifies over a base address, element width and
 address limit. If the entire span fits, then the one-past end of the
 element also fits. The kernel proves the numerical inequality for fixed
-indices and lengths. For slices the theorem uses `index < length`, supplied
+indices and lengths. For a bounded variable the kernel quantifies over all
+indices up to the extracted ceiling. For slices the theorem uses `index < length`, supplied
 by the structural guard check. These are natural-number bounds. They
 depend on a correct mapping to the enclosing object and target layout.
 

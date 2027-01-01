@@ -6,7 +6,7 @@ is intentionally absent here, including when a Zig call targets an export.
 """
 from collections import defaultdict, deque
 
-from .access_body import READ, WRITE, STORE, UPDATE, merge, region
+from .access_body import READ, WRITE, STORE, UPDATE, merge, region, counted
 from .capture import require
 
 
@@ -27,6 +27,10 @@ def transfer(body, edge, callee, needs):
         if not actual or not region(param) or actual.ty != param:
             return None, "unproved pointer argument " + str(i)
         k = actual.root
+        if param[1] == "many":
+            if (not counted(callee.params, i) or not counted(body.params, k) or actual.path
+                    or len(edge.counts) != len(edge.actual) or edge.counts[i+1] != k+1):
+                return None, "unproved count substitution " + str(i)
         if k < 0:
             if mode != READ:
                 return None, "mutable stack argument"
@@ -101,6 +105,7 @@ def audit_obligations(bodies, active, body, required, local, calls):
     entails = {READ: {READ}, WRITE: {WRITE, STORE}, STORE: {STORE}, UPDATE: {READ, STORE, UPDATE}}
     for p, mode in required.items():
         require(type(p) is int and 0 <= p < len(body.params) and region(body.params[p]) and
+                (body.params[p][1] != "many" or counted(body.params, p)) and
                 mode in entails and (mode == READ or not body.params[p][3]),
                 "invalid permission in access certificate")
     require(all(p in required and m in entails[required[p]] for p, m in local.items()),
@@ -113,6 +118,10 @@ def audit_obligations(bodies, active, body, required, local, calls):
         for p, mode in active[e.target].items():
             ptr = e.actual[p]
             require(ptr is not None and ptr.ty == callee.params[p], "missing typed argument origin")
+            if callee.params[p][1] == "many":
+                require(not ptr.path and counted(callee.params, p) and counted(body.params, ptr.root)
+                        and len(e.counts) == len(e.actual) and e.counts[p+1] == ptr.root+1,
+                        "counted parameter does not forward the same count")
             if ptr.root < 0:
                 require(mode == READ, "private slots can only be borrowed for reading")
             else:
