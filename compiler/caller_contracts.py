@@ -43,7 +43,7 @@ def bind(files, profile, paths, pending, contracts):
 
 def bind_returns(profiles, pending):
     """Require checked return facts for each flat-frame transition we use."""
-    from .frame_regions import ABI, STEP
+    from .frame_regions import ABI, STEP, STEP_SPACE
     frame = profiles["frame"]
     required = {}
     for name, (arguments, _) in ABI.items():
@@ -54,6 +54,8 @@ def bind_returns(profiles, pending):
             for key in ("stack", "mem"):
                 if key in params:
                     facts.append("initialized " + key + " on return")
+        if name in STEP_SPACE:
+            facts.extend(("step pc advance", "step stack footprint"))
         if name in (*STEP, "evmRun", "evmStep"):
             facts.extend(("ret initialized range", "revert initialized range", "running pc invariant"))
         if name == "chargeGasAndGrowMem":
@@ -82,8 +84,8 @@ def bind_returns(profiles, pending):
             "missing modeled frame return")
     del frame["return_spans"]
     frame["return_paths"] = dict(paths)
-    for key in ("frame", "local_frame"):
-        for edge in profiles[key]["caller_contracts"]:
+    for key in ("frame", "local_frame", "local_steps", "local_arrays"):
+        for edge in profiles.get(key, {}).get("caller_contracts", []):
             callee = edge["callee"].split(".")[-1]
             require(callee in required, f"unknown pointer callee {callee}")
             evidence = {}
@@ -95,18 +97,21 @@ def bind_returns(profiles, pending):
                 edge["return_evidence"] = evidence
 
 
-def check_direct_calls(files, reports, stack_files, copy_files):
+def check_direct_calls(files, reports, stack_files, copy_files, frame_files=()):
     """Count direct spellings in selected modules independently of the readers.
 
     No resolution of aliases, function pointers or generic instantiations is
     implied. A second call on the same line is still a second obligation.
     """
+    from .frame_regions import ABI
+
     def selected(path, name):
-        return ((path in stack_files and name.endswith("_unsafe"))
+        return ((path in frame_files and name in ABI)
+                or (path in stack_files and name.endswith("_unsafe"))
                 or (path in copy_files and name in {"copySmall", "copyEnds"}))
 
     calls = Counter()
-    for path in sorted(set(stack_files) | set(copy_files)):
+    for path in sorted(set(stack_files) | set(copy_files) | set(frame_files)):
         ts = tokenize(files[path])
         for i, ((name, line), (punct, _)) in enumerate(zip(ts, ts[1:])):
             if punct == "(" and selected(path, name) and (not i or ts[i-1][0] != "fn"):

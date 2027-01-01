@@ -105,6 +105,13 @@ jobs:
           edges = [dict(profile=k, **c) for k, p in r["profiles"].items() for c in p["caller_contracts"]]
           frame = r["profiles"]["frame"]
           assert len(frame["caller_contracts"]) == 61
+          for key, count in (("local_frame", 3), ("local_arrays", 15), ("local_steps", 12)):
+              profile = r["profiles"][key]
+              assert len(profile["caller_contracts"]) == count and not profile["external_preconditions"]
+          for name in ("stepMemory", "stepMcopy", "stepDataOps"):
+              for path in frame["return_paths"][name]:
+                  for kind in ("step pc advance", "step stack footprint"):
+                      assert path["evidence"][kind]
           assert frame["exit_counts"] == {k:len(v) for k,v in frame["return_paths"].items()}
           assert r["trace_theorems"][-1] == "StackPrefixes"
           for name in ("regions.html", "focus.html"):
@@ -119,7 +126,7 @@ jobs:
           print("Both source and installed checks passed.", r["replay"])
           print(len(r["zig_inputs"]), "input files,", len(r["other_src_zig_files"]), "other src Zig files.")
           print("Download guillotine-regions for the offline report and JSON receipt.")
-          print(len(edges), "conditional caller implications, including 61 flat-frame pointer calls.")
+          print(len(edges), "conditional caller implications, including 61 internal and 30 local test calls in the flat core.")
           print("Open obligations")
           for item in r["scope"]["blockers"]:
               print("-", item)

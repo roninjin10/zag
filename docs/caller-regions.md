@@ -46,7 +46,37 @@ memory length and initialization knowledge.
 
 A separate count over the function tokens must match the caller, line and
 target of all 61 direct pointer-bearing calls in the selected core. The
-three calls in the upstream test have their own profile, `local_frame`.
+three calls in the upstream interpreter test have their own profile,
+`local_frame`. In [the memory tests](https://github.com/evmts/guillotine/blob/2cf86f4ffcdb82a450870753c1ccde5cf079e673/src/core/verified_evm_mem.zig#L290-L437),
+`local_arrays` covers 15 calls and `local_steps` covers 12. A second
+token count across all four files includes tests and requires evidence
+at all 91 direct sites. This count concerns the 18 named pointer-taking
+procedures in the flat interpreter.
+
+### Why the 16-word test stack is sufficient
+
+The interpreter roots still require a 1,024-word stack. The direct
+step callers have smaller requirements, checked against the same
+function bodies. For input height `sp` in 0…1,024, `stepMemory` and
+`stepMcopy` can access the existing prefix. `stepDataOps` may push a
+word, giving an upper bound of `min(sp + 1, 1024)` words. At full height
+the push path exits before writing. The callee's indexed reads and writes
+use this bound. Every modeled return must also respect it.
+
+These three routines receive an opcode or implement a fixed operation.
+They do not fetch the next opcode. Their entry rule is
+`pc ≤ code_len + 32`, leaving one increment within the root invariant
+`pc ≤ code_len + 33`. The other opcode steps use `pc < code_len`.
+Every exit proves that the counter advances by at most one. The
+[caller reader](../compiler/step_entry.py) joins all return statuses
+using these bounds. The array initializers establish that every physical
+cell is readable. A test's expected status, gas or output value adds no
+assumptions. Inspect one data call with the following command.
+
+```sh
+./zag check-regions "$G" --plan --explain src/core/verified_evm_mem.zig:410
+```
+
 For each modeled exit the driver checks the kind and multiplicity of the
 return obligations before deduplication. It rejects a missing exit record.
 The source reader still determines which paths exist. The kernel checks

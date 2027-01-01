@@ -179,7 +179,7 @@ initialized input bytes and a 64-bit address space. The ten initialized
 registers specify a stack height at most 1,024, a memory length no greater
 than capacity, and a PC no greater than code length plus 33. Capacity and
 code length are at most `0xffffff`, calldata and returndata lengths at most
-`0xffffffff`. Provide 1,024 stack words, an initialized stack prefix through
+`0xffffffff`. For the interpreter roots, provide 1,024 stack words, an initialized stack prefix through
 the height, memory initialized through its length, and buffers covering all
 declared lengths. For dispatch, supply the initialized jump bitmap covering
 the code. The separate bitmap builder only needs readable code and writable

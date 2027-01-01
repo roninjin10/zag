@@ -50,6 +50,20 @@ class Regions(unittest.TestCase):
                 elif callee.startswith("Stack."):
                     self.assertIn(callee.split(".")[-1], self.profiles["stack"]["methods"])
 
+    def test_local_calls_have_real_return_evidence(self):
+        frame = self.profiles["frame"]
+        for name in ("local_arrays", "local_steps", "local_frame"):
+            for edge in self.profiles[name]["caller_contracts"]:
+                self.assertTrue(edge["goals"])
+                if edge["callee"] in r.frame_regions.STEP_SPACE:
+                    for kind in ("step pc advance", "step stack footprint"):
+                        facts = {n for path in frame["return_paths"][edge["callee"]]
+                                 for n in path["evidence"][kind]}
+                        self.assertTrue(facts)
+                        self.assertEqual(set(edge["return_evidence"][kind]), facts)
+        self.assertEqual(sum(len(self.profiles[p]["caller_contracts"]) for p in
+                             ("frame", "local_frame", "local_steps", "local_arrays")), 91)
+
     def test_comptime_handler_identity(self):
         entries = r.inventory(self.files, self.profiles, self.sites)[r.STACKOPS]
         funcs = [row for row in entries if row["name"].endswith(".pushHandler")]

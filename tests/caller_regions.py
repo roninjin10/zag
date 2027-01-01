@@ -6,7 +6,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from compiler import caller_contracts as cc, frame_entry as local, frame_regions as f, regions as r
+from compiler import step_entry, caller_contracts as cc, frame_entry as local, frame_regions as f, regions as r
 
 
 class Callers(unittest.TestCase):
@@ -133,6 +133,43 @@ class Callers(unittest.TestCase):
         for end, _ in paths:
             self.assertEqual(end.regs["mem_len"], "r3")
             self.assertEqual(end.initialized["mem"], "prefix")
+
+    def test_direct_step_footprints(self):
+        from reservation_regions import evaluate
+        engine = f.Checker(self.files, lambda *a: None)
+        for name, expression in f.STEP_SPACE.items():
+            self.assertEqual(engine.start(name)[0].env["stack"].length, expression)
+            for sp in (0, 1, 3, 15, 16, 1023, 1024):
+                want = min(sp + (name == "stepDataOps"), 1024)
+                self.assertTrue(evaluate(f"{expression} == {want}", {"r1":sp}))
+        for name in ("evmRun", "evmStep"):
+            self.assertEqual(engine.start(name)[0].env["stack"].length, "1024")
+
+    def test_actual_step_caller_uses_local_capacity(self):
+        def parse(before=None, after=None):
+            files = self.files.copy()
+            if before:
+                self.assertIn(before, files[f.CORE[1]])
+                files[f.CORE[1]] = files[f.CORE[1]].replace(before, after)
+            claims = []
+            profile = step_entry.analyze(files, lambda *args:claims.append(args))
+            self.assertEqual(Counter(c["callee"] for c in profile["caller_contracts"]),
+                             {"stepMemory":7, "stepDataOps":4, "loadBeWord":1})
+            return claims
+        original = parse()
+        self.assertEqual(original, parse(b"Status.stack_underflow, stepMemory", b"Status.running, stepMemory"))
+        self.assertTrue(any(kind == "requires stepDataOps capacity stack" and goal.endswith("<= 16")
+                            for _, _, kind, _, goal in original))
+        # The local array accesses use slots 0, 1 and 2. Three physical
+        # words are insufficient for the data helper's generic push case.
+        changed = parse(b"stack: [16]", b"stack: [3]")
+        from reservation_regions import evaluate
+        self.assertTrue(any(kind == "requires stepDataOps capacity stack" and not evaluate(goal, {})
+                            for _, _, kind, _, goal in changed))
+        with self.assertRaises(ValueError):
+            parse(b"var stack: [16]u256 = @splat(0);", b"var stack: [16]u256 = undefined;")
+        with self.assertRaises(ValueError):
+            parse(b"&code, &calldata, &returndata", b"&code, &returndata, &calldata")
 
     def test_missing_duplicate_at_same_location(self):
         raw = b"fn copySmall() void {}\nfn two() void {copySmall(); copySmall();}"

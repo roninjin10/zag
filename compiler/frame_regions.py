@@ -24,6 +24,10 @@ CONST = "[*]const u8"
 REG = "[*]u64"
 STACK = "[*]u256"
 FRAME = (REG, STACK, BYTE, CONST, CONST, CONST, CONST)
+# The memory steps never push. The data step may push exactly one word,
+# unless already at the limit. 1024 - (1023 - sp) uses Nat subtraction
+# and is min(sp+1, 1024) for every legal incoming height.
+STEP_SPACE = {"stepMemory":"r1", "stepMcopy":"r1", "stepDataOps":"(1024 - (1023 - r1))"}
 STEP = ("stepArithBasic", "stepArithExt", "stepCmpBitwise", "stepStack",
         "stepControlFlow", "stepMcopy", "stepMemory", "stepDataOps")
 # Summaries are positional. A rename or reorder cannot change the reference
@@ -172,7 +176,7 @@ class Checker:
         f = self.fs[name]
         regs = {r: f"r{i}" for i, r in enumerate(REGS)}
         s = State({}, regs)
-        lengths = {"regs": "10", "stack": "1024", "mem": "r4", "code": "r5",
+        lengths = {"regs": "10", "stack": STEP_SPACE.get(name, "1024"), "mem": "r4", "code": "r5",
                    "valid_jd": "r5", "calldata": "r6", "returndata": "r7",
                    "buf": "buf_len", "src": "src_len", "dst": "dst_len"}
         if name == "markJumpDests":
@@ -195,7 +199,12 @@ class Checker:
         if "regs" in s.env:
             s.facts += ("r1 <= 1024", "r3 <= r4", f"r4 <= {LIMIT}", f"r5 <= {LIMIT}",
                         "r6 <= 4294967295", "r7 <= 4294967295", f"r2 <= {MAX}")
-            s.facts += (("r0 < r5",) if name in STEP else ("r0 <= r5 + 33",))
+            if name in STEP_SPACE:
+                # Direct calls do not fetch an opcode. Reserve one pc
+                # increment within the invariant used by shared helpers.
+                s.facts += ("r0 <= r5 + 32",)
+            else:
+                s.facts += (("r0 < r5",) if name in STEP else ("r0 <= r5 + 33",))
         if name == "memmoveBytes":
             s.initialized["mem"] = "(src_off + size)"
             s.facts += ("src_off + size <= r4", "dst_off + size <= r4", f"r4 <= {LIMIT}")
@@ -228,6 +237,9 @@ class Checker:
         if "regs" not in s.env:
             return
         self.frame(s, line, "exit invariant")
+        if self.fn in STEP_SPACE:
+            self.need(s, line, "step pc advance", f"{s.regs['pc']} <= r0 + 1")
+            self.need(s, line, "step stack footprint", f"{s.regs['sp']} <= {STEP_SPACE[self.fn]}")
         for k, slot in (("stack", "sp"), ("mem", "mem_len")):
             if k in s.env:
                 self.need(s, line, "initialized " + k + " on return", f"{s.regs[slot]} <= {s.initialized[k]}")
@@ -374,6 +386,7 @@ class Checker:
             require(self.fn in ("evmRun", "evmStep", "stepMemory"),
                     "unexpected call to a frame transition")
             status = self.fresh(s, 8)
+            old_pc, old_sp = s.regs["pc"], s.regs["sp"]
             for key in ("pc", "gas", "sp", "out_offset", "out_size"):
                 s.regs[key] = self.fresh(s, 64)
             # Only transitions receiving memory can call the growth helper.
@@ -382,6 +395,9 @@ class Checker:
                 s.regs["mem_len"] = self.fresh(s, 64)
                 s.initialized["mem"] = s.regs["mem_len"]
             s.facts += (f"{s.regs['sp']} <= 1024", f"{s.regs['mem_len']} <= r4")
+            if self.fn == "stepMemory":
+                require(name == "stepMcopy", "unexpected nested step")
+                s.facts += (f"{s.regs['pc']} <= {old_pc} + 1", f"{s.regs['sp']} <= {old_sp}")
             s.initialized["stack"] = s.regs["sp"]
             output = f"{s.regs['out_offset']} + {s.regs['out_size']} <= {s.regs['mem_len']}"
             ret, revert = self.const["Status.ret"], self.const["Status.revert"]
@@ -709,7 +725,9 @@ class Checker:
                 "Live, disjoint, aligned regions for the duration of the call. No concurrent mutation.",
                 "Initialized registers, input bytes, stack[0..sp] and memory[0..mem_len].",
                 "For evmStep and evmRun supply the initialized jump bitmap produced by markJumpDests.",
-                "10 u64 registers, 1024 u256 stack slots, sp <= 1024. pc <= code_len + 33.",
+                "10 u64 registers, sp <= 1024 and pc <= code_len + 33. Interpreter roots require 1024 u256 stack slots. "
+                "Direct memory steps need the live stack, data steps up to one additional slot. "
+                "stepMemory, stepMcopy and stepDataOps require pc <= code_len + 32. Other opcode steps require pc < code_len.",
                 "mem_len <= mem_cap <= 0xffffff, code_len <= 0xffffff, calldata and returndata lengths <= 0xffffffff.",
                 "Byte buffers cover the declared capacities and lengths, jump bitmap covers code_len.",
                 "64-bit usize, 32-byte u256 stride. Each exclusive byte end is at most 2^64.",
