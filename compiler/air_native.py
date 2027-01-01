@@ -37,6 +37,9 @@ def read_policy(work, policy, timeout):
 
 def check(src, directory, contracts, *, prove_arguments=False):
     selected, files, bindings = {}, {}, {}
+    wrappers = {k: v for k, v in contracts.items() if "forward" in v}
+    require(not wrappers or prove_arguments, "forwarding requires incoming caller proofs")
+    contracts = {k: v for k, v in contracts.items() if k not in wrappers}
     ids, schemas = set(), set()
     for p in sorted(directory.glob("*.json")):
         require(p.is_file() and not p.is_symlink(), "expected ordinary record")
@@ -78,7 +81,7 @@ def check(src, directory, contracts, *, prove_arguments=False):
                     sources={k: regions.digest(v) for k, v in files.items()})
     if prove_arguments:
         from .air_arguments import project
-        evidence["incoming"] = project(proof, src, directory, contracts, roots)
+        evidence["incoming"] = project(proof, src, directory, contracts, roots, wrappers=wrappers)
     return proof, evidence
 
 
@@ -96,6 +99,13 @@ def verify(src, directory, work, policy, timeout, *, prove_arguments=False):
         boundary.append("Incoming proofs cover the scalar requirements of the listed calls assuming defined "
                         "caller execution and well-typed operands. The enclosing callers and the indicated "
                         "pointer and slice regions remain unverified.")
+        if evidence["incoming"].get("forwarding"):
+            boundary.append("Forwarded conditions apply only along the listed direct paths into each wrapper. "
+                            "Other entries and opaque arguments remain unverified.")
+        if evidence["incoming"]["frameReview"]:
+            boundary.append("Region transfers prove spatial implications only. Each caller still owes the listed "
+                            "entry bounds, live readable storage, and preservation through the call. "
+                            "The frame review lists candidate effects and does not discharge them.")
     return dict(format="zag/air-native/1", complete=False, status="conditional", boundary=boundary,
                 policy=regions.digest(policy), libraries={n: regions.digest(b) for n, b in libs.items()},
                 goals=[asdict(g) for g in proof.goals], sites=proof.sites, theory=theory, replay=replay,

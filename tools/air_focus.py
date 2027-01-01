@@ -3,12 +3,18 @@ import json
 import re
 
 
-def focus(source, selection, *, callers=False):
+def match(selection):
     names = selection.split(",")
     if not all(re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]*", n) for n in names):
         raise ValueError("expected comma-separated function names for ZAG_AIR_FOCUS")
-    guard = " or\n        ".join("std.mem.endsWith(u8, name, " + json.dumps("." + n) + ")"
+    return " or\n        ".join("std.mem.endsWith(u8, name, " + json.dumps("." + n) + ")"
                                  for n in names)
+
+
+def focus(source, selection, *, callers=False, via=None):
+    guard = match(selection)
+    if via and not callers:
+        raise ValueError("ZAG_AIR_VIA requires ZAG_AIR_CALLERS=1")
     for anchor, new in [
         ("    const name = nav.fqn.toSlice(ip);\n    const declaration =",
          "    const name = nav.fqn.toSlice(ip);\n    if (!(" + guard + ")) return;\n    const declaration ="),
@@ -21,7 +27,7 @@ def focus(source, selection, *, callers=False):
             raise ValueError("unexpected Zean encoder at " + anchor)
         source = source.replace(anchor, new)
     if callers:
-        source = caller_export(source, guard)
+        source = caller_export(source, guard, match(selection + "," + via) if via else guard)
     # Match selectors before appending the compiler's specialization ID.
     marker = "    const selected = " if callers else "    if (!("
     source = source.replace(marker + guard, marker + guard.replace("u8, name,", "u8, nav.fqn.toSlice(ip),"))
@@ -120,10 +126,10 @@ def indexed(source):
     return source
 
 
-def caller_export(source, guard):
+def caller_export(source, guard, incoming):
     """Export an independent scalar projection at direct callers."""
     i = source.index("pub fn captureFunction(")
-    source = source[:i] + PROJECT.replace("SELECT", guard) + source[i:]
+    source = source[:i] + PROJECT.replace("SELECT", incoming) + source[i:]
     a = '    const path = try std.mem.print(&path_buffer, "{x}.json", .{&hash});'
     b = r'    try w.writeAll("{\"schema\":\"zag.air-focus.v1\",\"capturePoint\":\"after-sema-before-legalize\",\"name\":");'
     c = r'    try w.writeAll(",\"signature\":{\"callingConvention\":");'
@@ -182,13 +188,22 @@ fn writeProjection(w: *Writer, air: *const Air, index: Air.Inst.Index, visited: 
         .add, .sub, .int_cast, .bit_cast, .trunc, .bit_and,
         .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte,
         .wrap_optional, .optional_payload, .is_non_null, .is_null,
+        .slice_len, .slice_ptr, .slice, .ptr_add,
         => return writeInstruction(w, air, index, true, zcu),
         else => {},
     }
     const ty = air.typeOfIndex(index, &zcu.intern_pool);
     try w.print("{{\"index\":{d},\"tag\":", .{@backingInt(index)});
     try json(w, @tagName(inst.tag));
-    if (ty.zigTypeTag(zcu) == .int) {
+    if (inst.tag == .arg) try w.print(",\"zirParameterIndex\":{d}", .{inst.data.arg.zir_param_index});
+    if (inst.tag == .store) {
+        if (inst.data.bin_op.lhs.toIndex()) |dst| {
+            try w.print(",\"destination\":{d}", .{@backingInt(dst)});
+        }
+    }
+    if (ty.zigTypeTag(zcu) == .int or (inst.tag == .arg and ty.zigTypeTag(zcu) == .pointer and
+        ty.isSlice(zcu) and ty.childType(zcu).toIntern() == .u8_type))
+    {
         try w.writeAll(",\"type\":");
         try writeType(w, ty, zcu);
     }

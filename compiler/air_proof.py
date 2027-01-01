@@ -23,6 +23,11 @@ def bits(t):
     return 1 if t == "bool" else int(t[1:])
 
 
+def scalar_max(t):
+    # Logical encoding of ?u8. This is never used to read or write its ABI bytes.
+    return 256 if t == "?u8" else 2**bits(t) - 1
+
+
 def subst(expr, env, predicate=True):
     require(isinstance(expr, str) and re.fullmatch(r"[a-z0-9_ +*/()=!<>-]+", expr),
             "expected an ASCII arithmetic formula")
@@ -211,7 +216,7 @@ class Proof:
 
     def fresh(self, s, t):
         v = f"x{next(self.serial)}"
-        s.facts += (f"{v} <= {2**bits(t)-1}",)
+        s.facts += (f"{v} <= {scalar_max(t)}",)
         return v
 
     def verify(self):
@@ -229,7 +234,7 @@ class Proof:
                 s.facts += (f"({cap}) * {bits(t[2])//8} <= {MAX}",)
             else:
                 self.args[i] = f"p{i}"
-                s.facts += (f"p{i} <= {2**bits(t)-1}",)
+                s.facts += (f"p{i} <= {scalar_max(t)}",)
         for i in c.slots:
             s.facts += (f"r{i} <= {2**bits(c.params[c.track][2])-1}",)
         s.facts += tuple(subst(f, env) for f in c.requires)
@@ -262,6 +267,8 @@ class Proof:
         return val
 
     def value(self, s, ref):
+        if ref["kind"] == "optionalValue":
+            return "256" if ref["payload"] is None else self.value(s, ref["payload"])
         if ref["kind"] == "bytes":
             return ByteArray(len(ref["data"]))
         if ref["kind"] == "unit":
@@ -401,7 +408,7 @@ class Proof:
                       *(negate(subst(f, env)) for f in c.either[:-1]))
         for i, t in enumerate(c.params):
             if not isinstance(t, tuple):
-                self.need(s, f"requires {name} argument {i}", f"{env[f'p{i}']} < {2**bits(t)}")
+                self.need(s, f"requires {name} argument {i}", f"{env[f'p{i}']} < {scalar_max(t)+1}")
         if name in self.group:
             require(c.decreases is not None and self.c.decreases is not None,
                     "recursive AIR calls require a decreases measure for each function")
@@ -561,6 +568,14 @@ class Proof:
             return Ptr(i["index"], local=True)
         if "operand" in i:
             a = self.value(s, i["operand"])
+            if tag in ("is_non_null", "is_null"):
+                some, none = f"{a} < 256", f"{a} == 256"
+                return Predicate(some, none) if tag == "is_non_null" else Predicate(none, some)
+            if tag == "optional_payload":
+                self.need(s, "optional payload present", f"{a} < 256")
+                return a
+            if tag == "wrap_optional":
+                return a
             if tag == "load":
                 return self.access(s, a, t)
             if tag == "ptr_slice_len_ptr":

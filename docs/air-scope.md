@@ -100,6 +100,67 @@ functions’ memory operations remain open. Unsupported or indirect calls may
 not be present in the caller records. The overall report retains
 `complete: false`.
 
+## Follow a return and a wrapper
+
+The [shared policy](../examples/guillotine/Shared.zag) adds a producer and
+a wrapper to the three focused functions.
+
+* Zag checks each resolved body of `fusablePushSize`. A present result
+  is at most 32. To use that fact in a caller, Zag follows the payload
+  back to the exact call instruction. It can follow a flat block with
+  one value-producing exit and one return. The producer must have no
+  entry conditions or memory inputs. Projected callers still assume
+  the payload extraction is defined.
+* `pushValuePadded` forwards its third argument. Its `forward` policy
+  requires a width at most 32. Zag checks this at every captured direct
+  incoming site for the particular specialization. It then uses that
+  premise at the outgoing call to `pushValueSlow`. Each wrapper must
+  have both incoming and outgoing sites. Nested or circular forwarding
+  fails. The first argument, marked `opaque`, and the rest of the
+  wrapper body remain open.
+
+```sh
+ZAG_AIR_CALLERS=1 ZAG_AIR_VIA=pushValuePadded \
+  ZAG_AIR_FOCUS=pushValueSlow,readWordFromSlice,bitmapLen,fusablePushSize \
+  tools/build-air .zag/shared-compiler
+python3 tools/guillotine_air.py "$GUILLOTINE" .zag/incoming-shared \
+  --target shared --zig-air .zag/shared-compiler/install/bin/zig \
+  --policy examples/guillotine/Shared.zag --prove-arguments --capture
+```
+
+On the pinned shared-library build the kernel accepted 58 selected
+function bodies under their contracts. The capture includes 755 direct
+incoming sites from 200 callers. All 389 width alternatives at
+`pushValueSlow` and four incoming requirements at `pushValuePadded`
+passed. For example, `fusionDataIn` passes the width from a successful
+`fusablePushSize` call. Two other sites use the wrapper contract. There
+are still 429 open slice inputs and four opaque wrapper arguments.
+
+The `incoming.forwarding` entries link indices into `incoming.sites`.
+Each site's `resultSources` lists producer instructions in its caller.
+The kernel checks individual implications. The exporter and verifier
+connect them using the source digest, configuration and compiled function ID.
+
+### Track the storage still required
+
+For read-only byte slices, `regionTransfers` distinguishes an unchanged
+input from a view derived from its pointer, offset and length. The checker
+records the source parameter and the exact arithmetic premises a caller
+must establish. It proves the end address fits and every byte in the
+callee slice lies in the caller's range and initialized prefix, conditional
+on those premises. For a view `code[0..limit]`, the caller still owes
+`limit <= code.len`. A separate load of another slice gives no such identity.
+
+These transfers stay in `unprovedRegions`. The source storage must be
+live, readable and preserved. The `frameReview` index lists candidate
+effects in the entire caller, including alternative paths and operations
+after the use. It omits direct stores to stack allocations.
+An empty list is insufficient to establish preservation.
+
+Use `--require-complete` to reject partial results in automation.
+The report is written before the command fails. Both native examples
+currently fail this gate.
+
 ## Inventory both module graphs
 
 ```sh
@@ -144,6 +205,24 @@ match says nothing about allocation lifetime or what a caller supplies.
 No inventory record can satisfy a precondition. Verification requires a
 fresh proof-mode capture and successful replay of every corresponding goal.
 
+
+## Cross-check observed direct calls
+
+Pass `--against-scope .zag/native-scope/shared.json` to a shared
+`--prove-arguments` run to compare its incoming calls with a separate
+compact inventory. Use `evmc.json` for indexed EVMC captures. For a
+fresh check the revision, adapter, Zig version, target and configuration
+must agree. Offline checks depend on the selected fixture and only bind
+its referenced sources. The original v1 EVMC sample lacks indexed IDs.
+
+The comparison groups outside callers by display name and the list of
+instruction positions and target names. It retains duplicate groups.
+Build-local IDs can change, so a match establishes agreement on these
+observations only. It cannot distinguish permutations of identically named
+specializations across builds. The checker also counts all selected bodies
+and wrappers. Missing groups fail the comparison even if all the remaining
+implications pass. Unknown sites stay open, and no proof relies on the
+inventory for a memory fact.
 
 ## Measured coverage
 

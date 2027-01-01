@@ -79,6 +79,47 @@ class AirContracts(unittest.TestCase):
         self.assertIn("<", site["goal"])
         self.assertTrue(any(s["kind"] == "read p0" for s in p.sites))
 
+    def test_optional_result_requires_a_presence_proof(self):
+        opt = dict(kind="optionalScalar", child=U8, layout=dict(kind="abi", bytes=2, alignment=1))
+        none = dict(kind="optionalValue", type=opt, payload=None)
+        boolean = dict(kind="bool")
+        self.leaf = record("root.fetch", 2, [0, 1, 5], [
+            inst(0, "arg", U8, zirParameterIndex=0),
+            inst(1, "cmp_lte", boolean, lhs=ref(0), rhs=lit(32)),
+            inst(2, "wrap_optional", opt, operand=ref(0)),
+            inst(3, "ret", operand=ref(2)),
+            inst(4, "ret", operand=none),
+            inst(5, "cond_br", condition=ref(1), thenBody=[2, 3], elseBody=[4]),
+        ])
+        self.leaf["signature"]["returnType"] = opt
+        self.entry = record("root.run", 1, [0, 1, 2, 6], [
+            inst(0, "arg", U8, zirParameterIndex=0),
+            inst(1, "call", opt, callee=dict(kind="function", identity=identity("root.fetch")),
+                 arguments=[ref(0)]),
+            inst(2, "is_non_null", boolean, operand=ref(1)),
+            inst(3, "optional_payload", U8, operand=ref(1)),
+            inst(4, "ret", operand=ref(3)),
+            inst(5, "ret", operand=lit(0)),
+            inst(6, "cond_br", condition=ref(2), thenBody=[3, 4], elseBody=[5]),
+        ])
+        self.spec = {"root.fetch": {"when": [[["result < 256"], ["result <= 32"]]]},
+                     "root.run": {"ensures": ["result <= 32"]}}
+        p = self.prove()
+        self.assertTrue(any(s["kind"] == "optional payload present" for s in p.sites))
+        if NATIVE:
+            replay(self.dir, p)
+            self.entry["instructions"][2]["tag"] = "is_null"
+            with self.assertRaisesRegex(ValueError, "optional payload present"):
+                replay(self.dir, self.prove())
+            self.entry["instructions"][2]["tag"] = "is_non_null"
+            self.leaf["instructions"][1]["rhs"] = lit(33)
+            with self.assertRaisesRegex(ValueError, "conditional return"):
+                replay(self.dir, self.prove())
+        none["payload"] = dict(lit(1), type=U64)
+        self.leaf["instructions"][4]["operand"] = none
+        with self.assertRaisesRegex(Unsupported, "invalid optional byte"):
+            self.prove()
+
     def test_refuse_vacuous_binding_errors(self):
         for spec in ({"requires": ["ｐ１ < n0"]}, {"requires": ["x < n0"]}, {"sizes": {"1": "8"}}, {"require": []},
                      {"loops": {"7": {}}}, {"writes": [2]}, {"ensures": ["o0 == 1"]}):

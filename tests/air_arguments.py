@@ -5,11 +5,11 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from air_contracts import NATIVE, U64, replay
+from air_contracts import NATIVE, U64, pointer, replay
 from air_graph import FILES, U8, identity, inst, lit, record, ref
-from compiler.air_arguments import project
+from compiler.air_arguments import Projection, present_facts, project
 from compiler.air_graph import _CONFIG
-from compiler.air_proof import Proof
+from compiler.air_proof import Contract, Proof
 from compiler.capture import Unsupported
 
 
@@ -66,6 +66,41 @@ class Incoming(unittest.TestCase):
         with self.assertRaisesRegex(Unsupported, "incomplete caller projection walk"):
             self.prove()
 
+    def test_caller_region_keeps_its_entry_obligations(self):
+        view, ptr = pointer("slice", True), pointer("many", True)
+        view["layout"]["bytes"] = 16
+        self.callee["signature"]["parameters"] = [view]
+        self.contract = {}
+        self.record["instructions"] = [
+            dict(index=0, tag="arg", type=view, zirParameterIndex=1, opaque=True),
+            dict(index=1, tag="arg", type=U64, zirParameterIndex=2, opaque=True),
+            inst(2, "slice_ptr", ptr, operand=ref(0)),
+            inst(3, "ptr_add", ptr, lhs=ref(2), rhs=dict(lit(4), type=U64)),
+            inst(4, "slice", view, lhs=ref(3), rhs=ref(1)),
+            inst(5, "call", U8, arguments=[ref(4)],
+                 callee=dict(kind="function", identity=identity("root.consume"))),
+        ]
+        self.record["body"] = list(range(6))
+        p, data = self.prove()
+        site, = data["sites"]
+        region, = site["regionTransfers"]
+        self.assertEqual(site["unprovedRegions"], [0])
+        self.assertEqual(region["sourceParameter"], 1)
+        self.assertEqual(region["requires"][-1], "4 + p1 <= n0")
+        self.assertEqual(len(region["goals"]), 3)
+        self.assertEqual(site["scalarGoals"], [])
+        self.assertEqual(data["frameReview"]["8"]["call"], [5])
+        if NATIVE:
+            replay(self.work, p)
+        self.record["instructions"][5]["arguments"] = [ref(0)]
+        _, data = self.prove()
+        direct, = data["sites"][0]["regionTransfers"]
+        self.assertEqual((direct["offset"], direct["length"]), ("0", "n0"))
+        self.record["instructions"][0]["tag"] = "load"
+        _, data = self.prove()
+        self.assertEqual(data["sites"][0]["regionTransfers"], [])
+        self.assertEqual(data["sites"][0]["unprovedRegions"], [0])
+
     def test_build_id_selects_its_actual_callee(self):
         self.record.update(schema="zag.air-caller.v2", name="root.dispatch#8")
         target = self.record["instructions"][3]["callee"]["identity"]
@@ -97,6 +132,74 @@ class Incoming(unittest.TestCase):
             self.record["body"] = [0, 2, 1]
             with self.assertRaisesRegex(ValueError, "incoming scalar requirement"):
                 replay(self.work, self.prove()[0])
+
+    def test_only_unconditional_optional_producer(self):
+        self.callee["signature"]["returnType"] = dict(
+            kind="optionalScalar", child=U8, layout=dict(kind="abi", bytes=2, alignment=1))
+        rule = {"when": [[["result < 256"], ["result <= 32"]]]}
+        self.assertEqual(present_facts(Contract(self.callee, rule)), ("result <= 32",))
+        for key, value in (("requires", ["p0 <= 32"]), ("either", ["p0 <= 32", "p0 == 64"])):
+            self.assertFalse(present_facts(Contract(self.callee, {**rule, key: value})))
+        self.assertFalse(present_facts(Contract(self.callee, {"when": [[["result < 32"], ["result <= 31"]]]})))
+
+    def test_short_circuit_needs_a_unique_feasible_arm(self):
+        boolean = dict(kind="bool")
+        nodes = [
+            dict(index=0, tag="load", opaque=True, type=U8),
+            inst(1, "cmp_gte", boolean, lhs=ref(0), rhs=lit(96)),
+            inst(2, "block", boolean, body=[6]),
+            inst(3, "cmp_lte", boolean, lhs=ref(0), rhs=lit(127)),
+            inst(4, "br", target=2, operand=ref(3)),
+            inst(5, "br", target=2, operand=dict(lit(0), type=boolean)),
+            inst(6, "cond_br", condition=ref(1), thenBody=[3, 4], elseBody=[5]),
+        ]
+        p = Projection(nodes)
+        p.condition(ref(2), True, set())
+        self.assertIn("v0 <= 127", p.facts)
+        self.assertIn("v0 >= 96", p.facts)
+        nodes[5]["operand"]["value"] = 1
+        p = Projection(nodes)
+        p.condition(ref(2), True, set())
+        self.assertFalse(p.facts)
+
+    def test_forwarding_checks_each_path(self):
+        self.record.update(schema="zag.air-caller.v2", name="root.dispatch#8")
+        call = self.record["instructions"][3]
+        call["callee"]["identity"]["name"] = "root.pass#9"
+        self.callee.update(name="root.consume#13", schema="zag.air-focus.v2")
+        wrapper = dict(self.record, name="root.pass#9", body=[0, 1], instructions=[
+            dict(index=0, tag="arg", opaque=True, type=U64, zirParameterIndex=0),
+            inst(1, "call", U8, arguments=[ref(0)],
+                 callee=dict(kind="function", identity=identity("root.consume#13"))),
+        ])
+
+        def compose():
+            p = Proof()
+            (self.work/"9.caller").write_text(json.dumps(wrapper))
+            e = project(p, self.work, self.work, {("root.zig", "consume"): self.contract},
+                        {self.callee["name"]: self.callee},
+                        wrappers={("root.zig", "pass"): dict(forward=["u64"], requires=["p0 <= 32"])})
+            return p, e
+
+        with self.assertRaisesRegex(Unsupported, "missing forwarding call path"):
+            compose()
+        (self.work/"8.caller").write_text(json.dumps(self.record))
+        p, e = compose()
+        link = e["forwarding"]["root.pass#9"]
+        self.assertEqual(link["incoming"], [0])
+        self.assertEqual(link["outgoing"], [1])
+        if NATIVE:
+            replay(self.work, p)
+        bad = deepcopy(self.record)
+        bad["name"] = "root.another#7"
+        bad["instructions"][4]["cases"][0]["ranges"][0][1] = lit(128)
+        (self.work/"7.caller").write_text(json.dumps(bad))
+        if NATIVE:
+            with self.assertRaisesRegex(ValueError, "incoming scalar requirement"):
+                replay(self.work, compose()[0])
+        wrapper["instructions"][0]["zirParameterIndex"] = 1
+        with self.assertRaisesRegex(Unsupported, "argument identity mismatch"):
+            compose()
 
     def test_absent_caller(self):
         with self.assertRaisesRegex(Unsupported, "no incoming caller"):

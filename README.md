@@ -54,7 +54,10 @@ obligations under the [additional entry bounds](docs/air.md#byte-transfers-and-a
 The [native module checker](docs/air-scope.md) also checks selected production
 bodies in the actual library module graphs. Its [offline replay](docs/air-scope.md#check-numerical-requirements-at-incoming-calls)
 checks 150 numerical caller requirements and identifies 180 open slice inputs.
-Both modes report partial coverage.
+The [shared-library proof](docs/air-scope.md#follow-a-return-and-a-wrapper)
+checks 393 numerical requirements, including paths through a wrapper and
+a function returning an optional byte. Its 429 incoming slice inputs
+still require storage evidence. Both modes report partial coverage.
 
 Try a [plain Zig function](examples/safe/bytes.zig) that takes a byte
 slice. `./zag run --safe examples/safe/bytes.zig --text abc` prints `294`.

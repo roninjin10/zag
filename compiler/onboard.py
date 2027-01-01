@@ -53,7 +53,7 @@ EXAMPLES = {
                                           "publish.zag", "Freeze.zag", "words.zag", "src/operations.zig")),
     "safe": ("examples/safe", ("main.zig", "pixels.zig", "bytes.zig")),
 }
-GUIDES = ("learn", "safe", "regions", "caller-regions", "evmc-regions",
+GUIDES = ("learn", "safe", "air", "air-scope", "regions", "caller-regions", "evmc-regions",
           "code-store-regions", "pad-regions", "tier0-regions",
           "safety-proofs", "authoring", "projects", "pixel", "ownership", "install")
 

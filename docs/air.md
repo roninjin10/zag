@@ -98,6 +98,21 @@ may overlap. This check uses the actual pointer offsets and instantiated sizes
 before applying any result facts. The direct `call`, `call_never_tail` and
 `call_never_inline` forms share this rule.
 
+Optional bytes use a logical value of 256 for null. A present byte has
+its ordinary value from 0 through 255. This encoding is internal to the
+proof and says nothing about the bytes in a nullable object's storage.
+The full-body interpreter requires a presence proof for every
+`optional_payload`. For example, a function returning `?u8` can promise
+that every present result is at most 32.
+
+```zig
+.when = .{.{ .{"result < 256"}, .{"result <= 32"} }},
+```
+
+This implication is checked at every return, including a null return.
+The [native caller checker](air-scope.md#follow-a-return-and-a-wrapper)
+can use a verified present-result bound when a later call takes the payload.
+
 A nonescaping call may borrow a local scalar cell. For an output pointer the
 callee can require an empty prefix and promise one initialized element.
 For a formerly uninitialized local scalar the guarantee must use the literal

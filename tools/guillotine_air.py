@@ -18,7 +18,7 @@ sys.path.insert(0, str(ROOT))
 from compiler.air import digest
 from compiler.air_native import verify
 from compiler.air_check import encoded
-from compiler.air_scope import inventory
+from compiler.air_scope import compare_incoming, inventory
 from compiler.capture import require
 
 
@@ -65,6 +65,13 @@ def report(project, target, directory):
 
 def emit_proof(opts, data):
     target = opts.target
+    if opts.against_scope:
+        raw = opts.against_scope.read_bytes()
+        metrics = compare_incoming(json.loads(raw), data)
+        data["population"] = dict(metrics, inventory=digest(raw))
+        data["boundary"].append("Independent inventory counts cover observed direct incoming sites only. "
+                                "Matching populations do not resolve unseen or indirect calls.")
+        print(metrics["directSites"], "direct sites match inventory across", metrics["callers"], "caller groups")
     (opts.out / (target + "-proof.json")).write_bytes(encoded(data))
     print(target, len(data["records"]), "selected native bodies ·", data["replay"])
     if opts.prove_arguments:
@@ -72,9 +79,18 @@ def emit_proof(opts, data):
         print(len(sites), "incoming sites ·", sum(bool(s["scalarGoals"]) for s in sites),
               "with scalar requirements ·", sum(bool(s["unprovedRegions"]) for s in sites),
               "with open region requirements")
+        count = sum(len(s["regionTransfers"]) for s in sites)
+        if count:
+            print(count, "slice transfers conditional on caller storage and preservation")
+        links = data["incoming"]["forwarding"]
+        if links:
+            print(len(links), "scalar forwarding contracts ·",
+                  sum(len(s["opaqueArguments"]) for s in sites), "opaque arguments remain open")
     print("Conditional scope")
     for assumption in data["boundary"]:
         print("  " + assumption)
+    if opts.require_complete:
+        require(data["complete"] is True, "whole-project proof required, selected bodies have open contracts")
 
 
 def replay(opts, policy):
@@ -112,6 +128,8 @@ def replay(opts, policy):
 
 
 def run(opts):
+    require(not opts.against_scope or opts.prove_arguments, "inventory comparison requires --prove-arguments")
+    require(not opts.require_complete or opts.policy, "whole-project gate requires a proof policy")
     require(not opts.policy or opts.target, "choose --target for a native proof")
     require(not opts.capture or opts.policy, "capture requires a successful proof")
     require(not opts.prove_arguments or opts.policy, "incoming proof requires a policy")
@@ -193,6 +211,10 @@ if __name__ == "__main__":
                         help="also check numeric preconditions at incoming direct calls")
     parser.add_argument("--replay", type=Path, help="check saved AIR records against local Zig sources")
     parser.add_argument("--capture", action="store_true", help="save focused records after verification")
+    parser.add_argument("--against-scope", type=Path,
+                        help="compare indexed direct caller populations to a compact inventory JSON")
+    parser.add_argument("--require-complete", action="store_true",
+                        help="write the report but fail if verification is conditional or incomplete")
     parser.add_argument("--timeout", type=int, default=3600, help="seconds per compiler invocation")
     try:
         run(parser.parse_args())

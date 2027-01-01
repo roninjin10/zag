@@ -99,7 +99,7 @@ jobs:
           test -z "$(git -C "$GUILLOTINE" status --porcelain)"
           python3 tools/install.py --prefix "$RUNNER_TEMP/installed"
           "$RUNNER_TEMP/installed/bin/zag" guide regions | cmp - docs/regions.md
-          for topic in caller-regions evmc-regions code-store-regions pad-regions tier0-regions; do
+          for topic in air air-scope caller-regions evmc-regions code-store-regions pad-regions tier0-regions; do
             "$RUNNER_TEMP/installed/bin/zag" guide "$topic" | cmp - "docs/$topic.md"
           done
           "$RUNNER_TEMP/installed/bin/zag" check-regions "$GUILLOTINE" --against "$RUNNER_TEMP/regions.json" --explain src/core/verified_evm_mem.zig:153 --html "$RUNNER_TEMP/focus.html"

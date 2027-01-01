@@ -104,3 +104,68 @@ def inventory(directory, roots, source_hashes):
     return dict(format="zag/air-scope/1", complete=False, proof=False, roots=roots, schema=schemas.pop(),
                 configurations=configurations, records=nodes, directClosure=sorted(seen),
                 counts=dict(all=counts(nodes), directClosure=counts(seen), entries=counts(roots)))
+
+
+def compare_incoming(scope, proof):
+    """Audit the population, without using an inventory fact to prove a call.
+
+    Index numbers change between builds. Compare multisets, retaining each
+    caller's instruction positions and the multiplicity of indistinguishable
+    display names. Restrict this comparison to single-configuration captures.
+    """
+    require(scope["format"] == "zag/air-scope/1" and scope["schema"] == "zag.air-inventory.v2"
+            and proof["format"] == "zag/air-native/1" and scope["target"] == proof["target"],
+            "wrong population or target")
+    if proof["capture"] == "fresh":
+        require(all(scope[k] == proof[k] for k in ("revision", "adapter", "zig")),
+                "inventory revision or build adapter mismatch")
+    configs = scope["configurations"]
+    require(all(digest(json.dumps(c, sort_keys=True).encode()) == k for k, c in configs.items()),
+            "incorrect inventory configuration identity")
+    require(len(configs) == 1 and proof["configurations"] and all(
+        digest(json.dumps(c, sort_keys=True).encode()) in configs for c in proof["configurations"].values()),
+        "population configuration mismatch")
+    inc = proof["incoming"]
+    files = dict(proof["sources"])
+    for path, sha in inc["sources"].items():
+        require(files.setdefault(path, sha) == sha, "conflicting caller and body sources")
+
+    def display(name):
+        label, sep, suffix = name.rpartition("#")
+        require(label and sep and suffix.isdecimal(), "population comparison requires indexed records")
+        return label
+
+    def key(name):
+        label = display(name)
+        origins = [f for f in files if label.startswith(f[:-4].replace("/", ".") + ".")]
+        require(len(origins) == 1, "ambiguous population source")
+        return origins[0], label.rsplit(".", 1)[-1]
+
+    nodes = scope["records"]
+    def bound(name):
+        n = nodes[name]
+        require(n["sourceBound"] and files.get(n["source"]) == n["sourceHash"]
+                and n["configuration"] in configs and key(name)[0] == n["source"],
+                "unbound population member")
+        return display(name)
+
+    targets = list(proof["records"]) + list(inc.get("forwarding", {}))
+    selectors = set(map(key, targets))
+    members = {n for n, row in nodes.items() if
+               (row["source"], display(n).rsplit(".", 1)[-1]) in selectors}
+    expected = Counter(bound(n) for n in members)
+    require(expected == Counter(map(display, targets)), "selected body or wrapper population changed")
+    bodies = set(map(key, proof["records"]))
+    callers = Counter()
+    for name, row in nodes.items():
+        edges = tuple(sorted((i, display(t)) for i, t in row["calls"] if t in members))
+        if edges and not (name in members and key(name) in bodies):
+            callers[bound(name), edges] += 1
+    incoming = {}
+    for site in inc["sites"]:
+        incoming.setdefault(site["caller"], []).append((site["instruction"], display(site["callee"])))
+    observed = Counter((display(n), tuple(sorted(v))) for n, v in incoming.items())
+    require(callers == observed, f"incoming population mismatch: {(callers-observed).total()} missing, "
+            f"{(observed-callers).total()} extra or changed caller groups")
+    return dict(targets=expected.total(), distinctTargetNames=len(expected), callers=observed.total(),
+                directSites=len(inc["sites"]), revision=scope["revision"], complete=False)

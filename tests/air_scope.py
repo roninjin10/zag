@@ -9,7 +9,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from compiler.air import digest
-from compiler.air_scope import inventory
+from compiler.air_scope import compare_incoming, inventory
 from compiler.air_graph import load
 from compiler.capture import Unsupported
 from tools.guillotine_air import export_names, recipe
@@ -68,6 +68,34 @@ class Scope(unittest.TestCase):
         self.roots.append(name)
         with self.assertRaisesRegex(Unsupported, "ambiguous export"):
             self.read()
+
+    def test_direct_population_match_counts_multiplicity_and_positions(self):
+        c = self.records[self.roots[0]]["configuration"]
+        k = digest(json.dumps(c, sort_keys=True).encode())
+        row = dict(source="example.zig", sourceHash="abc", sourceBound=True, configuration=k, calls=[])
+        proof = dict(format="zag/air-native/1", capture="offline", target="shared",
+                     configurations={"example.read#9": c}, records={"example.read#9": "body"},
+                     sources={"example.zig": "abc"},
+                     incoming=dict(sources={}, forwarding={}, sites=[
+                         dict(caller="example.use#3", callee="example.read#9", instruction=4),
+                         dict(caller="example.use#7", callee="example.read#9", instruction=4),
+                     ]))
+        scope = dict(format="zag/air-scope/1", schema="zag.air-inventory.v2", target="shared",
+                     revision="example", configurations={k: c}, records={
+                         "example.read#1": row,
+                         "example.use#2": dict(row, calls=[[4, "example.read#1"]]),
+                         "example.use#6": dict(row, calls=[[4, "example.read#1"]]),
+                     })
+        self.assertEqual(compare_incoming(scope, proof)["directSites"], 2)
+        changed = proof["incoming"]["sites"].pop()
+        with self.assertRaisesRegex(Unsupported, "population mismatch"):
+            compare_incoming(scope, proof)
+        proof["incoming"]["sites"].append(dict(changed, instruction=5))
+        with self.assertRaisesRegex(Unsupported, "population mismatch"):
+            compare_incoming(scope, proof)
+        scope["records"]["example.read#2"] = row
+        with self.assertRaisesRegex(Unsupported, "population changed"):
+            compare_incoming(scope, proof)
 
     def test_indirect(self):
         ins = self.records["evm_step.evm_step"]["instructions"]

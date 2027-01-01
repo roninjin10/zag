@@ -17,6 +17,8 @@ HASHES = {
 
 
 def apply(source, zean):
+    if os.environ.get("ZAG_AIR_VIA") and not os.environ.get("ZAG_AIR_FOCUS"):
+        sys.exit("ZAG_AIR_VIA requires ZAG_AIR_FOCUS")
     if subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=zean).decode().strip() != ZEAN:
         sys.exit("expected Zean " + ZEAN)
     for name, checksum in HASHES.items():
@@ -59,7 +61,9 @@ def apply(source, zean):
             sys.exit("select either inventory or focused proof capture")
         from air_focus import focus
         exporter = source / "src" / "SemanticExport.zig"
-        exporter.write_text(focus(exporter.read_text(), selection, callers=os.environ.get("ZAG_AIR_CALLERS") == "1"))
+        exporter.write_text(focus(exporter.read_text(), selection,
+                                  callers=os.environ.get("ZAG_AIR_CALLERS") == "1",
+                                  via=os.environ.get("ZAG_AIR_VIA")))
     elif os.environ.get("ZAG_AIR_COMPACT") == "1":
         from air_focus import compact
         exporter = source / "src" / "SemanticExport.zig"

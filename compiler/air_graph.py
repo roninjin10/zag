@@ -33,7 +33,8 @@ _PAYLOAD = {
     "block": "body", "loop": "body", "repeat": "target", "br": "target operand",
     "cond_br": "condition thenBody elseBody", "switch_br": "operand cases elseBody",
     **dict.fromkeys(("ret", "bit_cast", "int_cast", "ptr_cast", "not", "load", "slice_len",
-                    "slice_ptr", "ptr_slice_len_ptr", "byte_swap"),
+                    "slice_ptr", "ptr_slice_len_ptr", "byte_swap", "wrap_optional", "optional_payload",
+                    "is_non_null", "is_null"),
                     "operand"),
     **dict.fromkeys(_COMPARE | _BINARY | {"store", "ptr_elem_ptr", "ptr_add", "slice",
                                           "slice_elem_val", "slice_elem_ptr"}, "lhs rhs"),
@@ -77,6 +78,11 @@ def _type(raw):
         require(type(bits) is int and 1 <= bits <= 256
                 and raw["signedness"] in ("signed", "unsigned"), "unsupported AIR integer")
         return raw["signedness"][0] + str(bits)
+    if kind == "optionalScalar":
+        _fields(raw, "kind child layout")
+        require(_type(raw["child"]) == "u8" and _same(raw["layout"], _layout(2, 1)),
+                "expected optional byte")
+        return "?u8"
     if kind == "array":
         _fields(raw, "kind length child layout sentinel")
         n = raw["length"]
@@ -123,6 +129,12 @@ def _ref(v, scope):
     if v["kind"] == "unit":
         _fields(v, "kind")
         return "void"
+    if v["kind"] == "optionalValue":
+        _fields(v, "kind type payload")
+        val = v["payload"]
+        require(_type(v["type"]) == "?u8" and (val is None or
+                (val["kind"] == "constant" and _ref(val, {}) == "u8")), "invalid optional byte")
+        return "?u8"
     if v["kind"] == "bytes":
         _fields(v, "kind type data")
         t, data = _type(v["type"]), _array(v["data"])
@@ -140,6 +152,12 @@ def _ref(v, scope):
 
 
 def _operation(tag, t, a, b=None):
+    if tag == "wrap_optional":
+        return a == "u8" and t == "?u8"
+    if tag == "optional_payload":
+        return a == "?u8" and t == "u8"
+    if tag in ("is_non_null", "is_null"):
+        return a == "?u8" and t == "bool"
     if tag == "load":
         return _pointer(a, "one") and a[2] == t
     if tag == "store":
