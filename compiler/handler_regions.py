@@ -8,6 +8,7 @@ import re
 
 from .capture import require
 from .stack_regions import FRAME, NEED
+from .view_regions import VIEW_NEED
 from .word_regions import LIMIT, NEGATE, Reader, U32, USIZE, VIEW, WORD, tokens
 
 MEMORY = VIEW + LIMIT + ["total <= limit", f"memory + capacity <= {USIZE}"]
@@ -58,7 +59,7 @@ class Handlers(Reader):
 
     def stack(self, line, method, consumed=0, native=True):
         facts = self.entry()
-        for need in NEED[method]:
+        for need in (VIEW_NEED if native else NEED)[method]:
             self.goal(line, "stack " + method, facts, re.sub(r"\bsp\b", f"(sp + {consumed})", need))
         if native and method in ("pop_unsafe", "push_unsafe"):
             # Pop reloads the next slot, possibly the sentinel. Push first

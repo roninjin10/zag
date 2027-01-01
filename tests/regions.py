@@ -33,6 +33,19 @@ class Regions(unittest.TestCase):
         copies = [d for f, d in methods if f == r.HANDLER and d["name"] == "mstore"]
         self.assertEqual(1, sum(bool(d["goals"]) for d in copies))
 
+    def test_comptime_handler_identity(self):
+        entries = r.inventory(self.files, self.profiles, self.sites)[r.STACKOPS]
+        funcs = [row for row in entries if row["name"].endswith(".pushHandler")]
+        self.assertEqual(len(funcs), 2)
+        self.assertNotEqual(funcs[0]["line"], funcs[1]["line"])
+        self.assertNotEqual(funcs[0]["goals"], funcs[1]["goals"])
+        profile = self.profiles["stackops"]
+        lines = dict(profile["declaration_lines"])
+        lines[funcs[1]["name"]] = funcs[0]["line"]
+        wrong = dict(self.profiles, stackops=dict(profile, declaration_lines=lines))
+        with self.assertRaisesRegex(ValueError, "ambiguous region declaration"):
+            r.inventory(self.files, wrong, self.sites)
+
     def test_required_statements(self):
         a = r.Obligation.make(["n < cap"], "n + 1 <= cap")
         self.assertEqual(a, r.Obligation.make(["i < length"], "i + 1 <= length"))

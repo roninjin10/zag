@@ -18,7 +18,7 @@ import tempfile
 
 from . import (baseline_regions, bounds_regions, bytecode_regions, depth_regions, frame_regions, guard_regions,
                handler_regions, pool_regions, reservation_regions, search_regions, stack_regions,
-               word_regions)
+               fusion_regions, stackops_regions, view_regions, word_regions)
 from .capture import require
 from .frame_syntax import tokenize
 from .comptime import plan_section
@@ -33,8 +33,11 @@ HANDLER = "src/instructions/handlers_memory.zig"
 EVM = "src/evm.zig"
 BYTECODE = "src/bytecode/bytecode.zig"
 BASELINE = "src/frame/baseline_interpreter.zig"
+STACKOPS = "src/instructions/handlers_stack.zig"
+VIEW_ABI = "src/preprocessor/handler_abi.zig"
+FUSION = "src/instructions/handlers_memory_synthetic.zig"
 FILES = (*(CORE + n for n in frame_regions.CORE), MEMORY, STACK, POOL, RESERVATION, HANDLER, EVM,
-         BYTECODE, BASELINE)
+         BYTECODE, BASELINE, STACKOPS, VIEW_ABI, FUSION)
 OPS = {ast.Add: "add", ast.Sub: "sub", ast.Mult: "mul", ast.FloorDiv: "div",
        ast.Eq: "eq", ast.NotEq: "ne", ast.Lt: "lt", ast.LtE: "le",
        ast.Gt: "gt", ast.GtE: "ge"}
@@ -169,6 +172,9 @@ def capture(files, *, explain=None):
         ("pool", pool_regions, files[POOL], POOL, ()),
         ("reservation", reservation_regions, files[RESERVATION], RESERVATION, ()),
         ("handlers", handler_regions, files[HANDLER], HANDLER, ()),
+        ("view", view_regions, files[VIEW_ABI], VIEW_ABI, ()),
+        ("fusion", fusion_regions, files[FUSION], FUSION, ()),
+        ("stackops", stackops_regions, files[STACKOPS], STACKOPS, ()),
         ("baseline", baseline_regions, files[BASELINE], BASELINE, ()),
         ("depth", depth_regions, files[EVM], EVM, ()),
         ("bytecode", bytecode_regions, files[BYTECODE], BYTECODE, (shared,)),
@@ -218,7 +224,8 @@ def inventory(files, profiles, sites):
             ref = profile["sources"][name], name
             checked[ref].add(key)
             if name in profile.get("declaration_lines", {}):
-                pinned[ref] = profile["declaration_lines"][name]
+                line = profile["declaration_lines"][name]
+                require(pinned.setdefault(ref, line) == line, f"conflicting source locations: {name}")
             if name in profile.get("partial_methods", ()):
                 partial.add(ref)
     scalar = {(p["sources"][n], n) for p in profiles.values() for n in p.get("scalar_dependencies", [])}
@@ -226,8 +233,11 @@ def inventory(files, profiles, sites):
     for site in sites:
         goals[site["file"], site["method"]].update(site["goals"])
     coverage, found = {}, set()
-    identifiers = {(f, n.split(".")[-1]): (f, n) for f, n in set(checked) | scalar}
-    require(len(identifiers) == len(set(checked) | scalar), "ambiguous region declaration")
+    # Different comptime factories can return structs with identically named
+    # methods. Disambiguate using only source locations from a complete reader.
+    identifiers = defaultdict(list)
+    for f, n in set(checked) | scalar:
+        identifiers[f, n.split(".")[-1]].append((f, n))
     for path, raw in files.items():
         tokens = tokenize(raw)
         decls = []
@@ -235,9 +245,9 @@ def inventory(files, profiles, sites):
             name = tokens[i + 1][0]
             if token != "fn" or name == "(" or tokens[i + 2][0] != "(":
                 continue
-            key = identifiers.get((path, name))
-            if pinned.get(key, line) != line:
-                key = None
+            candidates = [ref for ref in identifiers.get((path, name), ()) if pinned.get(ref, line) == line]
+            require(len(candidates) <= 1, f"ambiguous region declaration: {path}:{line} {name}")
+            key = candidates[0] if candidates else None
             if key in checked or key in scalar:
                 require(key not in found, f"ambiguous declaration: {path}:{line} {name}")
                 found.add(key)
@@ -482,7 +492,7 @@ def run(opts, root, zig_pin, lean_pin, tools, publish):
     modules = (Path(__file__), *(Path(m.__file__) for m in
                (frame_regions, stack_regions, word_regions, search_regions, pool_regions, reservation_regions,
                 handler_regions, depth_regions, bytecode_regions, guard_regions, bounds_regions,
-                baseline_regions)),
+                stackops_regions, baseline_regions, view_regions, fusion_regions)),
                *(root / "compiler" / f for f in ("frame_syntax.py", "safe_policy.py", "comptime.py", "capture.py")),
                root / "zag")
     drivers = {str(p.relative_to(root)): digest(p.read_bytes()) for p in modules}

@@ -18,6 +18,7 @@ PAYLOAD = ("zag", ".zigversion", "lean-toolchain", "compiler", "lib", "templates
            "tools/install.py", "docs/install.md", "docs/learn.md", "docs/authoring.md",
            "docs/projects.md", "docs/pixel.md", "examples/pixel", "examples/project", "examples/fee", "examples/policies",
            "docs/ownership.md", "examples/ownership", "examples/start.zag",
+           "docs/view-regions.md", "docs/stackops-regions.md", "docs/fusion-regions.md",
            "docs/regions.md", "docs/word-regions.md", "docs/stack-regions.md",
            "docs/search-regions.md", "docs/reservation-regions.md", "docs/pool-regions.md",
            "docs/handler-regions.md", "docs/guard-regions.md", "docs/depth-regions.md",

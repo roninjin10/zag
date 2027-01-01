@@ -108,6 +108,9 @@ not infer a proof boundary from a build graph.
 | [Stack](stack-regions.md) and [entry guards](guard-regions.md) | Word addresses, initialized suffixes, one-slot effects, guard arithmetic including wrapping subtraction | Correct block metadata, live aligned allocation and valid unsafe-call preconditions |
 | [Memory](word-regions.md) | Views, byte ranges, growth, conditional ownership and local cleanup | Storage, allocator contracts and lifetime of borrowed slices |
 | [Frame memory pool](pool-regions.md) and [reservations](reservation-regions.md) | Table indices, grants, releases and allocation failure paths | Valid leases, page and OS contracts |
+| [Register stack](view-regions.md) | Cached top, spills, reloads, initialized suffix, limb and cursor accesses | Actual ABI, assembler semantics, hooks and live input regions |
+| [Stack instructions](stackops-regions.md) | Generated PUSH, DUP, SWAP and POP widths, operands and stack effects | Validated block height and dispatch metadata |
+| [Fused memory instructions](fusion-regions.md) | Inline operations, growth and post-growth rechecks, transfers | Valid schedule, gas and allocator contracts |
 | [Frame stacks](depth-regions.md) | Chunk indices, acquisition, release, trimming and selected defer scopes in `evm.zig` | Four callers are only partially checked. External callees must respect lifetimes. |
 | [Bytecode](bytecode-regions.md) and [search](search-regions.md) | Bitmap initialization, PUSH ranges, lookup, scanning, binary search and copy | Valid view metadata and the stated fusion and iterator contracts |
 | [Memory handlers](handler-regions.md) and [baseline interpreter](baseline-regions.md) | Direct accesses, selected caller-side stack and memory obligations, small copy windows | Prevalidated dispatch, ABI, hooks and growth effects |
