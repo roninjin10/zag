@@ -481,6 +481,7 @@ def analyze(raw: bytes, emit) -> dict:
     return {
         "methods": r.methods, "declaration_lines": r.lines,
         "forwarders": ["chargeGas"],
+        "vector_trace": {"method": "copyEnds", "line": r.lines["copyEnds"], "theorem": "CopyEnds"},
         "uncovered": ["TestProgram", "memoryCost", "wordBytes", "mcopyExtraGas", "test blocks"],
         "external_preconditions": [
             "64-bit usize, u256 words and u12 stack capacity. Dispatch supplies MLOAD one item, "

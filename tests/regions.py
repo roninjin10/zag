@@ -49,7 +49,7 @@ class Regions(unittest.TestCase):
     def test_same_name_cannot_weaken_the_trace(self):
         model = r.required_trace_model()
         r.validate_trace(model)
-        for i in (1, 2, 3, 4):
+        for i in range(1, len(model)):
             with self.subTest(key=model[i][1]):
                 candidate = r.required_trace_model()
                 candidate[i][-1] = "True"
@@ -108,7 +108,7 @@ class Regions(unittest.TestCase):
                                 (ROOT / "lean-toolchain").read_text().strip(),
                                 [dict(file="sample", line=1, method="sample", kind="test", goals=[0])])
 
-        self.assertEqual(check("0 < 1")[1], "kernel replay accepted 4")
+        self.assertEqual(check("0 < 1")[1], "kernel replay accepted 5")
         with self.assertRaisesRegex(ValueError, "region proof not established: sample:1"):
             check("n < n")
 

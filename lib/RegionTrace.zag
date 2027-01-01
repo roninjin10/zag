@@ -134,6 +134,48 @@ fn fillProof() d.Claim {
     }));
 }
 
+// copyEnds loads both vector windows from the incoming heap. The tail
+// write wins on the intersection. Both source snapshots must be independent
+// of the first store, even when src, dst and the windows all overlap.
+fn window(comptime p: anytype, comptime start: anytype, comptime previous: anytype) d.Term {
+    const base = .{ "HAdd.hAdd", "dst", start };
+    const limit = .{ "HAdd.hAdd", base, "width" };
+    const within = d.both(.{ "LE.le", base, p }, .{ "LT.lt", p, limit });
+    const src = .{ "HAdd.hAdd", "src", start };
+    const byte = .{ "HAdd.hAdd", src, .{ "HSub.hSub", p, base } };
+    return d.choose(within, .{ "m", byte }, previous);
+}
+
+fn windows(comptime p: anytype) d.Term {
+    const head = window(p, 0, .{ "m", p });
+    return window(p, .{ "HSub.hSub", "n", "width" }, head);
+}
+
+fn copyEnds() d.Decl {
+    const dst = .{ "HAdd.hAdd", "dst", "i" };
+    const expected = .{ "m", .{ "HAdd.hAdd", "src", "i" } };
+    const inside = all(.{idx}, imp(before, eq(windows(dst), expected)));
+    const other = .{ "Or", .{ "LT.lt", "p", "dst" }, .{ "LE.le", .{ "HAdd.hAdd", "dst", "n" }, "p" } };
+    const outside = all(.{pos}, imp(other, eq(windows("p"), .{ "m", "p" })));
+    const fits = .{ "LE.le", "width", "n" };
+    const covers = .{ "LE.le", "n", .{ "HAdd.hAdd", "width", "width" } };
+    const goal = all(.{ mem, .{ "dst", "Nat" }, .{ "src", "Nat" }, count, .{ "width", "Nat" } }, imp(fits, imp(covers, d.both(inside, outside))));
+    return d.define("CopyEnds", .{}, "Prop", goal);
+}
+
+fn copyEndsProof() d.Claim {
+    const same = exact(.{ "congrArg", "m", d.by(arith) });
+    return d.claim("CopyEnds", seq(.{
+        d.unfold("CopyEnds"),
+        intro(.{ "m", "dst", "src", "n", "width", "fits", "covers" }),
+        d.constructor,
+        intro(.{ "i", "hi" }),
+        d.split(same, d.split(same, arith)),
+        intro(.{ "p", "other" }),
+        d.split(arith, d.split(arith, d.refl)),
+    }));
+}
+
 pub fn program() []const u8 {
     const step = d.let("prev", old, d.lambda(.{"p"}, d.choose(eq("p", .{ "w", "n" }), .{ "v", "prev", "n" }, .{ "prev", "p" })));
     const model = d.theory(.{
@@ -147,7 +189,9 @@ pub fn program() []const u8 {
         transfer(false),
         transfer(true),
         d.define("ZeroFill", .{}, "Prop", region),
+        copyEnds(),
     });
     return "[" ++ model ++ ",[" ++ d.encode(transferProof(false)) ++ "," ++
-        d.encode(transferProof(true)) ++ "," ++ d.encode(fillProof()) ++ "]]";
+        d.encode(transferProof(true)) ++ "," ++ d.encode(fillProof()) ++ "," ++
+        d.encode(copyEndsProof()) ++ "]]";
 }

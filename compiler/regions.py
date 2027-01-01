@@ -289,7 +289,7 @@ def expected(vc):
     return result
 
 
-TRACE = ("Forward", "Backward", "ZeroFill")
+TRACE = ("Forward", "Backward", "ZeroFill", "CopyEnds")
 
 
 def required_trace_model():
@@ -316,7 +316,7 @@ def required_trace_model():
     step = node("let", "prev", app("stores", "m", "w", "v", "n"), lam(["p"], write))
     clauses = app(app(app("Nat.zero"), "m"), app(app("Nat.succ", "n"), step))
     result = [["alias", "Bytes", heap], ["definition", "stores", args, node("implies", "Nat", "Bytes"), clauses]]
-    for key in TRACE:
+    for key in TRACE[:3]:
         reverse, fill = key == "Backward", key == "ZeroFill"
         base = "lo" if fill else "dst"
         k = app("HSub.hSub", "n", app("Nat.succ", "k")) if reverse else "k"
@@ -335,6 +335,25 @@ def required_trace_model():
             goal = node("implies", order, goal)
         args = ["m", "lo", "n"] if fill else ["m", "dst", "src", "n"]
         result.append(["define", key, app(), "Prop", forall(args, goal)])
+
+    def window(p, start, previous):
+        base = app("HAdd.hAdd", "dst", start)
+        end = app("HAdd.hAdd", base, "width")
+        inside = node("both", app("LE.le", base, p), app("LT.lt", p, end))
+        pos = app("HAdd.hAdd", app("HAdd.hAdd", "src", start), app("HSub.hSub", p, base))
+        return node("if", inside, app("m", pos), previous)
+
+    def windows(p):
+        return window(p, app("HSub.hSub", "n", "width"), window(p, 0, app("m", p)))
+
+    inside = forall(["i"], node("implies", app("LT.lt", "i", "n"),
+                               node("eq", windows(app("HAdd.hAdd", "dst", "i")),
+                                    app("m", app("HAdd.hAdd", "src", "i")))))
+    other = app("Or", app("LT.lt", "p", "dst"), app("LE.le", app("HAdd.hAdd", "dst", "n"), "p"))
+    outside = forall(["p"], node("implies", other, node("eq", windows("p"), app("m", "p"))))
+    covers = app("LE.le", "n", app("HAdd.hAdd", "width", "width"))
+    goal = node("implies", app("LE.le", "width", "n"), node("implies", covers, node("both", inside, outside)))
+    result.append(["define", "CopyEnds", app(), "Prop", forall(["m", "dst", "src", "n", "width"], goal)])
     return result
 
 

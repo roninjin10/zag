@@ -7,7 +7,7 @@ wrappers or build files there. It accepts the original many-item pointers,
 manual stack movement, overlapping copies, allocator cleanup and VM loops.
 
 **The result is conditional.** A successful run proves the generated arithmetic
-conditions and three heap properties. It relies on trusted interpretation of
+conditions and four heap properties. It relies on trusted interpretation of
 the source, the target layout and caller contracts. The profile does not
 certify a complete EVM, compiled artifact, JIT or external host. The separate
 [`--safe` profile](safe.md) has its own closed entry language and guarantee.
@@ -172,6 +172,9 @@ value. The last write to an address determines its final value. In forward
 and backward moves, each read must still see the original source byte even
 when the regions overlap. Bytes outside the destination are preserved. The
 third theorem proves exact zero-fill and preservation outside the interval.
+The fourth checks the two vector stores in `copyEnds`. Both loads use the
+original heap. Every byte in the destination comes from its corresponding
+source byte and every byte outside it is unchanged, even with overlap.
 The checker requires the corresponding loop schedules and independently
 checks the effect definitions and postconditions. A clean Lean kernel
 replays the declarations and checks the requested theorem types.

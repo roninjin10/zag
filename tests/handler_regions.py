@@ -31,6 +31,17 @@ class Handlers(unittest.TestCase):
         self.assertEqual(self.report["forwarders"], ["chargeGas"])
         self.assertTrue(any("StackView" in s for s in self.report["external_preconditions"]))
 
+    def test_vector_schedule(self):
+        trace = self.report["vector_trace"]
+        self.assertEqual(trace["theorem"], "CopyEnds")
+        self.assertIn(b"fn copyEnds(", self.raw.splitlines()[trace["line"] - 1])
+        # The trace theorem requires a snapshot for each vector before either store.
+        lines = self.raw.splitlines(keepends=True)
+        i = next(i for i, line in enumerate(lines) if b"const tail_value: Chunk =" in line)
+        lines[i], lines[i + 1] = lines[i + 1], lines[i]
+        with self.assertRaises((ValueError, Unsupported)):
+            read(b"".join(lines))
+
     def test_copy_size_classes_and_overlap(self):
         for count in range(65):
             # The source and destination overlap for every count > 1.
