@@ -370,3 +370,23 @@ pub fn initialize(comptime label: []const u8, comptime id: usize, comptime leave
         d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, d.refl)),
     };
 }
+
+// A caller guarded by count >= lower may lend its first required
+// elements. The kernel proves this for all counts and byte strides.
+pub fn guardMinimum(comptime label: []const u8, comptime id: usize, comptime required: u64, comptime lower: u64) [2]d.Decl {
+    const args = .{ .{ "base", "Nat" }, .{ "width", "Nat" }, .{ "limit", "Nat" }, .{ "count", "Nat" } };
+    const total = .{ "Nat.add", "base", .{ "Nat.mul", "count", "width" } };
+    const end = .{ "Nat.add", "base", .{ "Nat.mul", required, "width" } };
+    const enough = imp(.{ "LE.le", total, "limit" }, .{ "LE.le", end, "limit" });
+    const goal = all(args, imp(.{ "LE.le", lower, "count" }, enough));
+    const proof = d.seq(.{
+        d.intro(.{ "base", "width", "limit", "count", "guard", "fits" }),
+        d.lemma("within", d.claim(.{ "LE.le", required, "count" }, d.arithmetic)),
+        d.obtain("bytes", .{ "Nat.mul_le_mul_right", "width", "within" }),
+        d.exact(.{ "Nat.le_trans", .{ "Nat.add_le_add_left", "bytes", "base" }, "fits" }),
+    });
+    return .{
+        d.define(label, .{}, "Prop", goal),
+        d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),
+    };
+}

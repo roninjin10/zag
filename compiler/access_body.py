@@ -74,6 +74,7 @@ class Edge:
     target: int | None
     actual: tuple
     counts: tuple = ()
+    floors: tuple = ()
 
 
 @dataclass(slots=True)
@@ -92,6 +93,9 @@ class Body:
     bounds: list = field(default_factory=list)
     request: dict | None = None
     construction: dict | None = None
+    minimum_sites: list = field(default_factory=list)
+    minima: dict = field(default_factory=dict)
+    static_extents: bool = False
     barrier: tuple | None = None
     instructions: int = 0
 
@@ -126,6 +130,12 @@ def counted(params, i):
     # from the signature. Every caller must provide the *same* extent.
     return (0 <= i < len(params)-1 and region(params[i]) and params[i][1] == "many"
             and params[i+1] == (15, "int"))
+
+
+def fixed_span(body, i):
+    """Eligible for a minimum demand, never a source of storage by itself."""
+    return (body.static_extents and 0 <= i < len(body.params)
+            and region(body.params[i]) and body.params[i][1] == "many" and not counted(body.params, i))
 
 
 def literal(k):
@@ -180,6 +190,7 @@ def analyze(r, checksum, results=None):
     scalar_result = result[1] in {"int", "bool", "enum", "float"}
     returns = []
     b = Body(r["name"], r["sourceFile"], r["sourceSha256"], checksum, params)
+    b.static_extents = r.get("schema") == "zag.air-access.v5"
     tab, main = r["instructions"], r["body"]
     require(isinstance(tab, list) and isinstance(main, list) and main, "missing AIR body")
     require(type(r["varargs"]) is bool, "invalid variadic flag")
@@ -238,6 +249,16 @@ def analyze(r, checksum, results=None):
             return bounded.get((("count", ptr.root+1), index))
         return None
 
+    def count_floor(ptr, bounded):
+        if not ptr or ptr.path or not counted(params, ptr.root):
+            return None
+        # A fact is present only in control flow dominated by the true
+        # comparison (or the complementary arm of the inverse test).
+        key = ("count", ptr.root+1)
+        return max(((literal(index)+1, pc) for (base, index), pc in bounded.items()
+                    if base == key and literal(index) is not None and literal(index) < 2**64-1),
+                   default=None)
+
     def ref(k):
         require(type(k) is int and (k < 0 or (k in seen and tab[k])), "bad SSA reference")
         ptr = origins.get(k)
@@ -246,7 +267,7 @@ def analyze(r, checksum, results=None):
             return None
         return ptr
 
-    def demand(pc, op, ptr, *, span=False):
+    def demand(pc, op, ptr, *, span=False, minimum=None):
         if ptr is None or not (region(ptr.ty) if span else single(ptr.ty)) or ptr.ty[4] or (op != READ and ptr.ty[3]):
             b.stop(pc, "unproved " + op + " origin")
             return False
@@ -256,8 +277,14 @@ def analyze(r, checksum, results=None):
                 return False
         else:
             if b.params[ptr.root][1] == "many" and not counted(params, ptr.root):
-                b.stop(pc, "unknown extent")
-                return False
+                if not fixed_span(b, ptr.root):
+                    b.stop(pc, "unknown extent")
+                    return False
+                if minimum is not None:
+                    b.minimum_sites.append((len(b.events), pc, ptr.root, minimum))
+                elif not ptr.path or not isinstance(ptr.path[0], tuple) or ptr.path[0][0] != "fixed":
+                    b.stop(pc, "unproved minimum extent")
+                    return False
             mode = merge(b.local.get(ptr.root), op)
             if not mode:
                 b.stop(pc, "read with non-preserving write")
@@ -308,7 +335,7 @@ def analyze(r, checksum, results=None):
                         unsigned.add(pc)
                     declared.add(node[2])
                     values.add(pc)
-                    if region(ty) and (ty[1] != "many" or counted(params, idx)):
+                    if region(ty) and (ty[1] != "many" or counted(params, idx) or fixed_span(b, idx)):
                         origins[pc] = Origin(idx, ty)
             elif op == "alloc":
                 ty = kind(node[1])
@@ -341,7 +368,7 @@ def analyze(r, checksum, results=None):
                 if scalar_result and valid(src):
                     returns.append("scalar")
                 elif (ptr and ptr.root >= 0 and ptr.ty == result and
-                      not any(isinstance(k, tuple) and k[0] in ("slice", "bounded", "span") for k in ptr.path)):
+                      not any(isinstance(k, tuple) and k[0] in ("slice", "bounded", "span", "fixed") for k in ptr.path)):
                     # A static projection of a formal can be renamed into
                     # the caller. Never export a private address or a path
                     # containing a callee-local SSA index.
@@ -444,6 +471,23 @@ def analyze(r, checksum, results=None):
                 ptr = ref(node[1])
                 ref(node[2])
                 idx = equal_word.get(node[2], node[2])
+                if fixed_span(b, ptr.root):
+                    # The literal determines a minimum prefix at the formal.
+                    # Never turn an unknown index into an assumed full span.
+                    position = literal(idx)
+                    if (ptr.path or ptr.ty[4] or position is None or position >= 2**64 - 1):
+                        b.stop(pc, "unproved fixed-span index")
+                    elif demand(pc, READ, ptr, span=True, minimum=position+1):
+                        if op == "ptr_elem_val":
+                            values.add(pc)
+                        else:
+                            ty = kind(node[3])
+                            if single(ty) and not ty[4] and ty[2] == ptr.ty[2] and (not ptr.ty[3] or ty[3]):
+                                origins[pc] = ptr.project(ty, ("fixed", position))
+                                values.add(pc)
+                            else:
+                                b.stop(pc, "unknown fixed-span result")
+                    continue
                 guard = count_guard(ptr, idx, bounded)
                 if not valid(idx) or idx == -3 or guard is None or ptr.ty[4]:
                     b.stop(pc, "unproved counted index")
@@ -571,7 +615,8 @@ def analyze(r, checksum, results=None):
                         b.stop(pc, f"unproved by-value argument {p}")
                 b.calls.append(Edge(pc, target, tuple(
                     ptr if ptr and (ptr.root >= 0 or ready(ptr)) else None
-                    for ptr in actual), tuple(count_arg(k) for k in argv)))
+                    for ptr in actual), tuple(count_arg(k) for k in argv),
+                    tuple(count_floor(ptr, bounded) for ptr in actual) if bounded else ()))
                 if results and target in results and b.barrier is None:
                     signature, post = results[target]
                     edge = b.calls[-1]

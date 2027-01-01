@@ -55,6 +55,42 @@ and the layout of aggregate result slots. V2 through V4 fixtures remain
 readable. Rebuild the patched compiler for new captures. Mixing projection
 versions in one graph is rejected.
 
+## Infer a minimum length across calls
+
+```sh
+./zag check-access tests/minimum-example --air tests/minimum-example/air \
+  --record /tmp/minimum.json
+```
+
+In the [ten-function example](../tests/minimum-example/src/root.zig),
+`head` reads element 0 and `pairEnd` reads element 1. Neither function
+takes a count. A call to `pair` needs at least two initialized elements
+because it calls both functions. The additional read of element 4 in
+`outer` raises its own requirement to five. `checkedPair` discharges the
+two-element minimum using its count. The index in `unknown`, the
+one-element guard in `counted` and the unrelated comparison in `unrelated`
+leave those three callers open. Use the fresh capture command below
+from `tests/minimum-example/src` to regenerate the V5 records.
+
+For a many-item pointer without a following `usize`, the V5 analysis can
+infer a required minimum from a literal subscript. Even taking an element
+address demands initialized storage. A preserving write therefore needs
+exclusive initialized storage. The checker propagates the largest demanded
+element end back through unchanged pointer arguments until stable, including
+recursive argument permutations. It verifies each local and transferred
+minimum again after convergence. An open caller's prefix uses only events
+and calls in that prefix.
+
+In a receipt, `minimumElements` maps each such formal to its required
+length. `minimumAccesses` gives the instruction, formal and one-past end.
+A caller with an explicit count instead needs a dominating lower bound on
+its own count. Each `minimumGuards` row records the call, callee argument,
+caller count position, lower bound and comparison instruction. Zag checks
+the extent inequalities with `Minimum` and `Guard` claims in the kernel.
+The structural checker supplies pointer origins and guard dominance.
+A plain host read or write permission never discharges an uncounted
+minimum. It remains a caller obligation.
+
 ## Trace an allocation request
 
 ```sh

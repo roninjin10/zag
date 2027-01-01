@@ -216,7 +216,8 @@ def report(bodies, bound, entries):
     roots = {}
     for name, (k, permissions) in entries.items():
         if k in active:
-            missing = {p: op for p, op in active[k].items() if permissions.get(p) != (WRITE if op == STORE else op)}
+            missing = {p: op for p, op in active[k].items()
+                       if p in bodies[k].minima or permissions.get(p) != (WRITE if op == STORE else op)}
             status = "missing foreign premise" if missing else "conditional typed accesses"
             roots[name] = dict(id=k, status=status, missing=missing, supplied=permissions, requires=active[k])
         else:
@@ -252,11 +253,19 @@ def report(bodies, bound, entries):
     if entries:
         keys = set(k for k, _ in entries.values())
         metrics.update(entries=counts(keys), directClosure=counts(reachable(bodies, keys)))
-    def spans(body, required, edges):
+    def spans(body, required, edges, nevents):
         extent = {p: p+1 for p in required if counted(body.params, p)}
         substitutions = [[e.pc, p, e.counts[p+1]] for e in edges
                          for p in sorted(active[e.target]) if counted(bodies[e.target].params, p)]
-        return dict(extents=extent, countSubstitutions=substitutions)
+        row = dict(extents=extent, countSubstitutions=substitutions)
+        guards = [[e.pc, p, e.actual[p].root+1, *e.floors[p]] for e in edges
+                  for p in sorted(bodies[e.target].minima) if e.actual[p].root in extent]
+        if guards:
+            row["minimumGuards"] = guards
+        if body.minima:
+            row.update(minimumElements=body.minima, minimumAccesses=[
+                [pc, p, size] for i, pc, p, size in body.minimum_sites if i < nevents])
+        return row
 
     records = {}
     for k, b in bodies.items():
@@ -266,7 +275,7 @@ def report(bodies, bound, entries):
         if k in active:
             if b.construction:
                 row["construction"] = b.construction
-            row.update(**spans(b, active[k], b.calls), requires=active[k], local=b.events, bounds=b.bounds,
+            row.update(**spans(b, active[k], b.calls, len(b.events)), requires=active[k], local=b.events, bounds=b.bounds,
                        result=postcondition(b.post),
                        instantiations={pc: postcondition(post) for pc, post in b.instantiations.items()}, transfers=[
                 [edge.pc, p, edge.actual[p].root, mode]
@@ -275,7 +284,7 @@ def report(bodies, bound, entries):
             row["open"] = stopped[k]
             if k in partial:
                 edges, needed, _, nevents, nbounds = partial[k]
-                row["prefix"] = dict(**spans(b, needed, edges), requires=needed, local=b.events[:nevents],
+                row["prefix"] = dict(**spans(b, needed, edges, nevents), requires=needed, local=b.events[:nevents],
                                      bounds=b.bounds[:nbounds],
                                      instantiations={e.pc: postcondition(b.instantiations[e.pc])
                                                      for e in edges if e.pc in b.instantiations},
@@ -285,6 +294,13 @@ def report(bodies, bound, entries):
         records[k] = row
     result = dict(counts=metrics, entries=roots, barriers=dict(Counter(reason for _, reason in stopped.values())),
                   conditionalBodies=sorted(active), records=records)
+    limited = sum(bool(bodies[k].minima) for k in (*active, *partial))
+    if limited:
+        result["minimumContracts"] = limited
+        result["minimumBoundary"] = (
+            "Uncounted many-item pointers with fixed indices require an explicit minimum number of live, "
+            "initialized elements starting at the formal. A write needs exclusive storage. Caller requirements "
+            "cover all local and transferred demands. These minima are never granted at a foreign entry.")
     fresh = sum(bodies[k].construction is not None for k in active)
     if fresh:
         result["constructedResults"] = fresh
@@ -360,6 +376,9 @@ def run(opts, publish):
                   f"{d['admittedDirectSites']} complete-body and {d['prefixDirectSites']} prefix calls of "
                   f"{d['directSites']} direct calls · {d['unresolvedSites']} unresolved")
             print(f"Foreign entries with access requirements supplied · {bound} of {len(data['entries'])}")
+        if "minimumContracts" in data:
+            print(f"Minimum span contracts including prefixes · {data['minimumContracts']}")
+            print("  " + data["minimumBoundary"])
         if "constructedResults" in data:
             print(f"Initialized aggregate results · {data['constructedResults']}")
             print("  " + data["resultBoundary"])

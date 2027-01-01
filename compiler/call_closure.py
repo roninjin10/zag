@@ -93,6 +93,14 @@ def bindings(data):
     """Independently reconstruct each renaming from the checked graph."""
     graph = data["records"]
     result, spans = {}, {}
+
+    def cover(want, have):
+        require(type(want) is int and type(have) is int and 0 < want <= have < 2**64,
+                "unproved required extent")
+        # The one-past end of the last required element is the required
+        # span end. Share only identical numerical inequalities.
+        spans[f"Minimum{want}Within{have}"] = ("array", want-1, have)
+
     for k in sorted(graph):
         body = graph[k]
         if "open" in body:
@@ -102,6 +110,14 @@ def bindings(data):
             origin = "Prefix"
         else:
             origin = "Transfer"
+        minima = body.get("minimumElements", {})
+        guards = {(pc, p): (slot, size, test) for pc, p, slot, size, test in body.get("minimumGuards", ())}
+        require(len(guards) == len(body.get("minimumGuards", ())), "duplicate minimum guard")
+        reads = {tuple(event) for event in body.get("local", ())} if minima else set()
+        for pc, p, size in body.get("minimumAccesses", ()):
+            require((pc, "read", p) in reads and p in body["requires"],
+                    "unbound minimum access")
+            cover(size, minima.get(p))
         transfers = {(pc, p): (root, mode) for pc, p, root, mode in body["transfers"]}
         require(len(transfers) == len(body["transfers"]), "duplicate permission")
         substitutions = {(pc, p): word for pc, p, word in body["countSubstitutions"]}
@@ -111,6 +127,15 @@ def bindings(data):
             for p, need in sorted(graph[target]["requires"].items()):
                 root, m = transfers.pop((pc, p))
                 require(m == need, "wrong callee permission")
+                if p in graph[target].get("minimumElements", {}):
+                    want = graph[target]["minimumElements"][p]
+                    if root in body["extents"]:
+                        guard = guards.pop((pc, p), None)
+                        require(guard and guard[0] == root+1 == body["extents"][root] and
+                                type(guard[2]) is int and guard[2] >= 0, "missing minimum guard")
+                        spans[f"Guard{k}At{pc}Arg{p}"] = ("floor", want, guard[1])
+                    else:
+                        cover(want, minima.get(root))
                 if p in graph[target]["extents"]:
                     require(graph[target]["extents"][p] == p + 1 and body["extents"].get(root) == root + 1,
                             "missing extent relation")
@@ -126,7 +151,7 @@ def bindings(data):
                 name = f"{origin}{k}At{pc}To{target}"
                 require(name not in result, "duplicate call proof")
                 result[name] = rows
-        require(not transfers and not substitutions, "unmatched permission or count")
+        require(not transfers and not substitutions and not guards, "unmatched permission or count")
     counts = data["counts"]["all"]
     require(len(result) == counts["withPermissionTransfer"] + counts["prefixTransfers"], "transfer count mismatch")
     result.update(spans)
@@ -219,6 +244,12 @@ def statement(rows):
 
     if isinstance(rows, tuple):
         kind, pos, length = rows
+        if kind == "floor":
+            def end(n):
+                return app("Nat.add", "base", app("Nat.mul", n, "width"))
+            args = app(*(app(a, "Nat") for a in ("base", "width", "limit", "count")))
+            fits = mk("implies", app("LE.le", end("count"), "limit"), app("LE.le", end(pos), "limit"))
+            return mk("all", args, mk("implies", app("LE.le", length, "count"), fits))
         if kind == "leaves":
             def seq(items):
                 out = "List.nil"
@@ -295,6 +326,10 @@ def instantiate(groups):
     for i, (label, rows) in enumerate(groups.items(), start=len(CLAIMS)):
         if isinstance(rows, tuple):
             kind, x, n = rows
+            if kind == "floor":
+                require(all(type(z) is int and 0 < z < 2**64 for z in (x, n)), "invalid count guard")
+                expr.append(f'guardMinimum("{label}",{i},{x},{n})')
+                continue
             if kind == "leaves":
                 def encode_paths(items):
                     require(0 < len(items) <= 64 and all(len(p) <= 5 and all(

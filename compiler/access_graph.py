@@ -6,8 +6,21 @@ is intentionally absent here, including when a Zig call targets an export.
 """
 from collections import defaultdict, deque
 
-from .access_body import READ, WRITE, STORE, UPDATE, merge, region, counted
+from .access_body import READ, WRITE, STORE, UPDATE, merge, region, counted, fixed_span
 from .capture import require
+
+
+def enough(body, edge, position, callee):
+    actual = edge.actual[position]
+    if actual is None or actual.path:
+        return False
+    root = actual.root
+    if fixed_span(body, root):
+        return body.params[root][4] == callee.params[position][4]
+    if not counted(body.params, root) or len(edge.floors) != len(edge.actual):
+        return False
+    guard = edge.floors[position]
+    return bool(guard and 0 < callee.minima.get(position, 0) <= guard[0] < 2**64)
 
 
 def transfer(body, edge, callee, needs):
@@ -28,7 +41,10 @@ def transfer(body, edge, callee, needs):
             return None, "unproved pointer argument " + str(i)
         k = actual.root
         if param[1] == "many":
-            if (not counted(callee.params, i) or not counted(body.params, k) or actual.path
+            if fixed_span(callee, i):
+                if not enough(body, edge, i, callee):
+                    return None, "unproved minimum substitution " + str(i)
+            elif (not counted(callee.params, i) or not counted(body.params, k) or actual.path
                     or len(edge.counts) != len(edge.actual) or edge.counts[i+1] != k+1):
                 return None, "unproved count substitution " + str(i)
         if k < 0:
@@ -59,6 +75,7 @@ def solve(bodies):
                 reason = "missing compiled target" if e.target is not None else "indirect or foreign call"
                 rejected.setdefault(i, (e.pc, reason))
 
+    propagate_minima(bodies, callers)
     pending = deque(bodies)
     queued = set(bodies)
     while pending:
@@ -92,6 +109,45 @@ def solve(bodies):
     return active, rejected
 
 
+def local_minima(body, end):
+    result = {}
+    for event, _, root, size in body.minimum_sites:
+        if event < end:
+            result[root] = max(size, result.get(root, 0))
+    return result
+
+
+def propagate_minima(bodies, callers):
+    """Demand the maximum over local element ends and all callees.
+
+    A transfer can only rename a formal at zero displacement. Values
+    therefore come from a finite set of observed literal ends. Start at
+    local requirements, so recursion never creates a new source of facts.
+    """
+    pending = deque()
+    for i, b in bodies.items():
+        b.minima = local_minima(b, len(b.events))
+        if b.minima:
+            pending.append(i)
+    queued = set(pending)
+    while pending:
+        k = pending.popleft()
+        queued.remove(k)
+        for i, edge in callers.get(k, ()):
+            needs = bodies[i].minima
+            # This can be a self-call that permutes its arguments.
+            for p, size in tuple(bodies[k].minima.items()):
+                ptr = edge.actual[p] if p < len(edge.actual) else None
+                if not ptr or ptr.path or not fixed_span(bodies[i], ptr.root):
+                    continue
+                actual = ptr.root
+                if needs.get(actual, 0) < size:
+                    needs[actual] = size
+                    if i not in queued:
+                        pending.append(i)
+                        queued.add(i)
+
+
 def audit(bodies, active):
     """Recheck the inductive invariant independently of worklist scheduling."""
     for k, required in active.items():
@@ -100,12 +156,20 @@ def audit(bodies, active):
         audit_obligations(bodies, active, body, required, body.local, body.calls)
 
 
-def audit_obligations(bodies, active, body, required, local, calls):
+def audit_obligations(bodies, active, body, required, local, calls, end=None):
     # Independently enumerate entailment rather than repeating merge().
     entails = {READ: {READ}, WRITE: {WRITE, STORE}, STORE: {STORE}, UPDATE: {READ, STORE, UPDATE}}
+    minimum = body.minima
+    require(set(minimum) == {p for p in required if fixed_span(body, p)},
+            "missing minimum span in access certificate")
+    limit = len(body.events) if end is None else end
+    for idx, pc, root, n in body.minimum_sites:
+        if idx < limit:
+            require(body.events[idx] == (pc, READ, root) and 0 < n <= minimum.get(root, 0) < 2**64,
+                    "missing local minimum span")
     for p, mode in required.items():
         require(type(p) is int and 0 <= p < len(body.params) and region(body.params[p]) and
-                (body.params[p][1] != "many" or counted(body.params, p)) and
+                (body.params[p][1] != "many" or counted(body.params, p) or p in minimum) and
                 mode in entails and (mode == READ or not body.params[p][3]),
                 "invalid permission in access certificate")
     require(all(p in required and m in entails[required[p]] for p, m in local.items()),
@@ -118,7 +182,16 @@ def audit_obligations(bodies, active, body, required, local, calls):
         for p, mode in active[e.target].items():
             ptr = e.actual[p]
             require(ptr is not None and ptr.ty == callee.params[p], "missing typed argument origin")
-            if callee.params[p][1] == "many":
+            if fixed_span(callee, p):
+                require(not ptr.path and p in callee.minima, "missing callee minimum")
+                if counted(body.params, ptr.root):
+                    require(len(e.floors) == len(e.actual) and e.floors[p] is not None and
+                            0 < callee.minima[p] <= e.floors[p][0] < 2**64, "missing lower bound")
+                else:
+                    require(ptr.root in minimum and body.params[ptr.root][4] == callee.params[p][4] and
+                            0 < callee.minima[p] <= minimum[ptr.root] < 2**64,
+                            "insufficient caller minimum")
+            elif callee.params[p][1] == "many":
                 require(not ptr.path and counted(callee.params, p) and counted(body.params, ptr.root)
                         and len(e.counts) == len(e.actual) and e.counts[p+1] == ptr.root+1,
                         "counted parameter does not forward the same count")
@@ -164,8 +237,14 @@ def prefixes(bodies, active):
                 continue
             break
         if calls:
-            _, required, local, _, _ = selected[i]
-            audit_obligations(bodies, active, b, required, local, calls)
+            _, required, local, end, _ = selected[i]
+            b.minima = local_minima(b, end)
+            for e in calls:
+                for p, size in bodies[e.target].minima.items():
+                    root = e.actual[p].root
+                    if fixed_span(b, root):
+                        b.minima[root] = max(size, b.minima.get(root, 0))
+            audit_obligations(bodies, active, b, required, local, calls, end)
     return selected
 
 
