@@ -629,3 +629,31 @@ pub fn selectValue(comptime label: []const u8, comptime id: usize, comptime coun
         d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),
     };
 }
+
+// A checked whole store initializes exactly the caller's private slot.
+// Other slots retain their previous readiness, including on a stack
+// where some objects were already initialized before this call.
+pub fn wholeOutput(comptime label: []const u8, comptime id: usize, comptime slot: u64, comptime actual: u64, comptime supplied: u64, comptime expected: u64) [2]d.Decl {
+    const current = .{ "ready", "i" };
+    const selected = d.eq("i", actual);
+    const changed = d.choose(selected, "true", current);
+    const effect = d.eq(d.choose(d.eq(slot, actual), "true", .{ "ready", slot }), "true");
+    const frame = all(.{index}, imp(.{ "Not", selected }, d.eq(changed, current)));
+    const update = all(.{.{ "ready", imp("Nat", "Bool") }}, d.both(effect, frame));
+    const goal = d.both(d.eq(slot, actual), d.both(d.eq(supplied, expected), update));
+    const proof = d.seq(.{
+        d.apply("And.intro"),
+        d.refl,
+        d.apply("And.intro"),
+        d.refl,
+        d.intro(.{"ready"}),
+        d.apply("And.intro"),
+        d.refl,
+        d.intro(.{ "i", "other" }),
+        d.simp(.{.{ "ite_eq_right", "other" }}, null),
+    });
+    return .{
+        d.define(label, .{}, "Prop", goal),
+        d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),
+    };
+}

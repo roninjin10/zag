@@ -431,6 +431,39 @@ permission. Both bodies stay open. Only `early` has a checked call
 prefix before its unsupported index. The index in `later` precedes both
 calls. No suffix or loop receives credit for a prefix.
 
+## Initialize a private output in a callee
+
+```sh
+./zag check-access tests/slot-example --air tests/slot-example/air \
+  --record /tmp/slots.json
+```
+
+In [the fixture](../tests/slot-example/src/root.zig), `supplied`
+starts with an undefined local and calls `fill` before passing the slot
+to a reader. `together` uses a struct and a different output argument
+position. The fixture admits eight of fourteen bodies. There are four
+checked output calls, two of them in prefixes. Recreate the V7 records
+with the capture command above, fresh caches and `-fstrip`.
+
+An undefined store immediately after its own allocation records a
+`freshSlots` declaration. It supplies no read permission. Before the
+first loop, a direct call immediately following that declaration can
+receive exclusive access to the whole slot. It must take the exact
+pointer once. Both the caller and callee must agree on its type.
+The callee must be a straight-line leaf returning void. Its sole
+memory event must be one defined store directly to the specified
+formal. A store to a field, a conditional store or a skipped call
+cannot satisfy this rule. Later undefined writes remain open.
+
+Each `outputSlots` entry links its call, formal, private root, pointer
+type and store to the callee's `wholeStore`. The permission transfer
+uses a preserving store. A Zag `Output` theorem checks slot and type
+identity. For every prior initialization state, updating this slot
+makes it ready and leaves every other slot unchanged. The structural
+checker supplies the store, exclusive freshness, order, lexical lifetime
+and later uses. A successful output call gives no permission to read
+through pointers contained in the result.
+
 ## Both Guillotine library compilations
 
 Use a clean [Guillotine checkout](https://github.com/evmts/guillotine/tree/2cf86f4ffcdb82a450870753c1ccde5cf079e673)
@@ -557,9 +590,10 @@ Pointer requirements propagate from callee formals to actual arguments
 and their caller roots until stable. Distinct roots must be separated
 where either writes. Two arguments derived from a single root can share
 only read access. An initialized private slot can supply a read during
-an ordinary call. A forced tail call may discard its frame and stays open.
+an ordinary call. A fresh declaration may receive a whole-object output
+under the stricter rule above. A forced tail call may discard its frame and stays open.
 Return summaries start empty. A body can establish an initialized
-aggregate, a defined scalar, or a specific formal and static subobject path
+aggregate, a defined scalar or tagged value, or a specific formal and static subobject path
 only when every observed return agrees. A caller substitutes the actual argument's origin at that call.
 For example, returning `&p.val` to a caller that passed `&s.child` gives
 the origin `s.child.val`. The caller still needs permission to read it.

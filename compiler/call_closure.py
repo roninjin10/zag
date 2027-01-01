@@ -215,6 +215,8 @@ def bindings(data):
     graph = data["records"]
     result, spans = {}, {}
     direct_uses = direct_copies = 0
+    fresh_count = output_count = 0
+    targets = set()
 
     def cover(want, have):
         require(type(want) is int and type(have) is int and 0 < want <= have < 2**64,
@@ -253,6 +255,23 @@ def bindings(data):
             require((pc, "read", p) in reads and p in body["requires"],
                     "unbound minimum access")
             cover(size, minima.get(p))
+        fresh = body.get("freshSlots", {})
+        outputs = dict(body.get("outputSlots", {}))
+        local = {pc: (mode, root) for pc, mode, root in body["local"]}
+        written = set()
+        for i, (pc, mode, root) in enumerate(body["local"]):
+            if mode == "initialize-call":
+                require(i > 0 and root in fresh and root not in written and
+                        body["local"][i-1] == (fresh[root][1], "declare", root),
+                        "wrong private output order")
+                written.add(root)
+        for root, (slot, decl, ty) in fresh.items():
+            require(root == -slot-1 and local.get(decl) == ("declare", root)
+                    and type(ty) is int and ty >= 0, "missing fresh declaration")
+            fresh_count += 1
+        require(sum(m == "declare" for _, m, _ in body["local"]) == len(fresh) and
+                sum(m == "initialize-call" for _, m, _ in body["local"]) == len(outputs),
+                "incomplete private initialization")
         transfers = {(pc, p): (root, mode) for pc, p, root, mode in body["transfers"]}
         require(len(transfers) == len(body["transfers"]), "duplicate permission")
         substitutions = {(pc, p): word for pc, p, word in body["countSubstitutions"]}
@@ -287,7 +306,23 @@ def bindings(data):
                             "missing extent relation")
                     spans[f"Count{k}At{pc}Arg{p}"] = ("count", root + 1, substitutions.pop((pc, p)))
                 if root < 0:
-                    have = "read"
+                    if need != "read":
+                        writer = graph[target].get("wholeStore")
+                        require(need == "preserving-store" and writer and pc in outputs and root in fresh,
+                                "missing private output")
+                        arg, slot_root, ty, store = outputs.pop(pc)
+                        slot, decl, supplied = fresh[root]
+                        require((arg, slot_root, ty) == (p, root, supplied) and
+                                writer[0] == p and writer[2] == store and
+                                local.get(pc) == ("initialize-call", root) and
+                                graph[target]["local"] == [(store, need, p)] and
+                                graph[target]["requires"] == {p: need} and not graph[target]["calls"],
+                                "wrong output binding")
+                        targets.add(target)
+                        output_count += 1
+                        label = f"Output{k}At{pc}To{target}Store{store}"
+                        spans[label] = ("output", (slot, -slot_root-1), (supplied, writer[1]))
+                    have = need
                     key = -2*root - 1
                 else:
                     have = body["requires"][root]
@@ -297,9 +332,12 @@ def bindings(data):
                 name = f"{origin}{k}At{pc}To{target}"
                 require(name not in result, "duplicate call proof")
                 result[name] = rows
+        require(not outputs, "unmatched private output")
         require(not transfers and not substitutions and not guards, "unmatched permission or count")
     counts = data["counts"]["all"]
     require(len(result) == counts["withPermissionTransfer"] + counts["prefixTransfers"], "transfer count mismatch")
+    require(fresh_count == data.get("freshDeclarations", 0) and output_count == data.get("outputCalls", 0)
+            and targets == {k for k, rec in graph.items() if "wholeStore" in rec}, "private output count mismatch")
     result.update(spans)
     result.update(scalar_paths(graph, counts))
     result.update(loan_paths(data))
@@ -457,6 +495,17 @@ def statement(rows):
 
     if isinstance(rows, tuple):
         kind, pos, length = rows
+        if kind == "output":
+            slot, actual = pos
+            current = app("ready", "i")
+            selected = mk("eq", "i", actual)
+            changed = mk("if", selected, "true", current)
+            same = mk("eq", slot, actual)
+            effect = mk("eq", mk("if", same, "true", app("ready", slot)), "true")
+            frame = mk("all", app(app("i", "Nat")), mk("implies", app("Not", selected), mk("eq", changed, current)))
+            args = app(app("ready", mk("implies", "Nat", "Bool")))
+            update = mk("all", args, mk("both", effect, frame))
+            return mk("both", same, mk("both", mk("eq", *length), update))
         if kind == "upper":
             strict, end = pos
             premise = app("LT.lt" if strict else "LE.le", "i", end)
@@ -635,6 +684,11 @@ def instantiate(groups):
     for i, (label, rows) in enumerate(groups.items(), start=len(CLAIMS)):
         if isinstance(rows, tuple):
             kind, x, n = rows
+            if kind == "output":
+                require(len(x) == len(n) == 2 and all(type(v) is int and 0 <= v < 2**64 for v in (*x, *n)),
+                        "invalid private output")
+                expr.append(f'wholeOutput("{label}",{i},{x[0]},{x[1]},{n[0]},{n[1]})')
+                continue
             if kind == "upper":
                 require(len(x) == 2 and type(x[0]) is bool and
                         all(type(z) is int and 0 <= z < 2**64 for z in (x[1], n)), "invalid upper guard")

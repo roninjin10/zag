@@ -76,6 +76,7 @@ class Edge:
     counts: tuple = ()
     floors: tuple = ()
     literals: tuple = ()
+    output: tuple | None = None
 
 
 @dataclass(slots=True)
@@ -105,6 +106,8 @@ class Body:
     tagged_returns: list = field(default_factory=list)
     tag_exits: tuple = ()
     direct_stores: list = field(default_factory=list)
+    fresh: dict = field(default_factory=dict)
+    writer: tuple | None = None
     minimum_sites: list = field(default_factory=list)
     minima: dict = field(default_factory=dict)
     static_extents: bool = False
@@ -196,7 +199,7 @@ def parameter_positions(tab, main, params):
     return left if left == right else None
 
 
-def analyze(r, checksum, results=None, specialized=None):
+def analyze(r, checksum, results=None, specialized=None, writers=None):
     params = tuple(map(kind, r["parameters"]))
     result = kind(r["result"])
     v7 = r.get("schema") == "zag.air-access.v7"
@@ -372,7 +375,8 @@ def analyze(r, checksum, results=None, specialized=None):
     def walk(seq, nonnull, enclosing, bounded):
         nonlocal before_loop
         require(isinstance(seq, list), "bad access block")
-        for pc in seq:
+        for order, pc in enumerate(seq):
+            previous = seq[order-1] if order else None
             require(integer(pc) and pc < len(tab) and pc not in seen and tab[pc],
                     "duplicate or missing AIR instruction")
             seen.add(pc)
@@ -406,7 +410,14 @@ def analyze(r, checksum, results=None, specialized=None):
                 if ptr and ptr.root < 0 and single(ptr.ty) and not ptr.ty[3] and not ptr.ty[4]:
                     slot = -ptr.root-1
                     whole = (ptr.root, ())
-                    if not valid(src):
+                    if (v7 and before_loop and src == -2 and dst == previous == slot and
+                            tab[dst][0] == "alloc" and not ptr.path and whole not in initialized):
+                        # Declaring fresh private storage grants no read.
+                        # A later undefined store still invalidates the
+                        # proof, even when made through another pointer.
+                        b.fresh[ptr.root] = (slot, pc, ptr.ty[0])
+                        b.events.append((pc, "declare", ptr.root))
+                    elif not valid(src):
                         b.stop(pc, "unproved stack initialization")
                     elif initialized.get(whole) is not None:
                         # A recovered pointer may never rely on an old spill.
@@ -733,6 +744,20 @@ def analyze(r, checksum, results=None, specialized=None):
                     ptr if ptr and (ptr.root >= 0 or ready(ptr)) else None
                     for ptr in actual), tuple(count_arg(k) for k in argv),
                     tuple(count_floor(ptr, bounded) for ptr in actual) if bounded else ()))
+                if v7 and before_loop and not b.barrier and writers and target in writers:
+                    # The call must immediately follow allocation and the
+                    # undefined declaration. There is no intervening alias,
+                    # escape, access or previous pointer fact to invalidate.
+                    p, ty, store = writers[target]
+                    arg = actual[p] if p < len(actual) else None
+                    fresh = b.fresh.get(arg.root) if arg else None
+                    if (fresh and fresh[1] == previous and argv[p] == fresh[0] and argv.count(argv[p]) == 1
+                            and arg.ty[0] == fresh[2] == ty and not arg.path and not ready(arg)):
+                        edge = b.calls[-1]
+                        edge.actual = edge.actual[:p] + (arg,) + edge.actual[p+1:]
+                        edge.output = (p, arg.root, ty, store)
+                        initialized[(arg.root, ())] = None
+                        b.events.append((pc, "initialize-call", arg.root))
                 if (b.static_extents and op in DIRECT_CALLS and target is not None and
                         all(i not in (-1, -2) for i in argv) and any(literal(i) is not None for i in argv)):
                     b.calls[-1].literals = tuple(map(literal, argv))
@@ -858,6 +883,16 @@ def analyze(r, checksum, results=None, specialized=None):
                 b.post = None
             else:
                 b.tag_exits = tuple(exits)
+    if (v7 and result[1] == "void" and not b.barrier and not b.calls and len(b.events) == 1
+            and tab[main[-1]][0] in ("ret", "ret_safe") and len(main) == len(seen)
+            and all(tab[pc][0] not in CONTAINERS | {"br", "repeat", "ret", "ret_safe", "ret_load"}
+                    for pc in main[:-1])):
+        store, mode, p = b.events[0]
+        # Accept only the entire pointed-to object, written exactly once
+        # to the formal itself. A projected field cannot initialize it.
+        if (mode == STORE and p >= 0 and single(params[p]) and not params[p][3] and not params[p][4]
+                and b.local == {p: STORE} and positions.get(tab[store][1]) == p):
+            b.writer = (p, params[p][0], store)
     b.calls.sort(key=lambda e: e.pc)
     b.instructions = len(seen)
     return b

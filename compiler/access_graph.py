@@ -24,13 +24,26 @@ def enough(body, edge, position, callee):
     return bool(guard and 0 < callee.minima.get(position, 0) <= guard[0] < 2**64)
 
 
+def whole_output(body, edge, callee, position, mode):
+    """One unconditional leaf store to a fresh, unaliased output slot."""
+    ptr = edge.actual[position]
+    if not ptr or not edge.output or not callee.writer or mode != STORE:
+        return False
+    p, root, ty, store = edge.output
+    fresh = body.fresh.get(root)
+    return bool(fresh and p == position and ptr.root == root == -fresh[0]-1 and not ptr.path and
+                ty == fresh[2] == ptr.ty[0] and callee.writer == (p, ty, store) and not callee.calls and
+                callee.events == [(store, STORE, p)] and callee.local == {p: STORE} and
+                sum(1 for v in edge.actual if v and v.root == root) == 1)
+
+
 def transfer(body, edge, callee, needs):
     """Return the caller premises, or the reason the implication stays open.
 
     Distinct formals participating in an access must be disjoint if either
     is a writer. Multiple readers may alias. Two subfields of a single
-    receiver are not presumed separate. A private initialized slot can
-    supply a read but cannot be written through a call.
+    receiver are not presumed separate. A private slot can supply an
+    initialized read, or receive one checked whole-object output.
     """
     if len(edge.actual) != len(callee.params):
         return None, "argument count"
@@ -49,7 +62,7 @@ def transfer(body, edge, callee, needs):
                     or len(edge.counts) != len(edge.actual) or edge.counts[i+1] != k+1):
                 return None, "unproved count substitution " + str(i)
         if k < 0:
-            if mode != READ:
+            if mode != READ and not whole_output(body, edge, callee, i, mode):
                 return None, "mutable stack argument"
             continue
         if k >= len(body.params) or not region(body.params[k]):
@@ -170,6 +183,17 @@ def audit_obligations(bodies, active, body, required, local, calls, end=None):
     require(set(minimum) == {p for p in required if fixed_span(body, p)},
             "missing minimum span in access certificate")
     limit = len(body.events) if end is None else end
+    if body.fresh or any(e.output for e in calls):
+        covered = {}
+        for i, (pc, op, root) in enumerate(body.events[:limit]):
+            if op != "initialize-call":
+                continue
+            require(root in body.fresh and root not in covered and i > 0 and
+                    body.events[i-1] == (body.fresh[root][1], "declare", root),
+                    "unverified private output order")
+            covered[root] = pc
+        expected = [(e.output[1], e.pc) for e in calls if e.output]
+        require(len(expected) == len(covered) and dict(expected) == covered, "unverified private output sites")
     for idx, pc, root, n in body.minimum_sites:
         if idx < limit:
             require(body.events[idx] == (pc, READ, root) and 0 < n <= minimum.get(root, 0) < 2**64,
@@ -205,7 +229,12 @@ def audit_obligations(bodies, active, body, required, local, calls, end=None):
                         and len(e.counts) == len(e.actual) and e.counts[p+1] == ptr.root+1,
                         "counted parameter does not forward the same count")
             if ptr.root < 0:
-                require(mode == READ, "private slots can only be borrowed for reading")
+                if mode != READ:
+                    require(whole_output(body, e, callee, p, mode) and
+                            (e.pc, "initialize-call", ptr.root) in body.events[:limit],
+                            "unverified private output")
+                else:
+                    require(not e.output or e.output[1] != ptr.root, "private output also read")
             else:
                 require(ptr.root in required and mode in entails[required[ptr.root]],
                         "missing transferred permission")

@@ -53,12 +53,13 @@ def propagate_results(bodies, saved):
     a separate contextual proof even if it has a postcondition. Snapshot ordering is irrelevant to the fixed point.
     """
     access_scalar.specialize(bodies)
+    writers = {k: b.writer for k, b in bodies.items() if b.writer}
     users = defaultdict(set)
     for k in saved:
         old = bodies[k]
-        if old.scalar_sites:
+        if old.scalar_sites or (old.fresh and any(e.target in writers for e in old.calls)):
             r = access_capture.decode(zlib.decompress(saved[k]))
-            b = analyze(r, old.record, specialized=old.scalar_sites)
+            b = analyze(r, old.record, specialized=old.scalar_sites, writers=writers)
             b.request, b.scalar_code, b.loan = old.request, old.scalar_code, old.loan
             bodies[k] = b
         for e in bodies[k].calls:
@@ -73,7 +74,7 @@ def propagate_results(bodies, saved):
         for k in sorted(affected):
             old = bodies[k]
             r = access_capture.decode(zlib.decompress(saved[k]))
-            current = analyze(r, old.record, summaries, old.scalar_sites)
+            current = analyze(r, old.record, summaries, old.scalar_sites, writers)
             current.scalar_code = old.scalar_code
             require(old.post is None or old.post == current.post, "nonmonotone result inference")
             current.request, current.loan = old.request, old.loan
@@ -329,6 +330,14 @@ def report(bodies, bound, entries):
                                          [e.pc, p, e.actual[p].root, mode]
                                          for e in edges if e.pc not in b.scalar_sites for p, mode in sorted(active[e.target].items())])
         scope = row if k in active else row.get("prefix")
+        if scope and b.fresh:
+            fresh = {root: b.fresh[root] for _, op, root in scope["local"] if op == "declare"}
+            if fresh:
+                scope["freshSlots"] = fresh
+            selected = {pc for pc, _ in scope["calls"]}
+            writes = {e.pc: e.output for e in b.calls if e.output and e.pc in selected}
+            if writes:
+                scope["outputSlots"] = writes
         if scope and b.choices:
             size = len(b.choices) if k in active else b.choice_cutoffs.get(scope["calls"][-1][0], 0)
             if size:
@@ -346,8 +355,26 @@ def report(bodies, bound, entries):
                 if selected:
                     scope[name] = selected
         records[k] = row
+    declarations = outputs = 0
+    for row in records.values():
+        scope = row.get("prefix", row)
+        declarations += len(scope.get("freshSlots", {}))
+        if "outputSlots" in scope:
+            calls = dict(scope["calls"])
+            for pc in scope["outputSlots"]:
+                target = calls[pc]
+                records[target]["wholeStore"] = bodies[target].writer
+                outputs += 1
     result = dict(counts=metrics, entries=roots, barriers=dict(Counter(reason for _, reason in stopped.values())),
                   conditionalBodies=sorted(active), records=records)
+    if declarations:
+        result["freshDeclarations"] = declarations
+        result["outputCalls"] = outputs
+        result["outputBoundary"] = (
+            "An undefined declaration supplies fresh private storage without a read permission. "
+            "The checker identifies immediate, exclusive output calls and one unconditional full store. "
+            "The kernel checks type and slot identity and the initialization update. "
+            "Private slot freshness, lifetime and control flow are structural premises.")
     result.update(access_loan.link(bodies))
     for name in ("staticTables", "guardCeilings", "reducedIndices"):
         n = sum(len(row.get("prefix", row).get(name, {})) for row in records.values())
@@ -489,6 +516,10 @@ def run(opts, publish):
         if "minimumContracts" in data:
             print(f"Minimum span contracts including prefixes · {data['minimumContracts']}")
             print("  " + data["minimumBoundary"])
+        if "outputBoundary" in data:
+            print(f"Fresh declarations including prefixes · {data['freshDeclarations']} · "
+                  f"whole-object output calls {data['outputCalls']}")
+            print("  " + data["outputBoundary"])
         if "flowBoundary" in data:
             print(f"Optional or error union results · {data['taggedResults']} callees · "
                   f"{data['taggedUses']} calls including prefixes · {data['selectedValues']} selections")
