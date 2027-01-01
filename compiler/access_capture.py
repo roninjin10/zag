@@ -12,7 +12,7 @@ from .air_check import encoded
 from .air_graph import _object
 from .capture import require
 
-SCHEMAS = {"zag.air-access.v2", "zag.air-access.v3"}
+SCHEMAS = {"zag.air-access.v2", "zag.air-access.v3", "zag.air-access.v4"}
 
 
 def decode(raw):

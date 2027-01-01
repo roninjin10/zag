@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import zlib
 
-from . import access_capture, air_host, call_closure
+from . import access_capture, access_request, air_host, call_closure
 from .access_body import analyze, READ, WRITE, STORE, Origin, counted
 from .access_graph import solve, reachable, prefixes
 from .air_graph import _object
@@ -62,6 +62,7 @@ def propagate_results(bodies, saved):
             r = access_capture.decode(zlib.decompress(saved[k]))
             current = analyze(r, old.record, summaries)
             require(old.post is None or old.post == current.post, "nonmonotone result inference")
+            current.request = old.request
             bodies[k] = current
             if k not in summaries and current.post is not None:
                 summaries[k] = current.params, current.post
@@ -104,6 +105,7 @@ def read_graph(project, path):
                            ".." not in Path(file).parts and src.is_file() and src.resolve() == src else None)
         try:
             body = bodies[key] = analyze(r, digest(raw))
+            body.request = access_request.recognize(r)
             if body.calls and (body.prefix or body.barrier is None):
                 saved[key] = zlib.compress(raw, 1)
         except (ValueError, IndexError, KeyError, TypeError, AttributeError, RecursionError) as e:
@@ -274,8 +276,17 @@ def report(bodies, bound, entries):
                                          [e.pc, p, e.actual[p].root, mode]
                                          for e in edges for p, mode in sorted(active[e.target].items())])
         records[k] = row
-    return dict(counts=metrics, entries=roots, barriers=dict(Counter(reason for _, reason in stopped.values())),
-                conditionalBodies=sorted(active), records=records)
+    result = dict(counts=metrics, entries=roots, barriers=dict(Counter(reason for _, reason in stopped.values())),
+                  conditionalBodies=sorted(active), records=records)
+    requests = dict(access_request.link(bodies, active))
+    if requests:
+        result["byteRequests"] = requests
+        result["requestBoundary"] = (
+            "Each byte request checks the compiled multiplier, error branches, dispatch count and local "
+            "undefined fill length on ordinary return. Scale is the literal factor in the caller. The zero-size "
+            "return value, source element layout, allocator identity, callback safety, alignment, storage, "
+            "lifetime and callers outside the matched path remain open. This grants no memory permissions.")
+    return result
 
 
 def verify(opts):
@@ -326,6 +337,9 @@ def run(opts, publish):
                   f"{d['admittedDirectSites']} complete-body and {d['prefixDirectSites']} prefix calls of "
                   f"{d['directSites']} direct calls · {d['unresolvedSites']} unresolved")
             print(f"Foreign entries with access requirements supplied · {bound} of {len(data['entries'])}")
+        if "byteRequests" in data:
+            print(f"Checked byte request paths · {len(data['byteRequests'])} · allocator obligations remain open")
+            print("  " + data["requestBoundary"])
         print("Call paths, permissions and element bounds · " + data["induction"]["replay"])
         print("Whole-program memory safety · incomplete")
         for reason in data["boundary"]:

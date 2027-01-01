@@ -143,7 +143,58 @@ def bindings(data):
         if entry["status"] == "conditional typed accesses" and entry["requires"]:
             result[f'Foreign{entry["id"]}'] = [
                 (2*p, MODES[entry["supplied"][p]], MODES[need]) for p, need in sorted(entry["requires"].items())]
+    if "byteRequests" in data:
+        result["RequestRule"] = ("request", None, None)
+        for k, chain in sorted(data["byteRequests"].items()):
+            caller = chain["caller"]
+            mul, dst = caller["multiply"], caller["bytes"]
+            transfer = caller["sendAt"]
+            raw = chain["dispatch"]["callbackAt"]
+            require("open" not in graph[mul] and
+                    graph[k]["calls"] == [[caller["multiplyAt"], mul], [transfer, dst]] and
+                    graph[dst]["calls"] == [[raw, None]], "wrong byte request binding")
+            result[f"Request{k}Mul{mul}At{transfer}To{dst}At{raw}"] = ("request", caller["scale"], None)
     return result
+
+
+def request_statement(scale):
+    """Reconstruct the required trace, including overflow and a null response."""
+    def op(tag, *args):
+        return [tag, list(args)]
+
+    def app(*args):
+        return op("app", *args)
+
+    def eq(a, b):
+        return op("eq", a, b)
+
+    def both(a, b):
+        return op("both", a, b)
+
+    def choose(p, a, b):
+        return op("if", p, a, b)
+
+    def decision(count):
+        ok = eq(app("reply", count), "true")
+        return choose(eq(count, 0), 0, choose(ok, 1, 2))
+
+    stride = "scale" if scale is None else scale
+    total = app("Nat.mul", stride, "count")
+    modulus = app("Nat.succ", 2**64-1)
+    low = app("HMod.hMod", total, modulus)
+    fits = app("LT.lt", total, modulus)
+    sent = choose(fits, low, 0)
+    path = choose(fits, decision(low), 2)
+    filled = choose(eq(path, 1), app("Nat.sub", sent, 0), 0)
+    exact = both(eq(sent, total), eq(path, decision(total)))
+    end = app("Nat.mul", stride, app("Nat.succ", "i"))
+    covers = op("all", app(app("i", "Nat")),
+                op("implies", app("LT.lt", "i", "count"), app("LE.le", end, sent)))
+    invalidated = eq(filled, choose(eq(decision(total), 1), total, 0))
+    overflow = both(eq(sent, 0), both(eq(path, 2), eq(filled, 0)))
+    args = app(app("count", "Nat"), app("reply", op("implies", "Nat", "Bool")))
+    contract = op("all", args, choose(fits, both(exact, both(invalidated, covers)), overflow))
+    return op("all", app(app("scale", "Nat")), contract) if scale is None else contract
 
 
 def statement(rows):
@@ -155,6 +206,8 @@ def statement(rows):
 
     if isinstance(rows, tuple):
         kind, pos, length = rows
+        if kind == "request":
+            return request_statement(pos)
         params = ["base", "width", "limit"]
         if kind == "count":
             def span(slot):
@@ -203,9 +256,19 @@ def instantiate(groups):
     if not groups:
         return "program()"
     expr = []
+    rule = None
     for i, (label, rows) in enumerate(groups.items(), start=len(CLAIMS)):
         if isinstance(rows, tuple):
             kind, x, n = rows
+            if kind == "request":
+                if x is None:
+                    require(rule is None, "duplicate request rule")
+                    rule = i
+                    expr.append(f'requestRule("{label}",{i})')
+                else:
+                    require(rule is not None and type(x) is int and 0 <= x < 2**64, "invalid request width")
+                    expr.append(f'requestAt("{label}",{i},{rule},{x})')
+                continue
             require(kind in {"array", "guard", "bounded", "count"} and
                     all(type(v) is int and 0 <= v < 2**64 for v in (x, n)), "invalid element proof")
             if kind == "count":

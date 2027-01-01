@@ -90,6 +90,7 @@ class Body:
     post: Origin | str | None = None
     instantiations: dict = field(default_factory=dict)
     bounds: list = field(default_factory=list)
+    request: dict | None = None
     barrier: tuple | None = None
     instructions: int = 0
 
@@ -133,7 +134,7 @@ def literal(k):
 def children(node):
     tag = node[0]
     if tag in {"block", "loop", "try", "try_cold"}:
-        require(len(node) == 2, "invalid AIR block")
+        require(len(node) == 2 or (len(node) == 3 and tag in {"try", "try_cold"}), "invalid AIR block")
         return [node[1]]
     if tag == "cond_br":
         require(len(node) == 4, "invalid AIR conditional")
@@ -173,7 +174,8 @@ def parameter_positions(tab, main, params):
 def analyze(r, checksum, results=None):
     params = tuple(map(kind, r["parameters"]))
     result = kind(r["result"])
-    extended = r.get("schema") == "zag.air-access.v3"
+    v4 = r.get("schema") == "zag.air-access.v4"
+    extended = v4 or r.get("schema") == "zag.air-access.v3"
     scalar_result = result[1] in {"int", "bool", "enum", "float"}
     returns = []
     b = Body(r["name"], r["sourceFile"], r["sourceSha256"], checksum, params)
@@ -477,6 +479,18 @@ def analyze(r, checksum, results=None):
                 else:
                     b.bounds.append((pc, *limit, node[3]))
                     values.add(pc)
+            elif v4 and op in {"add_with_overflow", "sub_with_overflow", "mul_with_overflow", "shl_with_overflow"}:
+                # Both the wrapped value and the overflow bit are defined.
+                # This establishes no bound on the mathematical result.
+                _, x, y, ty = node
+                ref(x)
+                ref(y)
+                if kind(ty)[1] == "int" and valid(x) and valid(y):
+                    values.add(pc)
+            elif v4 and op == "ret_addr":
+                # The target supplies an opaque register value. This neither
+                # grants access to the return slot nor recovers an origin.
+                values.add(pc)
             elif extended and op == "aggregate_init":
                 require(isinstance(node[1], list), "invalid aggregate payload")
                 for src in node[1]:

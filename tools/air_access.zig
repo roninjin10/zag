@@ -122,6 +122,8 @@ fn writeInstruction(w: *Writer, air: *const Air, index: Air.Inst.Index, visited:
         },
         .load,
         .wrap_optional,
+        .unwrap_errunion_payload,
+        .unwrap_errunion_err,
         .wrap_errunion_payload,
         .wrap_errunion_err,
         .int_cast,
@@ -193,7 +195,33 @@ fn writeInstruction(w: *Writer, air: *const Air, index: Air.Inst.Index, visited:
             try accessType(w, air.typeOfIndex(index, ip), zcu);
             try w.print(",{d}", .{f.field_index});
         },
-        .ret, .ret_safe, .ret_load, .is_non_null, .is_null, .is_err, .is_non_err => {
+        .add_with_overflow, .sub_with_overflow, .mul_with_overflow, .shl_with_overflow => {
+            const bin = air.extraData(Air.Bin, inst.data.ty_pl.payload).data;
+            try w.writeByte(',');
+            try accessRef(w, bin.lhs, zcu);
+            try w.writeByte(',');
+            try accessRef(w, bin.rhs, zcu);
+            try w.writeByte(',');
+            try accessType(w, air.typeOf(bin.lhs, ip), zcu);
+        },
+        .ret, .ret_safe => {
+            const operand = inst.data.un_op;
+            try w.writeByte(',');
+            try accessRef(w, operand, zcu);
+            if (operand.toInterned()) |id| {
+                if (id != .none) switch (ip.indexToKey(id)) {
+                    .error_union => |eu| switch (eu.val) {
+                        .err_name => |name| {
+                            try w.writeByte(',');
+                            try json(w, name.toSlice(ip));
+                        },
+                        else => {},
+                    },
+                    else => {},
+                };
+            }
+        },
+        .ret_load, .is_non_null, .is_null, .is_err, .is_non_err => {
             try w.writeByte(',');
             try accessRef(w, inst.data.un_op, zcu);
         },
@@ -271,6 +299,8 @@ fn writeInstruction(w: *Writer, air: *const Air, index: Air.Inst.Index, visited:
         .@"try", .try_cold => {
             try w.writeByte(',');
             try writeIndices(w, air.unwrapTry(index).else_body);
+            try w.writeByte(',');
+            try accessRef(w, air.unwrapTry(index).error_union, zcu);
         },
         .switch_br => {
             var cases = air.unwrapSwitch(index).iterateCases();

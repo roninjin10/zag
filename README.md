@@ -54,7 +54,9 @@ Use [`zag check-access`](docs/air-access.md) to infer memory permissions
 through a resolved library call graph. It checks the permission transfer
 at each admitted call, including recursive calls. Open bodies, unproved
 calls and external assumptions are listed separately in the receipt.
-These results cover a subset of typed accesses.
+These results cover a subset of typed accesses. For an example of a
+separate arithmetic guarantee, [trace an allocation request](docs/air-access.md#trace-an-allocation-request)
+through checked multiplication, overflow and null recovery.
 
 For resolved interprocedural checks, [check-air](docs/air.md) compiles
 Guillotine’s nine upstream verification units unchanged. It checks the

@@ -62,6 +62,7 @@ jobs:
           ./zag check-host "$GUILLOTINE" --policy examples/guillotine/Host.zag --json > "$RUNNER_TEMP/host.json"
           python3 tests/call_closure.py
           python3 tests/air_access.py
+          python3 tests/air_request.py
           python3 tests/air_graph.py
           python3 tests/air_contracts.py
           python3 tests/air_buffers.py

@@ -258,3 +258,64 @@ pub fn countSubstitution(comptime label: []const u8, comptime id: usize, comptim
         d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),
     };
 }
+
+// A checked multiply returns a low word and an overflow bit. The outer
+// caller catches overflow before calling the byte allocator. A zero-size
+// branch returns without dispatch. A nonzero dispatch either returns null
+// or supplies the base for an undefined fill. No storage grant follows
+// from the existence of a reply. The three path codes are 0 (zero-sized
+// return), 1 (non-null, reaches fill) and 2 (OutOfMemory).
+fn decision(comptime bytes: anytype) d.Term {
+    const supplied = d.eq(.{ "reply", bytes }, "true");
+    return d.choose(d.eq(bytes, 0), 0, d.choose(supplied, 1, 2));
+}
+
+fn requestContract(comptime scale: anytype) d.Term {
+    const total = .{ "Nat.mul", scale, "count" };
+    const modulus = .{ "Nat.succ", 18446744073709551615 };
+    const low = .{ "HMod.hMod", total, modulus };
+    const fits = .{ "LT.lt", total, modulus };
+    const dispatched = d.choose(fits, low, 0);
+    const pathCode = d.choose(fits, decision(low), 2);
+    const filled = d.choose(d.eq(pathCode, 1), .{ "Nat.sub", dispatched, 0 }, 0);
+    const exact = d.both(d.eq(dispatched, total), d.eq(pathCode, decision(total)));
+    const end = .{ "Nat.mul", scale, .{ "Nat.succ", "i" } };
+    const fitsEach = all(.{index}, imp(.{ "LT.lt", "i", "count" }, .{ "LE.le", end, dispatched }));
+    const invalidated = d.eq(filled, d.choose(d.eq(decision(total), 1), total, 0));
+    const success = d.both(exact, d.both(invalidated, fitsEach));
+    const overflow = d.both(d.eq(dispatched, 0), d.both(d.eq(pathCode, 2), d.eq(filled, 0)));
+    return all(.{ .{ "count", "Nat" }, .{ "reply", imp("Nat", "Bool") } }, d.choose(fits, success, overflow));
+}
+
+pub fn requestRule(comptime label: []const u8, comptime id: usize) [2]d.Decl {
+    const total = .{ "Nat.mul", "scale", "count" };
+    const fits = .{ "LT.lt", total, .{ "Nat.succ", 18446744073709551615 } };
+    const goal = all(.{.{ "scale", "Nat" }}, requestContract("scale"));
+    const small = d.seq(.{
+        d.simp(.{ .{ "ite_eq_left", "fit" }, .{ "Nat.mod_eq_of_lt", "fit" }, "and_self", "true_and" }, null),
+        d.apply("And.intro"),
+        d.refl,
+        d.intro(.{ "i", "within" }),
+        d.exact(.{ "Nat.mul_le_mul_left", "scale", .{ "Nat.succ_le_of_lt", "within" } }),
+    });
+    const proof = d.seq(.{
+        d.intro(.{ "scale", "count", "reply" }),
+        d.byCases("fit", fits, small, d.seq(.{
+            d.simp(.{.{ "ite_eq_right", "fit" }}, null),
+            d.exact(.{ "And.intro", "True.intro", .{ "And.intro", "True.intro", "rfl" } }),
+        })),
+    });
+    return .{
+        d.define(label, .{}, "Prop", goal),
+        d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),
+    };
+}
+
+pub fn requestAt(comptime label: []const u8, comptime id: usize, comptime rule: usize, comptime width: u64) [2]d.Decl {
+    const fmt = @import("std").fmt.comptimePrint;
+    const proof = d.exact(.{ fmt("Zag.checked{d}", .{rule}), width });
+    return .{
+        d.define(label, .{}, "Prop", requestContract(width)),
+        d.theorem(fmt("Zag.checked{d}", .{id}), d.claim(label, proof)),
+    };
+}

@@ -49,8 +49,64 @@ The V3 exporter retains the operands of aggregate constructors, selected
 scalar operations and the unsigned upper limit on array subscripts, including
 through value-preserving integer casts. It distinguishes defined constants
 recursively, with unknown pointer, union and packed representations left
-opaque. V2 fixtures remain readable. Rebuild the patched compiler for new
+opaque. The V4 exporter also retains overflow operands, error payload sources, try inputs and constant error returns. V2 and V3 fixtures remain readable. Rebuild the patched compiler for new
 captures. Mixing projection versions in one graph is rejected.
+
+## Trace an allocation request
+
+```sh
+./zag check-access tests/request-example --air tests/request-example/air \
+  --record /tmp/requests.json
+```
+
+The [fixture](../tests/request-example/src/root.zig) allocates bytes and
+three-word records using Zig's ordinary allocator. The receipt lists
+two paths under `byteRequests` with factors 1 and 24. The two allocator
+callbacks remain unresolved. With an empty output directory and fresh
+caches, regenerate the nine records from `tests/request-example/src`.
+
+```sh
+work=$(mktemp -d)
+mkdir "$work/air"
+"$ZIG_AIR" build-obj root.zig -OReleaseFast -fllvm -fno-incremental -fstrip \
+  --semantic-export="$work/air" --cache-dir "$work/local" \
+  --global-cache-dir "$work/global" -femit-bin="$work/test.o"
+```
+
+The [structural checker](../compiler/access_request.py) follows two
+direct edges from a caller. The first goes to a checked multiplier.
+The second, reached on success, passes the exact product to a byte
+allocator. Inside that allocator, the checker follows the same pair of
+receiver and table fields through private spills to an indirect call.
+It checks the zero guard, null guard, error returns and the length and
+origin of the subsequent undefined fill. It requires the entire
+structured control flow in each of the three bodies. Compiler IDs bind
+the edges. A function with a familiar name cannot supply a summary.
+
+[CallClosure.zag](../lib/CallClosure.zag) defines the arithmetic and
+path semantics at comptime. For every count and every possible function
+mapping byte requests to non-null replies, the kernel checks these cases.
+
+| Mathematical product of factor and count | Request and recovery |
+|---|---|
+| At least 2⁶⁴ | Return `OutOfMemory` before dispatch |
+| Zero | Return without dispatch, result value unspecified |
+| Positive and below 2⁶⁴, null reply | Dispatch that exact size and return `OutOfMemory` |
+| Positive and below 2⁶⁴, non-null reply | The undefined fill uses exactly that many bytes |
+
+For a representable product, every element end through the last element
+fits the requested extent at that factor. The kernel checks the general
+rule and its specialization at each literal factor. The trusted checker
+relates the path codes to AIR and verifies call positions, error names
+and lack of dispatch on the zero and overflow branches. An amount of zero
+alone would not distinguish no call from a zero-byte call.
+
+These are local facts on defined execution with ordinary callback returns.
+The literal factor has yet to be linked to the caller's element layout.
+An undefined fill does not establish initialization. The result does not
+establish the validity of the allocator, the callback, the returned pointer
+or its alignment, extent, lifetime or eventual release. No request proof
+adds a heap permission or marks a calling body as complete.
 
 ## Both Guillotine library compilations
 
