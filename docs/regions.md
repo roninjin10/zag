@@ -146,6 +146,7 @@ not infer a proof boundary from a build graph.
 | Flat interpreter | All pointer-bearing procedures reachable from `evmRun`, `evmStep` and `markJumpDests` in the accepted core. See below. | The caller supplies the regions described below. |
 | [Production block callers](caller-regions.md) | Accumulation, schedule construction, guard use and opcode binding | Correspondence to runtime dispatch and external effects |
 | [Tier 0](tier0-regions.md) and [code padding](pad-regions.md) | Entry arguments, the instruction byte, stack reloads, MCOPY windows and the 33-byte pad | Live frame, truthful padding flags, allocator contracts and indirect targets |
+| [Bytecode stores](code-store-regions.md) | Padded ranges, allocator selection, insertion errors, rollback and overlay release | Ownership across map history, reader lifetimes, allocator and arena contracts |
 | [C ABI](foreign-regions.md) | Selected optional pointers and slice arguments | External object lifetime, alignment and extent |
 | [Stack](stack-regions.md) and [entry guards](guard-regions.md) | Word addresses, initialized suffixes, one-slot effects, guard arithmetic including wrapping subtraction | Correct block metadata, live aligned allocation and valid unsafe-call preconditions |
 | [Memory](word-regions.md) | Views, byte ranges, growth, conditional ownership and local cleanup | Storage, allocator contracts and lifetime of borrowed slices |

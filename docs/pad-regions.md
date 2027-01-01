@@ -63,3 +63,7 @@ The arithmetic checks rely on the source translation, Zig’s semantics for
 slices, pointers, builtins, `try` and `defer`, and the allocator and testing
 library contracts. They do not establish pointer provenance or the behavior
 of every external caller or database advertising pre-padded code.
+
+The [database and block store checks](code-store-regions.md) instantiate
+these size and extent rules in the production callers. They also inspect
+the two allocator choices and the ordering of error cleanup.

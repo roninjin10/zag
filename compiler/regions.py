@@ -17,7 +17,7 @@ import re
 import subprocess
 import tempfile
 
-from . import (step_entry, flat_arrays, tier0_entry, pad_regions, copy_entry, tier0_regions, frame_entry, caller_contracts,
+from . import (code_store_regions, step_entry, flat_arrays, tier0_entry, pad_regions, copy_entry, tier0_regions, frame_entry, caller_contracts,
                accum_regions, entry_regions, operand_regions, foreign_regions, schedule_regions,
                baseline_regions, bounds_regions, bytecode_regions, depth_regions, frame_regions, guard_regions,
                handler_regions, pool_regions, reservation_regions, search_regions, stack_regions,
@@ -41,6 +41,7 @@ VIEW_ABI = "src/preprocessor/handler_abi.zig"
 FUSION = "src/instructions/handlers_memory_synthetic.zig"
 FILES = (*(CORE + n for n in frame_regions.CORE), MEMORY, STACK, POOL, RESERVATION, HANDLER, EVM,
          BYTECODE, BASELINE, tier0_regions.PATH, pad_regions.PATH, STACKOPS, VIEW_ABI, FUSION,
+         code_store_regions.DB, code_store_regions.SPEC, code_store_regions.MV,
          entry_regions.METADATA, entry_regions.HANDLERS, entry_regions.FRAME_FILE,
          operand_regions.OPCODE, operand_regions.INFO, operand_regions.HANDLERS, foreign_regions.API, schedule_regions.DISPATCH)
 OPS = {ast.Add: "add", ast.Sub: "sub", ast.Mult: "mul", ast.FloorDiv: "div",
@@ -184,6 +185,8 @@ def capture(files, *, explain=None, paths_by_site=None):
         ("stackops", stackops_regions, files[STACKOPS], STACKOPS, ()),
         ("baseline", baseline_regions, files[BASELINE], BASELINE, ()),
         ("pad", pad_regions, files[pad_regions.PATH], pad_regions.PATH, ()),
+        ("code_store", code_store_regions, files[code_store_regions.DB], code_store_regions.DB,
+         (files[code_store_regions.SPEC], files[code_store_regions.MV], files[pad_regions.PATH])),
         ("tier0_entry", tier0_entry, files[BASELINE], BASELINE, (files[pad_regions.PATH],)),
         ("tier0", tier0_regions, files[tier0_regions.PATH], tier0_regions.PATH,
          (files[HANDLER], files[operand_regions.OPCODE], files[operand_regions.INFO])),
@@ -595,7 +598,7 @@ def run(opts, root, zig_pin, lean_pin, tools, publish):
                 handler_regions, depth_regions, bytecode_regions, guard_regions, bounds_regions,
                 stackops_regions, baseline_regions, view_regions, fusion_regions,
                 accum_regions, entry_regions, operand_regions, caller_contracts, frame_entry, foreign_regions, schedule_regions,
-                tier0_regions, copy_entry, tier0_entry, pad_regions, step_entry, flat_arrays)),
+                tier0_regions, copy_entry, tier0_entry, pad_regions, step_entry, flat_arrays, code_store_regions)),
                *(root / "compiler" / f for f in ("frame_syntax.py", "safe_policy.py", "comptime.py", "capture.py")),
                root / "zag")
     drivers = {str(p.relative_to(root)): digest(p.read_bytes()) for p in modules}
