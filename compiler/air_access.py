@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import zlib
 
-from . import access_capture, access_fill, access_loan, access_request, access_result, access_scalar, air_host, call_closure
+from . import access_allocation, access_capture, access_fill, access_loan, access_request, access_result, access_scalar, air_host, call_closure
 from .access_body import analyze, READ, WRITE, STORE, Origin, counted
 from .access_graph import solve, reachable, prefixes
 from .air_graph import _object
@@ -93,7 +93,7 @@ def postcondition(post):
 
 def read_graph(project, path):
     header, bodies, config, files = {}, {}, None, {}
-    saved = {}
+    saved, uses = {}, {}
     schema = None
     for raw, r in access_capture.read(path, header):
         schema = schema or r["schema"]
@@ -122,6 +122,8 @@ def read_graph(project, path):
             body = bodies[key] = analyze(r, digest(raw))
             body.scalar_code = access_scalar.program(r, body)
             body.request = access_request.recognize(r)
+            if candidates := access_allocation.identify(r, body):
+                uses[key] = candidates
             body.loan = access_loan.recognize(r)
             access_result.recognize(r, body)
             access_fill.recognize(r, body)
@@ -139,6 +141,8 @@ def read_graph(project, path):
     bound = {i for i, b in bodies.items() if files[b.source] == b.sha}
     require(bound, "no project source matches the capture")
     propagate_results(bodies, saved)
+    for key, sites in uses.items():
+        bodies[key].allocations = sites
     return header, bodies, config, bound
 
 
@@ -443,6 +447,15 @@ def report(bodies, bound, entries):
         layouts = dict(access_request.layout_paths(bodies, requests))
         if layouts:
             result["requestedSlices"] = layouts
+            if paths := access_allocation.connect(bodies, layouts):
+                result.update(paths)
+                result["allocationBoundary"] = (
+                    "Assuming a defined receiver, count and returned result, each listed caller checks the same "
+                    "allocation result, returns immediately on error and selects the payload only on success. "
+                    "The kernel checks tag identity and the logical element extent at the linked byte factor. "
+                    "The structural checker supplies operand identity, control, forwarded returns and any "
+                    "immediate fill. Earlier computation, ABI conversion, address validity, allocator behavior, "
+                    "storage, lifetime and later uses remain open. These calls receive no access permission.")
             result["sliceBoundary"] = (
                 "Slice evidence checks that the caller forwards its exact count, propagates an error out "
                 "of the success arm and constructs its slice at offset zero with that count. The kernel "
@@ -550,6 +563,13 @@ def run(opts, publish):
             if "requestedSlices" in data:
                 print(f"Slice counts and ABI strides matched to requests · {len(data['requestedSlices'])}")
                 print("  " + data["sliceBoundary"])
+        if "allocationUses" in data:
+            uses = data["allocationUses"]
+            print(f"Allocation callers · checked result branches {len(uses)} · "
+                  f"forwarding bodies {len(data['allocationWrappers'])} · "
+                  f"immediate fills {sum('fill' in u for u in uses)} · "
+                  f"open direct sites at these targets {len(data['otherAllocationCalls'])}")
+            print("  " + data["allocationBoundary"])
         print("Call paths, permissions and element bounds · " + data["induction"]["replay"])
         print("Whole-program memory safety · incomplete")
         for reason in data["boundary"]:

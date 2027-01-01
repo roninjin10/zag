@@ -97,6 +97,7 @@ class Body:
     ceilings: dict = field(default_factory=dict)
     reduced_indices: dict = field(default_factory=dict)
     request: dict | None = None
+    allocations: dict = field(default_factory=dict)
     loan: dict | None = None
     construction: dict | None = None
     direct_returns: list = field(default_factory=list)
@@ -720,6 +721,13 @@ def analyze(r, checksum, results=None, specialized=None, writers=None):
                 ref(node[2])
                 if valid(node[1]) and valid(node[2]):
                     values.add(pc)
+                    # Same-type integer AIR arithmetic preserves the word
+                    # type, but creates a fresh value. Never reuse either
+                    # operand's bounds for that value.
+                    if (v7 and op in {"add", "add_wrap", "sub", "sub_wrap", "mul", "mul_wrap",
+                                      "min", "max", "bit_and", "bit_or", "xor"} and
+                            (node[1] in unsigned or node[2] in unsigned)):
+                        unsigned.add(pc)
                     if op == "sub" and literal(node[2]) == 0 and node[1] in unsigned:
                         unsigned.add(pc)
                         equal_word[pc] = equal_word.get(node[1], node[1])

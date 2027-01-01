@@ -502,6 +502,57 @@ copy. Defined scalar evaluation, the compiler's unsigned integer layout
 and the exact correspondence between AIR and the loop steps remain
 premises. This rule covers neither arbitrary loop bodies nor padding.
 
+## Follow an allocation result to the caller
+
+```sh
+./zag check-access tests/allocation-example --air tests/allocation-example/air \
+  --record /tmp/allocations.json
+```
+
+The [fixture](../tests/allocation-example/src/root.zig) has four checked
+result branches, one forwarding function and two immediate fills. A fifth
+call stays open. Its error path stores through another pointer, an effect
+that needs a separate proof. Regenerate the fixture with the V7 compiler
+in its source directory using the first example's capture command with
+`-fstrip` and fresh caches.
+
+Start at a `requestedSlices` result, which binds the count passed into
+the checked multiplication to the slice constructed at offset zero.
+The [caller analysis](../compiler/access_allocation.py) follows direct
+calls to that exact target and records the receiver and count operands.
+The count can be a literal or an SSA value. The implication begins at
+a defined return with those arguments defined. Their computation and earlier
+effects are independent obligations. V7 also tracks the unsigned word type
+through same-type arithmetic. A new value needs its own bounds even when
+one operand already has a bound.
+
+* A `try` must propagate that call's error through an immediate return,
+  with at most one error-set conversion before wrapping it. Its ordinary
+  successor carries that call's payload.
+* A `catch` must test that result and return immediately on error. The
+  other arm alone supplies the payload to the surrounding block. No
+  claim is made about the status chosen by the caller's return.
+* A recorded fill must use the successful slice as both the length
+  operand and the destination. A local spill may precede the fill.
+* A forwarding function must pass its allocator and count through its
+  only call, propagate failure and return the same payload on success.
+  It may fill that slice first. Summaries grow from the checked layouts.
+  An ungrounded cycle cannot supply its own premise.
+
+Each `allocationUses` record gets a kernel claim for every possible
+assignment of result tags to instruction numbers and every count.
+It checks that the test and the selected result agree with the original
+call on both outcomes. For every valid index on success, the byte end at
+the slice stride fits the count multiplied by the allocator's byte factor.
+The structural checker supplies the control flow, SSA binding and links
+through `allocationWrappers`. All remaining direct sites to those targets
+appear in `otherAllocationCalls`, even when all of them remain open.
+
+A tag and a logical byte bound give no permission to access the storage.
+The final ABI conversion, the relationship of the observed tag to the
+allocator's response, allocation validity, lifetime, and later operations
+remain open. These claims do not increase the checked direct call count.
+
 ## Both Guillotine library compilations
 
 Use a clean [Guillotine checkout](https://github.com/evmts/guillotine/tree/2cf86f4ffcdb82a450870753c1ccde5cf079e673)

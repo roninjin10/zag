@@ -698,3 +698,54 @@ pub fn fullArray(comptime label: []const u8, comptime id: usize, comptime limit:
         d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),
     };
 }
+
+// Allocation use is local to the call's normal return, even if the outer
+// body is open. Every Bool-valued interpretation of the AIR tags must
+// select the result of that same call. A successful slice uses at most
+// the requested extent for every index. No storage is obtained by this proof.
+fn allocationContract(comptime site: anytype, comptime test_id: anytype, comptime payload: anytype, comptime failure: anytype, comptime stride: anytype, comptime scale: anytype) d.Term {
+    const args = .{ .{ "ok", imp("Nat", "Bool") }, .{ "count", "Nat" } };
+    const end = .{ "Nat.mul", stride, .{ "Nat.succ", "i" } };
+    const bytes = .{ "Nat.mul", scale, "count" };
+    const fits = all(.{index}, imp(.{ "LT.lt", "i", "count" }, .{ "LE.le", end, bytes }));
+    const test_ok = .{ "ok", test_id };
+    const delivered = .{ "ok", site };
+    const success = d.both(d.eq(.{ "ok", payload }, "true"), d.both(d.eq(delivered, "true"), fits));
+    const failed = d.both(d.eq(.{ "ok", failure }, "false"), d.eq(delivered, "false"));
+    const use = d.both(imp(d.eq(test_ok, "true"), success), imp(d.eq(test_ok, "false"), failed));
+    return d.both(d.eq(stride, scale), all(args, use));
+}
+
+pub fn allocationRule(comptime label: []const u8, comptime id: usize) [2]d.Decl {
+    const goal = all(.{ .{ "site", "Nat" }, .{ "width", "Nat" } }, allocationContract("site", "site", "site", "site", "width", "width"));
+    const proof = d.seq(.{
+        d.intro(.{ "site", "width" }),
+        d.apply("And.intro"),
+        d.refl,
+        d.intro(.{ "ok", "count" }),
+        d.apply("And.intro"),
+        d.intro(.{"valid"}),
+        d.apply("And.intro"),
+        d.exact("valid"),
+        d.apply("And.intro"),
+        d.exact("valid"),
+        d.intro(.{ "i", "bound" }),
+        d.exact(.{ "Nat.mul_le_mul_left", "width", .{ "Nat.succ_le_of_lt", "bound" } }),
+        d.intro(.{"failed"}),
+        d.exact(.{ "And.intro", "failed", "failed" }),
+    });
+    return .{
+        d.define(label, .{}, "Prop", goal),
+        d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),
+    };
+}
+
+pub fn allocationAt(comptime label: []const u8, comptime id: usize, comptime rule: usize, comptime site: u64, comptime test_id: u64, comptime payload: u64, comptime failure: u64, comptime stride: u64, comptime scale: u64) [2]d.Decl {
+    const fmt = @import("std").fmt.comptimePrint;
+    const goal = allocationContract(site, test_id, payload, failure, stride, scale);
+    const proof = d.exact(.{ fmt("Zag.checked{d}", .{rule}), site, scale });
+    return .{
+        d.define(label, .{}, "Prop", goal),
+        d.theorem(fmt("Zag.checked{d}", .{id}), d.claim(label, proof)),
+    };
+}

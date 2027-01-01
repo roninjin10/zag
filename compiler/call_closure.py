@@ -211,6 +211,67 @@ def choice_paths(data):
     return result
 
 
+def allocation_paths(data):
+    """Cover every edge to a slice or a proved forwarding wrapper once."""
+    graph = data["records"]
+    layouts = data.get("requestedSlices", {})
+    uses = data.get("allocationUses", [])
+    wrappers = data.get("allocationWrappers", {})
+    pending = data.get("otherAllocationCalls", [])
+    if not layouts:
+        require(not uses and not wrappers and not pending, "orphan allocation evidence")
+        return {}
+    require(bool(layouts) and layouts.keys().isdisjoint(wrappers), "ambiguous allocation root")
+    endpoints = layouts.keys() | wrappers.keys()
+    observed = [(k, p, dst) for k, body in graph.items() for p, dst in body["calls"] if dst in endpoints]
+    supplied = [(v["caller"], v["at"], v["target"]) for v in uses] + list(pending)
+    require(len(set(observed)) == len(observed) and sorted(observed) == sorted(supplied),
+            "missing or duplicate allocation caller")
+    forward = {v["caller"]: v for v in uses if "forward" in v}
+    require(len(forward) == sum("forward" in v for v in uses) and wrappers.keys() == forward.keys(),
+            "unmatched allocation wrapper")
+    known = {k: k for k in layouts}
+    for k in wrappers:
+        path = []
+        node = k
+        while node not in known:
+            require(node in forward and node not in path, "recursive allocation assumption")
+            path.append(node)
+            node = forward[node]["target"]
+        for v in path:
+            require(wrappers[v] == known[node], "changed allocation origin")
+            known[v] = known[node]
+    groups = {"AllocationRule": ("allocation", None, None)} if uses else {}
+    for v in uses:
+        k, pc, dst = v["caller"], v["at"], v["target"]
+        require(known[dst] == v["layout"] and (pc == v["testSource"] == v["payloadSource"] == v["failureSource"]),
+                "allocation result mismatch")
+        view = layouts[known[dst]]
+        require(v.get("element", view["element"]) == view["element"] and
+                type(v["receiver"]) is int and v["receiver"] >= 0 and
+                type(v["count"]) is int and (v["count"] >= 0 or -4-(2**64-1) <= v["count"] <= -4),
+                "unmatched allocation operands")
+        if "forward" in v:
+            w = v["forward"]
+            require(isinstance(w, dict) and set(w) == {"receiver", "count", "payload", "wrap", "end"} and
+                    all(type(a) is int and a >= 0 for a in w.values()) and
+                    v["kind"] == "try" and graph[k]["calls"] == [[pc, dst]] and
+                    all(w[p] == v[p] for p in ("receiver", "count", "payload")), "changed allocation wrapper")
+        if v["kind"] == "try":
+            require("join" not in v and v["test"] == v["payload"], "wrong allocation try")
+            value = v["payload"]
+        else:
+            require(v["kind"] == "catch" and "element" in v, "wrong allocation catch")
+            value = v["join"]
+        if "fill" in v:
+            require(v["fill"]["slice"] == value, "wrong allocation fill")
+        factor = data["byteRequests"][view["target"]]["caller"]["scale"]
+        name = f"Allocation{k}At{pc}To{dst}Via{known[dst]}"
+        ids = (pc, v["testSource"], v["payloadSource"], v["failureSource"])
+        groups[name] = ("allocation", ids, (view["stride"], factor))
+    return groups
+
+
 def bindings(data):
     """Independently reconstruct each renaming from the checked graph."""
     graph = data["records"]
@@ -469,6 +530,7 @@ def bindings(data):
             factor = data["byteRequests"][dst]["caller"]["scale"]
             require(graph[k]["calls"] == [[site, dst]], "wrong typed request binding")
             result[f"Layout{k}At{site}To{dst}"] = ("layout", factor, view["stride"])
+    result.update(allocation_paths(data))
     return result
 
 
@@ -521,6 +583,28 @@ def statement(rows):
 
     if isinstance(rows, tuple):
         kind, pos, length = rows
+        if kind == "allocation":
+            if pos is None:
+                site = test = pay = error = "site"
+                stride = scale = "width"
+            else:
+                site, test, pay, error = pos
+                stride, scale = length
+            args = app(app("ok", mk("implies", "Nat", "Bool")), app("count", "Nat"))
+            end = app("Nat.mul", stride, app("Nat.succ", "i"))
+            cap = app("Nat.mul", scale, "count")
+            fits = mk("all", app(app("i", "Nat")), mk("implies", app("LT.lt", "i", "count"),
+                                                        app("LE.le", end, cap)))
+
+            def tag(pc, bit):
+                return mk("eq", app("ok", pc), bit)
+
+            success = mk("both", tag(pay, "true"), mk("both", tag(site, "true"), fits))
+            failure = mk("both", tag(error, "false"), tag(site, "false"))
+            arms = mk("both", mk("implies", tag(test, "true"), success),
+                      mk("implies", tag(test, "false"), failure))
+            goal = mk("both", mk("eq", stride, scale), mk("all", args, arms))
+            return goal if pos is not None else mk("all", app(app("site", "Nat"), app("width", "Nat")), goal)
         if kind == "fill":
             limit, count, stride = pos
             i, j = app(app("i", "Nat")), app(app("j", "Nat"))
@@ -719,10 +803,22 @@ def instantiate(groups):
     if not groups:
         return "program()"
     expr = []
-    rule = loan = None
+    rule = loan = allocation = None
     for i, (label, rows) in enumerate(groups.items(), start=len(CLAIMS)):
         if isinstance(rows, tuple):
             kind, x, n = rows
+            if kind == "allocation":
+                if x is None:
+                    require(allocation is None and n is None, "duplicate allocation rule")
+                    allocation = i
+                    expr.append(f'allocationRule("{label}",{i})')
+                else:
+                    require(allocation is not None and len(x) == 4 and len(n) == 2 and
+                            all(type(v) is int and 0 <= v < 2**64 for v in (*x, *n)) and min(n) > 0,
+                            "invalid allocation use")
+                    bindings = ",".join(str(v) for v in (*x, *n))
+                    expr.append(f'allocationAt("{label}",{i},{allocation},{bindings})')
+                continue
             if kind == "fill":
                 require(len(x) == 3 and all(type(v) is int and 0 < v < 2**64 for v in (*x, n)),
                         "invalid array fill")

@@ -72,6 +72,7 @@ jobs:
           python3 tests/air_join.py
           python3 tests/air_slot.py
           python3 tests/air_fill.py
+          python3 tests/air_allocation.py
           python3 tests/air_graph.py
           python3 tests/air_contracts.py
           python3 tests/air_buffers.py
