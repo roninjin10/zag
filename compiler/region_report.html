@@ -44,7 +44,7 @@ footer{padding-top:24px;font-size:13px;color:var(--sub)}#theory{margin-top:12px}
 <div class="sub" id="description"></div>
 <div class="metrics" id="metrics"></div>
 <details class="block" id="scope"><summary>Scope and trusted assumptions</summary><div class="inner" id="assumptions"></div></details>
-<details class="block" id="theory"><summary>Heap properties</summary><div class="inner" id="laws"></div></details>
+<details class="block" id="theory"><summary>Trace properties</summary><div class="inner" id="laws"></div></details>
 <div class="bar">
 <label>Find a function, line or goal<input type="search" id="query" placeholder="pushHandler, file.zig:153 or #158" autocomplete="off"></label>
 <label>Source file<select id="file"><option value="">All selected files</option></select></label>
@@ -85,7 +85,7 @@ $("status").textContent = proved ? "Kernel replayed · conditional" : "Plan only
 if(proved) $("status").className = "tag";
 $("description").textContent = "Partial coverage. The selected checks assume valid caller contracts. Whole-project memory safety remains open.";
 for(const [value,label] of [[selected+" / "+(selected+omitted),"Files under src"],[report.sites.length,"Attributed checks"],
-  [report.obligations.length,"Arithmetic goals"],[report.trace_theorems.length,"Heap properties"]]){
+  [report.obligations.length,"Arithmetic goals"],[report.trace_theorems.length,"Trace properties"]]){
   const cell=el("div"); cell.append(el("strong",value.toLocaleString("en-US")),el("small",label)); $("metrics").append(cell);
 }
 function list(parent,items){
@@ -93,10 +93,10 @@ function list(parent,items){
 }
 list($("assumptions"),report.trusted);
 $("assumptions").append(el("p","A declaration can have several goals or share a goal with another path. The counts describe the selected checks, not a percentage of safety."));
-const laws = {Forward:"When dst < src, forward copy reads the original bytes.", Backward:"When dst > src, backward copy reads the original bytes.",
+const laws = {StackPrefixes:"Given entry demand and peak room, every instruction in the modeled block has enough operands and fits the stack, even for zero net growth.", Forward:"When dst < src, forward copy reads the original bytes.", Backward:"When dst > src, backward copy reads the original bytes.",
   ZeroFill:"All bytes in the interval are initialized to zero.",CopyEnds:"When width ≤ count ≤ 2 × width, loading both windows before either store copies the original bytes, including when the windows overlap."};
 list($("laws"),report.trace_theorems.map(t=>t+" · "+laws[t]));
-$("laws").append(el("p","Each property preserves bytes outside the destination. These claims concern the modeled heap. Source translation and valid memory regions remain assumptions."));
+$("laws").append(el("p","The four heap properties preserve bytes outside the destination. These claims concern the modeled heap. Source translation and valid memory regions remain assumptions."));
 for(const [file] of entries) $("file").add(new Option(file.slice(4),file));
 for(const mode of modes) $("mode").add(new Option(labels[mode],mode));
 const ops={add:"+",sub:"−",mul:"×",div:"div",lt:"<",gt:">",le:"≤",ge:"≥",eq:"=",ne:"≠"};

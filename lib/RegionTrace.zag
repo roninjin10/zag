@@ -176,6 +176,93 @@ fn copyEndsProof() d.Claim {
     }));
 }
 
+// A block is a pair of streams of logical operands and results. Thus DUPk
+// has effect (k,k+1), SWAPk (k+1,k+1). Initial height is arbitrary. Use
+// cumulative counts to express the signed prefix differences over Nat.
+const streams = .{ .{ "takes", "Bytes" }, .{ "gives", "Bytes" } };
+const next = .{ "Nat.succ", "n" };
+const after_i = .{ "Nat.succ", "i" };
+
+fn total(comptime key: []const u8, comptime t: anytype) d.Term {
+    return d.term(.{ "volume", key, t });
+}
+
+fn volume() d.Decl {
+    return d.definition("volume", .{.{ "f", "Bytes" }}, imp("Nat", "Nat"), .{
+        .{.{"Nat.zero"}, 0},
+        .{next, .{ "HAdd.hAdd", total("f", "n"), .{ "f", "n" } }},
+    });
+}
+
+fn extremum(comptime lower: bool) d.Decl {
+    const key = if (lower) "demand" else "growth";
+    const delta = if (lower)
+        d.term(.{ "HSub.hSub", total("takes", next), total("gives", "n") })
+    else
+        d.term(.{ "HSub.hSub", total("gives", next), total("takes", next) });
+    return d.definition(key, streams, imp("Nat", "Nat"), .{
+        .{.{"Nat.zero"}, 0},
+        .{next, .{ "max", .{ key, "takes", "gives", "n" }, delta }},
+    });
+}
+
+fn available(comptime t: anytype) d.Term {
+    return d.term(.{ "HAdd.hAdd", "h", total("gives", t) });
+}
+
+fn height(comptime t: anytype) d.Term {
+    return d.term(.{ "HSub.hSub", available(t), total("takes", t) });
+}
+
+fn fits(comptime t: anytype) d.Term {
+    return d.term(.{ "LE.le", height(t), "cap" });
+}
+
+fn stackPrefixes() d.Decl {
+    const low = .{ "LE.le", .{ "demand", "takes", "gives", "n" }, "h" };
+    const high = .{ "LE.le", .{ "HAdd.hAdd", "h", .{ "growth", "takes", "gives", "n" } }, "cap" };
+    const valid = d.both(.{ "LE.le", total("takes", "n"), available("n") }, fits("n"));
+    const enough = .{ "LE.le", .{ "takes", "i" }, height("i") };
+    const balance = eq(.{ "HAdd.hAdd", height(after_i), .{ "takes", "i" } }, .{ "HAdd.hAdd", height("i"), .{ "gives", "i" } });
+    const every = all(.{idx}, imp(before, d.both(enough, d.both(fits("i"), d.both(balance, fits(after_i))))));
+    const goal = all(streams ++ .{ .{ "h", "Nat" }, .{ "cap", "Nat" }, count }, imp(low, imp(high, d.both(valid, every))));
+    return d.define("StackPrefixes", .{}, "Prop", goal);
+}
+
+fn prefixProof() d.Claim {
+    return d.claim("StackPrefixes", seq(.{
+        d.unfold("StackPrefixes"),
+        intro(.{ "takes", "gives", "h", "cap", "n" }),
+        d.induction("n", .{}),
+        branch(.{"zero"}, seq(.{
+            intro(.{ "low", "high" }),
+            d.simp(.{"growth"}, "high"),
+            d.simp(.{"volume"}, null),
+            d.constructor,
+            arith,
+            intro(.{ "i", "hi" }),
+            arith,
+        })),
+        branch(.{ "succ", "n", "ih" }, seq(.{
+            intro(.{ "low", "high" }),
+            d.simp(.{ "demand", "volume" }, "low"),
+            d.simp(.{ "growth", "volume" }, "high"),
+            d.obtain("prev", .{ "ih", d.by(arith), d.by(arith) }),
+            d.obtain("bounds", "prev.1"),
+            d.constructor,
+            d.simp(.{"volume"}, null),
+            arith,
+            intro(.{ "i", "hi" }),
+            d.byCases("last", eq("i", "n"), seq(.{
+                d.substitute("i"),
+                d.simp(.{"volume"}, null),
+                arith,
+            }), exact(.{ "prev.2", "i", d.by(arith) })),
+        })),
+    }));
+}
+
+
 pub fn program() []const u8 {
     const step = d.let("prev", old, d.lambda(.{"p"}, d.choose(eq("p", .{ "w", "n" }), .{ "v", "prev", "n" }, .{ "prev", "p" })));
     const model = d.theory(.{
@@ -190,8 +277,12 @@ pub fn program() []const u8 {
         transfer(true),
         d.define("ZeroFill", .{}, "Prop", region),
         copyEnds(),
+        volume(),
+        extremum(true),
+        extremum(false),
+        stackPrefixes(),
     });
     return "[" ++ model ++ ",[" ++ d.encode(transferProof(false)) ++ "," ++
         d.encode(transferProof(true)) ++ "," ++ d.encode(fillProof()) ++ "," ++
-        d.encode(copyEndsProof()) ++ "]]";
+        d.encode(copyEndsProof()) ++ "," ++ d.encode(prefixProof()) ++ "]]";
 }

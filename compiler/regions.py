@@ -303,7 +303,7 @@ def expected(vc):
     return result
 
 
-TRACE = ("Forward", "Backward", "ZeroFill", "CopyEnds")
+TRACE = ("Forward", "Backward", "ZeroFill", "CopyEnds", "StackPrefixes")
 
 
 def required_trace_model():
@@ -368,6 +368,40 @@ def required_trace_model():
     covers = app("LE.le", "n", app("HAdd.hAdd", "width", "width"))
     goal = node("implies", app("LE.le", "width", "n"), node("implies", covers, node("both", inside, outside)))
     result.append(["define", "CopyEnds", app(), "Prop", forall(["m", "dst", "src", "n", "width"], goal)])
+    # Independently require both summary recurrences, the final bounds and
+    # every operand/next-height obligation, for an arbitrary block length.
+    nat_fn = node("implies", "Nat", "Nat")
+    streams = [app(x, "Bytes") for x in ("takes", "gives")]
+    def recurrence(key, args, rhs):
+        clauses = app(app(app("Nat.zero"), 0), app(app("Nat.succ", "n"), rhs))
+        result.append(["definition", key, app(*args), nat_fn, clauses])
+
+    def total(f, i):
+        return app("volume", f, i)
+
+    def height(i):
+        return app("HSub.hSub", app("HAdd.hAdd", "h", total("gives", i)), total("takes", i))
+
+    def fits(i):
+        return app("LE.le", height(i), "cap")
+
+    sn, si = app("Nat.succ", "n"), app("Nat.succ", "i")
+    recurrence("volume", [app("f", "Bytes")], app("HAdd.hAdd", total("f", "n"), app("f", "n")))
+    demand = app("demand", "takes", "gives", "n")
+    growth = app("growth", "takes", "gives", "n")
+    recurrence("demand", streams, app("max", demand, app("HSub.hSub", total("takes", sn), total("gives", "n"))))
+    recurrence("growth", streams, app("max", growth, app("HSub.hSub", total("gives", sn), total("takes", sn))))
+    low = app("LE.le", demand, "h")
+    high = app("LE.le", app("HAdd.hAdd", "h", growth), "cap")
+    valid = node("both", app("LE.le", total("takes", "n"), app("HAdd.hAdd", "h", total("gives", "n"))), fits("n"))
+    balance = node("eq", app("HAdd.hAdd", height(si), app("takes", "i")),
+                   app("HAdd.hAdd", height("i"), app("gives", "i")))
+    step = node("both", app("LE.le", app("takes", "i"), height("i")),
+                node("both", fits("i"), node("both", balance, fits(si))))
+    every = forall(["i"], node("implies", app("LT.lt", "i", "n"), step))
+    params = app(*streams, app("h", "Nat"), app("cap", "Nat"), app("n", "Nat"))
+    statement = node("all", params, node("implies", low, node("implies", high, node("both", valid, every))))
+    result.append(["define", "StackPrefixes", app(), "Prop", statement])
     return result
 
 
@@ -429,7 +463,7 @@ def verify(work, files, vcs, tools, libraries, timeout, zig_pin, lean_pin, sites
                 elif matches:
                     n = int(matches[-1])
                     if n >= len(vcs):
-                        label += f": byte trace {TRACE[n - len(vcs)]}"
+                        label += f": trace {TRACE[n - len(vcs)]}"
                     else:
                         where = next(s for s in sites if n in s["goals"])
                         label += f": {where['file']}:{where['line']} {where['method']} {where['kind']}"

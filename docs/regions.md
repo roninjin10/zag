@@ -7,7 +7,7 @@ wrappers or build files there. It accepts the original many-item pointers,
 manual stack movement, overlapping copies, allocator cleanup and VM loops.
 
 **The result is conditional.** A successful run proves the generated arithmetic
-conditions and four heap properties. It relies on trusted interpretation of
+conditions, four heap properties and an inductive block stack theorem. It relies on trusted interpretation of
 the source, the target layout and caller contracts. The profile does not
 certify a complete EVM, compiled artifact, JIT or external host. The separate
 [`--safe` profile](safe.md) has its own closed entry language and guarantee.
@@ -212,6 +212,14 @@ source byte and every byte outside it is unchanged, even with overlap.
 The checker requires the corresponding loop schedules and independently
 checks the effect definitions and postconditions. A clean Lean kernel
 replays the declarations and checks the requested theorem types.
+
+`StackPrefixes` checks an arbitrary block length by induction. It computes
+the minimum incoming height using the transient depth after each pop, and
+the peak growth using the depth after each push. Under these two entry
+bounds it proves every instruction has its operands, its result fits and
+its outgoing height balances. A zero net stack effect can still require
+operands. The theorem works over logical stack effects. It requires a
+separate link between the scheduled instructions and those effects.
 
 The kernel does not prove that the readers correctly translate Zig, that
 all real callers satisfy these contracts, or that compiler optimizations

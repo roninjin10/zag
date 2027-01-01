@@ -69,6 +69,17 @@ class Regions(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "trace policy"):
                     r.validate_trace(candidate)
 
+    def test_block_prefix_statement(self):
+        model = r.required_trace_model()
+        self.assertEqual([d[1] for d in model[-4:]], ["volume", "demand", "growth", "StackPrefixes"])
+        self.assertEqual(r.TRACE[-1], "StackPrefixes")
+        # A block requiring two items and then returning both has zero
+        # net effect. Its demand must include the transient pop.
+        demand, peak = model[-3:-1]
+        demand[-1] = peak[-1]
+        with self.assertRaisesRegex(ValueError, "trace policy"):
+            r.validate_trace(model)
+
     def test_explain_keeps_all_required_goals(self):
         spec = "src/core/verified_evm_mem.zig:153"
         detail = r.location(self.files, spec)
@@ -167,7 +178,7 @@ class Regions(unittest.TestCase):
                                 (ROOT / "lean-toolchain").read_text().strip(),
                                 [dict(file="sample", line=1, method="sample", kind="test", goals=[0])])
 
-        self.assertEqual(check("0 < 1")[1], "kernel replay accepted 5")
+        self.assertEqual(check("0 < 1")[1], f"kernel replay accepted {1 + len(r.TRACE)}")
         with self.assertRaisesRegex(ValueError, "region proof not established: sample:1"):
             check("n < n")
 
