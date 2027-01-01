@@ -107,6 +107,15 @@ These proofs do not yet establish that every dynamically executed handler
 matches the logical instruction stream. In particular, proving the stack
 effect of a schedule does not prove that every indirect call uses it.
 
+## Borrowed code
+
+The [EVMC guide](evmc-regions.md) traces the production cached slice into
+the database and the VM. The [database test](code-store-regions.md) uses
+a stack array instead. Both callers have to account for every byte in
+the 33-byte zero suffix. Inspect the two cache return paths with
+`./zag check-regions "$G" --plan --explain src/evmc_c_api.zig:411`.
+Run `zag guide evmc-regions` to read the walkthrough offline.
+
 ## Reading the evidence
 
 A receipt has one `profiles[profile].caller_contracts` entry per selected

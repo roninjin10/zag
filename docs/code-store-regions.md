@@ -42,6 +42,10 @@ arithmetic implications, including comparisons of the two allocator tags
 derived from the source. Those tags distinguish expressions in this
 model. They do not establish runtime identity of arbitrary allocators.
 
+The [borrowed-code checks](evmc-regions.md) follow three upstream
+test calls, the database wrapper and the EVMC cache and host adapter.
+They check the spatial part of the borrowing requirement at those sites.
+
 ## What remains open
 
 A live owned map entry must refer to its original allocation. This is an

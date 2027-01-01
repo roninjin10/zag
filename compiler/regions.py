@@ -17,7 +17,7 @@ import re
 import subprocess
 import tempfile
 
-from . import (code_store_regions, step_entry, flat_arrays, tier0_entry, pad_regions, copy_entry, tier0_regions, frame_entry, caller_contracts,
+from . import (evmc_regions, cache_regions, borrow_entry, code_store_regions, step_entry, flat_arrays, tier0_entry, pad_regions, copy_entry, tier0_regions, frame_entry, caller_contracts,
                accum_regions, entry_regions, operand_regions, foreign_regions, schedule_regions,
                baseline_regions, bounds_regions, bytecode_regions, depth_regions, frame_regions, guard_regions,
                handler_regions, pool_regions, reservation_regions, search_regions, stack_regions,
@@ -42,6 +42,7 @@ FUSION = "src/instructions/handlers_memory_synthetic.zig"
 FILES = (*(CORE + n for n in frame_regions.CORE), MEMORY, STACK, POOL, RESERVATION, HANDLER, EVM,
          BYTECODE, BASELINE, tier0_regions.PATH, pad_regions.PATH, STACKOPS, VIEW_ABI, FUSION,
          code_store_regions.DB, code_store_regions.SPEC, code_store_regions.MV,
+         cache_regions.PATH, evmc_regions.API, evmc_regions.HOST, evmc_regions.ROOT,
          entry_regions.METADATA, entry_regions.HANDLERS, entry_regions.FRAME_FILE,
          operand_regions.OPCODE, operand_regions.INFO, operand_regions.HANDLERS, foreign_regions.API, schedule_regions.DISPATCH)
 OPS = {ast.Add: "add", ast.Sub: "sub", ast.Mult: "mul", ast.FloorDiv: "div",
@@ -170,6 +171,7 @@ class Obligation:
 def capture(files, *, explain=None, paths_by_site=None):
     obligations, sites, reports = {}, {}, {}
     frame_checks = None
+    cache_returns = []
     core = {p: files[CORE + p] for p in frame_regions.CORE}
     shared = core["verified_ops.zig"]
     for profile, reader, raw, default, rest in (
@@ -187,6 +189,12 @@ def capture(files, *, explain=None, paths_by_site=None):
         ("pad", pad_regions, files[pad_regions.PATH], pad_regions.PATH, ()),
         ("code_store", code_store_regions, files[code_store_regions.DB], code_store_regions.DB,
          (files[code_store_regions.SPEC], files[code_store_regions.MV], files[pad_regions.PATH])),
+        ("borrow_entry", borrow_entry, files[code_store_regions.DB], code_store_regions.DB,
+         (files[pad_regions.PATH],)),
+        ("cache", cache_regions, files[cache_regions.PATH], cache_regions.PATH, (files[pad_regions.PATH],)),
+        ("evmc", evmc_regions, files[evmc_regions.API], evmc_regions.API,
+         (files[evmc_regions.HOST], files[evmc_regions.ROOT], files[code_store_regions.DB],
+          files[cache_regions.PATH], files[pad_regions.PATH])),
         ("tier0_entry", tier0_entry, files[BASELINE], BASELINE, (files[pad_regions.PATH],)),
         ("tier0", tier0_regions, files[tier0_regions.PATH], tier0_regions.PATH,
          (files[HANDLER], files[operand_regions.OPCODE], files[operand_regions.INFO])),
@@ -211,6 +219,9 @@ def capture(files, *, explain=None, paths_by_site=None):
         def emit(name, line, kind, facts, goal):
             vc = Obligation.make(facts, goal)
             n = obligations.setdefault(vc, len(obligations))
+            if profile == "cache" and kind.startswith("padded result "):
+                require(kind == "padded result " + goal, "cache result conclusion changed")
+                cache_returns.append((name, goal, n))
             # Explanations need original names before normalization.
             # Never filter the proof, even in explanation mode.
             witness = None
@@ -239,6 +250,7 @@ def capture(files, *, explain=None, paths_by_site=None):
                 paths_by_site.setdefault(site, {}).setdefault(
                     (n, profile, tuple(witness["assumptions"]), witness["conclusion"]), None)
     caller_contracts.bind_returns(reports, frame_checks)
+    evmc_regions.bind_returns(reports["evmc"], cache_returns)
     caller_contracts.check_direct_calls(files, reports, (HANDLER, FUSION, STACKOPS),
                                         (HANDLER, tier0_regions.PATH), tuple(CORE + n for n in frame_regions.CORE))
     return reports, list(obligations), [
@@ -598,7 +610,8 @@ def run(opts, root, zig_pin, lean_pin, tools, publish):
                 handler_regions, depth_regions, bytecode_regions, guard_regions, bounds_regions,
                 stackops_regions, baseline_regions, view_regions, fusion_regions,
                 accum_regions, entry_regions, operand_regions, caller_contracts, frame_entry, foreign_regions, schedule_regions,
-                tier0_regions, copy_entry, tier0_entry, pad_regions, step_entry, flat_arrays, code_store_regions)),
+                tier0_regions, copy_entry, tier0_entry, pad_regions, step_entry, flat_arrays, code_store_regions,
+                borrow_entry, cache_regions, evmc_regions)),
                *(root / "compiler" / f for f in ("frame_syntax.py", "safe_policy.py", "comptime.py", "capture.py")),
                root / "zag")
     drivers = {str(p.relative_to(root)): digest(p.read_bytes()) for p in modules}
@@ -656,7 +669,7 @@ def run(opts, root, zig_pin, lean_pin, tools, publish):
             output["explanation"] = detail
         print(json.dumps(output))
         return
-    print(f"Guillotine · {len(files)} source files with selected functions · {len(index)} src Zig files present")
+    print(f"Guillotine · {len(files)} Zig inputs · {len(index)} src Zig files present")
     for key, profile in profiles.items():
         print(f"  {key}: {len(profile['methods'])} declarations")
     ds = [d for group in report["declarations"].values() for d in group]

@@ -24,6 +24,7 @@ PAYLOAD = ("zag", ".zigversion", "lean-toolchain", "compiler", "lib", "templates
            "docs/regions.md", "docs/word-regions.md", "docs/stack-regions.md",
            "docs/search-regions.md", "docs/reservation-regions.md", "docs/pool-regions.md",
            "docs/handler-regions.md", "docs/guard-regions.md", "docs/depth-regions.md",
+           "docs/tier0-regions.md", "docs/pad-regions.md", "docs/code-store-regions.md", "docs/evmc-regions.md",
            "docs/baseline-regions.md", "docs/bytecode-regions.md",
            "docs/safe.md", "docs/safety-proofs.md", "examples/safe", "examples/safety-proofs")
 LAUNCHER = """#!/bin/sh
