@@ -178,6 +178,10 @@ function methodPanel(file,d,match,expandMatches) {
 function returnIds(edge) {
   return Object.values(edge.return_evidence||{}).flat();
 }
+const syntax = new Map();
+for (const site of report.call_syntax||[]) {
+  for (const i of site.implications) syntax.set(report.callers[i],site);
+}
 function callerPanel(edge) {
   const title=edge.caller+" → "+edge.callee;
   const row=section(title,"site");
@@ -186,6 +190,10 @@ function callerPanel(edge) {
     if(!row.open||row.childElementCount>1)return;
     const body=el("div",undefined,"inner");
     body.append(el("code",report.source[edge.file+":"+edge.line],"source"),el("p",edge.requirement));
+    const site=syntax.get(edge);
+    if(site)body.append(el("p","Zig syntax · "+site.form+" · declaration L"+site.declaration+
+      " · call bytes ["+site.start+", "+site.end+") · "+site.implications.length+
+      (site.implications.length===1?" implication":" implications")));
     for(const [label,checks] of [["Caller",edge.evidence],["Callee return",edge.return_evidence||{}]]){
       for(const [kind,ids] of Object.entries(checks)) {
         const proof=section(label+" · "+kind+" · "+ids.map(id=>"#"+id).join(", "),"site");

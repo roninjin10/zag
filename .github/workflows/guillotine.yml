@@ -50,7 +50,7 @@ jobs:
           pin=2cf86f4ffcdb82a450870753c1ccde5cf079e673
           git init -q "$g"
           git -C "$g" remote add origin https://github.com/evmts/guillotine.git
-          git -C "$g" sparse-checkout set src
+          git -C "$g" sparse-checkout set --no-cone '/src/' '*.zig'
           git -C "$g" fetch --no-tags --depth=1 --filter=blob:none origin "$pin"
           git -C "$g" checkout --detach FETCH_HEAD
           test "$(git -C "$g" rev-parse HEAD)" = "$pin"
@@ -96,10 +96,11 @@ jobs:
             "$RUNNER_TEMP/installed/bin/zag" guide "$topic" | cmp - "docs/$topic.md"
           done
           "$RUNNER_TEMP/installed/bin/zag" check-regions "$GUILLOTINE" --against "$RUNNER_TEMP/regions.json" --explain src/core/verified_evm_mem.zig:153 --html "$RUNNER_TEMP/focus.html"
+          python3 tools/guillotine_calls.py "$GUILLOTINE" "$RUNNER_TEMP/regions.json" "$RUNNER_TEMP/inventory"
           node tests/region_report.mjs "$RUNNER_TEMP/regions.html" "$RUNNER_TEMP/focus.html"
           test -z "$(git -C "$GUILLOTINE" status --porcelain)"
           python3 - "$RUNNER_TEMP/regions.json" >> "$GITHUB_STEP_SUMMARY" <<'PY'
-          import json, sys
+          import csv, json, sys
           from pathlib import Path
           with open(sys.argv[1]) as f:
               r = json.load(f)
@@ -123,11 +124,23 @@ jobs:
           assert len(returns) == 12 and all(returns.values())
           for origin in ("resolveInSet", "insert"):
               assert returns[origin + " · fill == 0"]
+          assert r["call_profile_order"] == list(r["profiles"])
+          with (Path(sys.argv[1]).parent / "inventory" / "files.csv").open() as stream:
+              files = list(csv.DictReader(stream))
+          assert len(files) == r["scope"]["tracked_zig_count"]
+          assert sum(int(f["calls"]) for f in files) == 187621
+          assert sum(int(f["implications"]) for f in files) == len(edges)
+          assert sum(int(f["attributed_calls"]) for f in files) == len(r["call_syntax"]) == 320
+          for call in r["call_syntax"]:
+              for i in call["implications"]:
+                  e = edges[i]
+                  assert (e["file"], e["line"], e["callee"].split(".")[-1]) == (call["file"], call["line"], call["target"])
+          assert sorted(i for s in r["call_syntax"] for i in s["implications"]) == list(range(len(edges)))
           assert r["trace_theorems"][-1] == "StackPrefixes"
           for name in ("regions.html", "focus.html"):
               page = Path(sys.argv[1]).with_name(name).read_text()
               view = json.loads(page.split('id="report">')[1].split("</script>")[0])
-              for key in ("proof", "replay", "declarations", "zig_inputs", "trace_theorems"):
+              for key in ("proof", "replay", "call_syntax", "declarations", "zig_inputs", "trace_theorems"):
                   assert r[key] == view[key], (name, key)
               assert len(view["obligations"]) == len(r["obligations"])
               assert view["callers"] == edges and view["blockers"] == r["scope"]["blockers"]
@@ -135,7 +148,7 @@ jobs:
           print("## Guillotine conditional proofs")
           print("Both source and installed checks passed.", r["replay"])
           print(len(r["zig_inputs"]), "input files,", len(r["other_src_zig_files"]), "other src Zig files.")
-          print("Download guillotine-regions for the offline report and JSON receipt.")
+          print("Download guillotine-regions for the offline report, JSON receipt and syntax inventory.")
           print(len(edges), "conditional caller implications, including 61 internal and 30 local test calls in the flat core.")
           print("Open obligations")
           for item in r["scope"]["blockers"]:
@@ -151,5 +164,7 @@ jobs:
           path: |
             ${{ runner.temp }}/regions.html
             ${{ runner.temp }}/regions.json
+            ${{ runner.temp }}/inventory/calls.csv
+            ${{ runner.temp }}/inventory/files.csv
           retention-days: 14
           if-no-files-found: error

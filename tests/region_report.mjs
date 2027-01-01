@@ -60,6 +60,10 @@ for (const path of process.argv.slice(2)) {
     const call=$("callList").firstChild;
     call.events.toggle();
     assert.match(call.text, /→ evmRun/);
+    if(data.replay) {
+        assert.match(call.text,/Zig syntax · identifier · declaration L325 · call bytes/);
+        assert.equal(data.call_syntax.length,320);
+    } else assert.doesNotMatch(call.text,/Zig syntax/);
     assert.match(call.text, /Callee return · initialized mem on return/);
     assert.match(call.text, /Caller · requires evmRun capacity stack/);
     const proof=call.children[1].children.find(d=>d.events.toggle);

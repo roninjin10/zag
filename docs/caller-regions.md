@@ -140,3 +140,56 @@ calling program can establish that a present pointer designates a live,
 aligned, writable object for the duration of that call. The foreign
 interface, allocator and native execution assumptions remain explicit.
 `--require-complete` therefore rejects this checkout.
+
+## Check the call location independently
+
+Before kernel replay, Zag asks the pinned Zig parser for calls and
+declarations in the frozen inputs. For every caller implication the
+[syntax checker](../compiler/region_calls.py) requires one call expression
+with the expected target spelling on the attributed line. It selects the
+innermost enclosing function or test and checks its name and declaration
+line. Two calls with the same target on the same line are ambiguous.
+A mention in a string or an argument does not qualify as a call.
+
+Zag recognizes ordinary calls, inferred members such as `.init` and the
+function argument of `@call`. It also recognizes the particular
+`outlined(&handler)` argument used by the Tier 0 tail call. Resolving
+the actual function address still depends on the program, ABI and target.
+
+The pinned proof batch has 329 implications at 320 distinct calls.
+Expand a caller in the replayed HTML for its syntax and half-open call
+range in original file bytes. A plan has no parser confirmation. For
+machine processing, the receipt stores `call_syntax`. Each entry has
+zero-based `implications` indexes into the concatenation of each profile's
+`caller_contracts` in `call_profile_order`. The explicit order survives
+sorting JSON object keys. Source lines begin at one.
+
+## Inventory all tracked Zig files
+
+With the [documented checkout](regions.md#run-it) and a replayed receipt,
+run the following from the Zag source tree. The new output directory must
+have an existing parent. The inventory needs Python and the pinned Zig.
+
+```sh
+./zag check-regions "$G" --against "$out/regions.json"
+python3 tools/guillotine_calls.py "$G" "$out/regions.json" "$out/inventory"
+```
+
+The [inventory tool](../tools/guillotine_calls.py) reads the Git index,
+checks the selected source hashes, parses private copies of all tracked
+Zig files and requires every selected call span to agree with the receipt.
+It writes two CSV files. The tool performs no kernel replay of its own.
+
+* `files.csv` reports each file's digest, number of function bodies, tests,
+  call expressions, selected calls and implications. The `builtin_calls`
+  column counts explicit `@call` expressions.
+* `calls.csv` records ordinary call expressions and explicit `@call`
+  expressions, with byte ranges, syntax, target spelling where available
+  and any matching caller evidence. Other builtins are excluded.
+  A row with zero implications has no dedicated call contract in this
+  batch. It can still be covered by checks inside a function body.
+
+This count includes tests, tooling, examples, dependencies and comptime
+calls. Different generic instantiations can execute the same expression.
+Many expressions require no memory contract at all. The inventory gives
+neither a resolved call graph nor a memory safety percentage.

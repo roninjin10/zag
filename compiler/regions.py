@@ -17,7 +17,7 @@ import re
 import subprocess
 import tempfile
 
-from . import (evmc_regions, cache_regions, borrow_entry, code_store_regions, step_entry, flat_arrays, tier0_entry, pad_regions, copy_entry, tier0_regions, frame_entry, caller_contracts,
+from . import (region_calls, evmc_regions, cache_regions, borrow_entry, code_store_regions, step_entry, flat_arrays, tier0_entry, pad_regions, copy_entry, tier0_regions, frame_entry, caller_contracts,
                accum_regions, entry_regions, operand_regions, foreign_regions, schedule_regions,
                baseline_regions, bounds_regions, bytecode_regions, depth_regions, frame_regions, guard_regions,
                handler_regions, pool_regions, reservation_regions, search_regions, stack_regions,
@@ -489,7 +489,7 @@ def snapshot(project):
     return files
 
 
-def verify(work, files, vcs, tools, libraries, timeout, zig_pin, lean_pin, sites):
+def verify(work, files, vcs, tools, libraries, timeout, zig_pin, lean_pin, sites, *, declarations=None, edges=()):
     zig, lean = tools("zig"), tools("lean")
 
     def run(argv, label):
@@ -520,6 +520,9 @@ def verify(work, files, vcs, tools, libraries, timeout, zig_pin, lean_pin, sites
         path.parent.mkdir(exist_ok=True, parents=True)
         path.write_bytes(data)
         run([zig, "ast-check", name], f"Zig parser rejected {name}")
+    # The only empty input is the trace-theorem smoke test. For real
+    # projects require Zig's parser to locate every attributed caller.
+    syntax = region_calls.check(work, files, zig, run, declarations, edges) if files else []
     (work / "Derive.zig").write_bytes(libraries["Derive.zag"])
     for module in ("Regions", "RegionTrace"):
         (work / (module + ".zig")).write_bytes(libraries[module + ".zag"].replace(b'"zag/Derive"', b'"Derive.zig"'))
@@ -535,7 +538,7 @@ def verify(work, files, vcs, tools, libraries, timeout, zig_pin, lean_pin, sites
         "region proof not established")
     replay = run([lean, "-j2", "--run", "Replay.lean", *goals], "kernel replay failed")
     require(replay == f"kernel replay accepted {len(goals)}", "incomplete kernel replay")
-    return digest(proof.encode()), replay
+    return digest(proof.encode()), replay, syntax
 
 
 def location(files, spec):
@@ -605,13 +608,13 @@ def run(opts, root, zig_pin, lean_pin, tools, publish):
     previous = opts.against.read_bytes() if opts.against else None
     files = snapshot(opts.checkout)
     libraries = {n: (root / "lib" / n).read_bytes() for n in ("Regions.zag", "RegionTrace.zag", "Derive.zag", "Replay.lean")}
-    modules = (Path(__file__), *(Path(m.__file__) for m in
+    modules = (Path(__file__), region_calls.PARSER, *(Path(m.__file__) for m in
                (frame_regions, stack_regions, word_regions, search_regions, pool_regions, reservation_regions,
                 handler_regions, depth_regions, bytecode_regions, guard_regions, bounds_regions,
                 stackops_regions, baseline_regions, view_regions, fusion_regions,
                 accum_regions, entry_regions, operand_regions, caller_contracts, frame_entry, foreign_regions, schedule_regions,
                 tier0_regions, copy_entry, tier0_entry, pad_regions, step_entry, flat_arrays, code_store_regions,
-                borrow_entry, cache_regions, evmc_regions)),
+                borrow_entry, cache_regions, evmc_regions, region_calls)),
                *(root / "compiler" / f for f in ("frame_syntax.py", "safe_policy.py", "comptime.py", "capture.py")),
                root / "zag")
     drivers = {str(p.relative_to(root)): digest(p.read_bytes()) for p in modules}
@@ -642,7 +645,10 @@ def run(opts, root, zig_pin, lean_pin, tools, publish):
         receipt_preflight(json.loads(previous), report, zig_pin, lean_pin)
     if not opts.plan:
         with tempfile.TemporaryDirectory(prefix="zag-regions-") as temp:
-            proof, replay = verify(Path(temp), files, vcs, tools, libraries, opts.timeout, zig_pin, lean_pin, sites)
+            proof, replay, syntax = verify(Path(temp), files, vcs, tools, libraries, opts.timeout, zig_pin, lean_pin,
+                                           sites, declarations=report["declarations"], edges=edges)
+        report["call_profile_order"] = list(profiles)
+        report["call_syntax"] = syntax
         report.update(proof=proof, replay=replay, zig=zig_pin, lean=lean_pin)
         require(files == snapshot(opts.checkout) and index == source_index(opts.checkout)
                 and scope == caller_contracts.scope(opts.checkout, index, files, report["declarations"], profiles),
@@ -678,6 +684,8 @@ def run(opts, root, zig_pin, lean_pin, tools, publish):
     print("Analysis only · no proofs checked" if opts.plan else report["replay"])
     print(f"{len(vcs)} arithmetic obligations + {len(TRACE)} trace claims · conditional on caller frames and trusted source extraction")
     print(f"{len(edges)} caller implications · conditional on the enclosing profiles")
+    if not opts.plan:
+        print(f"{len(syntax)} distinct calls matched by the Zig parser · syntactic targets only")
     for reason in scope["blockers"]:
         print(f"  Open · {reason}")
     if opts.callers:

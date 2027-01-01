@@ -21,7 +21,7 @@ Zag source checkout, use a fresh directory and the pinned upstream commit.
 G="$(mktemp -d)/guillotine"
 git init -q "$G"
 git -C "$G" remote add origin https://github.com/evmts/guillotine.git
-git -C "$G" sparse-checkout set src
+git -C "$G" sparse-checkout set --no-cone '/src/' '*.zig'
 git -C "$G" fetch --depth=1 --filter=blob:none origin 2cf86f4ffcdb82a450870753c1ccde5cf079e673
 git -C "$G" checkout --detach FETCH_HEAD
 ./zag check-regions "$G" --plan
@@ -60,8 +60,10 @@ Open `$out/regions.html` in a browser. It works offline and includes the
 original source lines attributed to checks. Consider those excerpts before
 sharing a report from a private checkout. Each successful
 [Guillotine CI run](https://github.com/roninjin10/zag/actions/workflows/guillotine.yml)
-also publishes a `guillotine-regions` artifact with the report and receipt
-for 14 days.
+also publishes a `guillotine-regions` artifact with the report, receipt
+and [repository-wide call inventory](caller-regions.md#inventory-all-tracked-zig-files)
+for 14 days. The verifier itself only needs the selected inputs under
+`src`. The optional inventory uses all tracked Zig files.
 
 1. Search for `pushHandler` and compare the two comptime factories. The
    declaration lines disambiguate their implementations.

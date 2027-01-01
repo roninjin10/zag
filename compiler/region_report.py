@@ -16,7 +16,7 @@ def render(report, files, paths_by_site, focus=None):
     lines = {path: data.decode().split("\n") for path, data in files.items()}
     data = {}
     for k in ("declarations", "other_src_zig_files", "trace_theorems",
-              "zig_inputs", "replay", "zig", "lean", "proof", "trusted"):
+              "zig_inputs", "call_syntax", "replay", "zig", "lean", "proof", "trusted"):
         if k in report:
             data[k] = report[k]
     data["profiles"] = {
