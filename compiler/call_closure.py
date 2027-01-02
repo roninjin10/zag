@@ -6,7 +6,8 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from . import access_callback, access_control, access_frame, access_parent, access_route, access_relay, access_search, access_text, access_total
+from . import (access_callback, access_control, access_frame, access_issuer, access_parent, access_relay,
+               access_route, access_search, access_text, access_total)
 from .access_fill import WIDTH as FILL_WIDTH
 from .capture import require
 from .comptime import plan_section
@@ -601,6 +602,7 @@ def bindings(data, bodies=None, entries=None, *, project_scope=None):
     result.update(access_callback.bindings(data, bodies))
     result.update(access_parent.bindings(data, bodies, projected))
     result.update(access_route.bindings(data, bodies))
+    result.update(access_issuer.bindings(data, bodies))
     if project_scope or "projectInventory" in data or "evmcMethods" in data:
         from . import access_project
         access_project.audit(data, bodies, project_scope)
@@ -843,6 +845,41 @@ def statement(rows):
             state = mk("both", app("LE.le", at, "i"), mk("both", skipped, mk("both", read, callers)))
             invariant = mk("all", app(app("i", "Nat")), mk("implies", app("LE.le", "i", pos), state))
             return mk("both", app("LE.le", pos, length), mk("all", args, invariant))
+        if kind == "nestedProjection":
+            relation = mk("implies", "Nat", mk("implies", "Nat", "Prop"))
+            args = app(app("token", "Nat"), app("base", "Nat"), app("limit", "Nat"), app("need", relation))
+            parent = app("HAdd.hAdd", "base", pos[3])
+            addr = app("HAdd.hAdd", parent, length[3])
+            recovered = app("HSub.hSub", addr, length[3])
+            fits = app("LE.le", app("HAdd.hAdd", "base", pos[4]), "limit")
+            within = app("LE.le", app("HAdd.hAdd", parent, length[4]), "limit")
+            bound = app("LE.le", app("HAdd.hAdd", addr, length[5]), "limit")
+            transfer = mk("implies", app("need", "token", parent), app("need", "token", recovered))
+            effect = mk("both", within, mk("both", bound, mk("both", mk("eq", recovered, parent), transfer)))
+            return mk("both", mk("eq", pos[1], length[0]), mk("both", mk("eq", pos[5], length[4]),
+                      mk("all", args, mk("implies", fits, effect))))
+        if kind == "forwardProjection":
+            relation = mk("implies", "Nat", mk("implies", "Nat", "Prop"))
+            args = app(app("status", "Nat"), app("token", "Nat"), app("addr", "Nat"), app("valid", relation))
+            ok = mk("eq", "status", pos)
+            result = mk("if", ok, pos, length)
+            address = mk("if", ok, "addr", 0)
+            token = mk("if", ok, "token", 0)
+            needs = mk("implies", ok, app("valid", "token", "addr"))
+            kept = mk("both", ok, mk("both", mk("eq", address, "addr"),
+                      mk("both", mk("eq", token, "token"), app("valid", token, address))))
+            failed = mk("both", mk("eq", result, length), mk("both", mk("eq", address, 0), mk("eq", token, 0)))
+            return mk("all", args, mk("implies", needs, mk("if", mk("eq", result, pos), kept, failed)))
+        if kind == "selectSlot":
+            nxt = app("HAdd.hAdd", "used", pos)
+            covered = app("Or", app("LT.lt", "j", "used"), mk("eq", "j", "used"))
+            issued = app("LT.lt", "j", nxt)
+            split = mk("all", app(app("j", "Nat")), mk("both", mk("implies", issued, covered),
+                       mk("implies", covered, issued)))
+            bounds = mk("both", app("LE.le", nxt, "size"), mk("both", app("LE.le", nxt, length), split))
+            args = app(app("used", "Nat"), app("size", "Nat"))
+            return mk("all", args, mk("implies", app("LT.lt", "used", "size"),
+                      mk("implies", app("LE.le", "size", length), bounds)))
         if kind == "guardedParent":
             flag, link = pos
             unary = mk("implies", "Nat", "Nat")
@@ -1270,11 +1307,17 @@ def instantiate(groups):
                 require(all(type(v) is int and 0 <= v < 2**64 for v in (x, n)), "invalid search extent")
                 expr.append(f'searchAt("{label}",{i},{x},{n})')
                 continue
-            if kind in ("embedding", "guardedParent"):
+            if kind in ("forwardProjection", "selectSlot"):
+                require(all(access_text.word(v) for v in (x, n)), "invalid projection parameter")
+                expr.append(f'{kind}("{label}",{i},{x},{n})')
+                continue
+            if kind in ("embedding", "guardedParent", "nestedProjection"):
                 def descriptor(fields):
                     require(len(fields) == 8 and all(access_text.word(v) for v in fields), "bad field descriptor")
                     return ".{" + ",".join(map(str, fields)) + "}"
-                if kind == "guardedParent":
+                if kind == "nestedProjection":
+                    expr.append(f'nestedProjection("{label}",{i},{descriptor(x)},{descriptor(n)})')
+                elif kind == "guardedParent":
                     flag, link = map(descriptor, x)
                     expr.append(f'guardedParent("{label}",{i},{flag},{link},{descriptor(n)})')
                 else:

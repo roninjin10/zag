@@ -79,7 +79,9 @@ Zig files that have no matching compiler output in that build.
 to see which callers can supply the parent permission required by
 `@fieldParentPtr`. [Trace a guarded pointer](docs/air-access.md#trace-a-guarded-pointer)
 through a second function and see which receiver invariant still needs
-a proof.
+a proof. [Follow a pool allocation](docs/air-access.md#follow-the-origin-of-an-enclosing-pointer)
+through its success and error returns, and inspect the callbacks passed
+in a named constant table.
 
 For resolved interprocedural checks, [check-air](docs/air.md) compiles
 Guillotine’s nine upstream verification units unchanged. It checks the

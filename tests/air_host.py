@@ -9,7 +9,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from compiler import access_parent, access_project, air_access, air_host as host, call_closure
+from compiler import access_issuer, access_parent, access_project, air_access, air_host as host, call_closure
 from compiler.air import digest
 from compiler.air_check import encoded
 from compiler.capture import Unsupported
@@ -45,6 +45,48 @@ class Host(unittest.TestCase):
         })
         modes = Counter(mode for e in self.entries if e["pointers"] for mode, _ in e["pointers"].values())
         self.assertEqual(modes, dict(read=74, write=17, borrow=42, callback=23, release=31))
+
+    def test_evmc_returns_and_selection(self):
+        _, b, _, bound = air_access.read_graph(PROJECT, ROOT / "tests/evmc-pool/air")
+        self.assertEqual(set(b) - bound, {238122, 238140})
+        d = air_access.report(b, bound, {})
+        self.assertEqual(d["conditionalBodies"], [38372])
+        self.assertEqual([(m["caller"], m["at"], m["position"], m["callee"], m["field"], m["target"],
+                           m["parameter"], m["dispatch"]) for m in d["methodArguments"]],
+                         [(6547, 141, 2, 238365, i, target, "exact", "open")
+                          for i, target in enumerate((514645, 514647))])
+        self.assertEqual(list(d["projectionWrappers"]), [514645])
+        self.assertEqual(d["projectionWrappers"][514645]["call"], 7)
+        self.assertEqual(d["projectionOthers"], [])
+        self.assertEqual(list(d["projectionResults"]), [454067])
+        result = d["projectionResults"][454067]
+        self.assertEqual(result["errors"], [(23, 24), (32, 33), (44, 45)])
+        slot = result["selection"]
+        self.assertEqual([slot[k] for k in ("index", "array", "address", "chosen", "slot", "advance", "flag",
+                                           "cleared", "comparedTo")], [63, 64, 65, 66, 69, 74, 77, 83, 16777216])
+        self.assertEqual(slot["slot"], result["storage"])
+        self.assertEqual(list(d["receiverUpdates"]), [38305])
+        update = d["receiverUpdates"][38305]
+        self.assertEqual((update["store"], update["publish"], update["guard"]), (166, 172, 178))
+        self.assertEqual([(v["at"], v["value"]) for v in update["writes"]], [(175, False), (178, True)])
+        self.assertEqual(update["projection"], result["layout"])
+        self.assertEqual(update["location"][3:6], (4120, 4192, 40))
+        groups = call_closure.bindings(d, b)
+        self.assertEqual(groups["NestedResult454067Advance"], ("selectSlot", 1, 2**64-1))
+        with tempfile.TemporaryDirectory() as folder:
+            replay = call_closure.verify(Path(folder), 120, groups)
+        self.assertEqual(replay["replay"], "kernel replay accepted 20")
+        for pc, pos, bad in [(65, 1, 63), (65, 2, 64), (66, 1, 64), (73, 2, -6), (74, 2, 72), (83, 2, -5)]:
+            r = access_issuer.capture(b[454067])
+            r["instructions"][pc][pos] = bad
+            with self.subTest(pc=pc, pos=pos), self.assertRaises(access_issuer.Different):
+                access_issuer.select(r, result, {(77, 1): True})
+        for flags in ({}, {(77, 1): False}):
+            with self.assertRaises(access_issuer.Different):
+                access_issuer.select(access_issuer.capture(b[454067]), result, flags)
+        slot["advance"] = 0
+        with self.assertRaisesRegex(Unsupported, "changed enclosing producer inventory"):
+            call_closure.bindings(d, b)
 
     def test_evmc_route_at_both_levels(self):
         # Unmodified get_u256_evm, Reservation.commit and Reservation.of

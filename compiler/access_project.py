@@ -84,17 +84,24 @@ def inventory(project, revision, bodies, data):
         node["bodies"] += len(row["bodies"])
     exports = {r["id"] for r in data["entries"].values()}
     stored = {s["target"] for s in data.get("functionStores", ()) if s["target"] in bodies}
+    methods = {s["target"] for s in data.get("methodArguments", ()) if s["target"] in bodies}
+    starts = stored | methods
     with_air = sum(bool(row["bodies"]) for row in files.values())
-    return dict(revision=revision, files=files, byTree=dict(by_tree), tracked=len(files),
+    result = dict(revision=revision, files=files, byTree=dict(by_tree), tracked=len(files),
                 incoming=callers(bodies, data),
                 withBodies=with_air, withoutBodies=len(files)-with_air,
-                storedTargets=sorted(stored), additionalStarts=sorted(stored - reachable(bodies, exports)),
-                possibleClosure=measure(bodies, data, exports | stored), inventorySha256=digest(encoded(files)),
+                storedTargets=sorted(stored), additionalStarts=sorted(starts - reachable(bodies, exports)),
+                possibleClosure=measure(bodies, data, exports | starts), inventorySha256=digest(encoded(files)),
                 boundary="A file is counted once when at least one AIR body matches its path and bytes. "
                          "This proves no coverage of other declarations or configurations. The expanded "
                          "graph starts at exports and every captured stored function with a body. "
                          "It is neither a reachability proof nor a complete set of indirect targets. "
                          "No additional start receives host permissions.")
+    if "methodArguments" in data:
+        result["methodTargets"] = sorted(methods)
+        result["boundary"] += (" The expanded graph also includes the captured members of immutable "
+                               "table arguments for which the target body is available.")
+    return result
 
 
 # This binds the host's ABI spelling. It never supplies a grant to solve().

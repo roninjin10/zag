@@ -94,6 +94,7 @@ class Body:
     events: list = field(default_factory=list)
     prefix: list = field(default_factory=list)
     control: bytes | None = None
+    issuer: bool = False
     result_type: tuple = ()
     function_type: int | None = None
     convention: str | None = None

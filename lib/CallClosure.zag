@@ -1339,3 +1339,94 @@ pub fn guardedParent(comptime label: []const u8, comptime id: usize, comptime fl
         d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),
     };
 }
+
+// An embedded parent can itself be inside a larger live object. Both
+// intervals must fit. Only the supplied parent token is transported.
+pub fn nestedProjection(comptime label: []const u8, comptime id: usize, comptime outer: Embedding, comptime inner: Embedding) [2]d.Decl {
+    const args = .{ .{ "token", "Nat" }, .{ "base", "Nat" }, .{ "limit", "Nat" }, .{ "need", relation } };
+    const parent = .{ "HAdd.hAdd", "base", outer[3] };
+    const addr = .{ "HAdd.hAdd", parent, inner[3] };
+    const recovered = .{ "HSub.hSub", addr, inner[3] };
+    const fits = .{ "LE.le", .{ "HAdd.hAdd", "base", outer[4] }, "limit" };
+    const within = .{ "LE.le", .{ "HAdd.hAdd", parent, inner[4] }, "limit" };
+    const bound = .{ "LE.le", .{ "HAdd.hAdd", addr, inner[5] }, "limit" };
+    const transfer = imp(.{ "need", "token", parent }, .{ "need", "token", recovered });
+    const effect = d.both(within, d.both(bound, d.both(d.eq(recovered, parent), transfer)));
+    const goal = d.both(d.eq(outer[1], inner[0]), d.both(d.eq(outer[5], inner[4]), all(args, imp(fits, effect))));
+    const proof = d.seq(.{
+        d.unfold(label),
+        d.constructor,
+        d.refl,
+        d.constructor,
+        d.refl,
+        d.intro(.{ "token", "base", "limit", "need", "fits" }),
+        d.constructor,
+        d.arithmetic,
+        d.constructor,
+        d.arithmetic,
+        d.constructor,
+        d.arithmetic,
+        d.simp(.{"Nat.add_sub_cancel"}, null),
+        d.intro(.{"permission"}),
+        d.exact("permission"),
+    });
+    return .{
+        d.define(label, .{}, "Prop", goal),
+        d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),
+    };
+}
+
+// Result codes are logical tags. On success the original address and
+// token reach the caller together. No payload premise on an error.
+pub fn forwardProjection(comptime label: []const u8, comptime id: usize, comptime success: u64, comptime oom: u64) [2]d.Decl {
+    const args = .{ .{ "status", "Nat" }, .{ "token", "Nat" }, .{ "addr", "Nat" }, .{ "valid", relation } };
+    const ok = d.eq("status", success);
+    const result = d.choose(ok, success, oom);
+    const address = d.choose(ok, "addr", 0);
+    const token = d.choose(ok, "token", 0);
+    const needs = imp(ok, .{ "valid", "token", "addr" });
+    const kept = d.both(ok, d.both(d.eq(address, "addr"), d.both(d.eq(token, "token"), .{ "valid", token, address })));
+    const failed = d.both(d.eq(result, oom), d.both(d.eq(address, 0), d.eq(token, 0)));
+    const goal = all(args, imp(needs, d.choose(d.eq(result, success), kept, failed)));
+    const proof = d.seq(.{
+        d.unfold(label),
+        d.intro(.{ "status", "token", "addr", "valid", "pre" }),
+        d.byCases("hit", ok, d.seq(.{
+            d.obtain("grant", .{ "pre", "hit" }),
+            d.simplify(.{ "hit", "grant" }, null),
+        }), d.simplify(.{"hit"}, null)),
+    });
+    return .{
+        d.define(label, .{}, "Prop", goal),
+        d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),
+    };
+}
+
+// Move one item from the available suffix into the issued prefix. The
+// old and new partitions are by index. Distinct storage is a separate
+// pool invariant, required even when the indices differ.
+pub fn selectSlot(comptime label: []const u8, comptime id: usize, comptime delta: u64, comptime maximum: u64) [2]d.Decl {
+    const advanced = .{ "HAdd.hAdd", "used", delta };
+    const earlier = .{ "LT.lt", "j", "used" };
+    const crossing = d.eq("j", "used");
+    const issued = .{ "LT.lt", "j", advanced };
+    const split = all(.{.{ "j", "Nat" }}, d.both(imp(issued, .{ "Or", earlier, crossing }), imp(.{ "Or", earlier, crossing }, issued)));
+    const bounds = d.both(.{ "LE.le", advanced, "size" }, d.both(.{ "LE.le", advanced, maximum }, split));
+    const goal = all(.{ .{ "used", "Nat" }, .{ "size", "Nat" } }, imp(.{ "LT.lt", "used", "size" }, imp(.{ "LE.le", "size", maximum }, bounds)));
+    const proof = d.seq(.{
+        d.unfold(label),
+        d.intro(.{ "used", "size", "room", "fits" }),
+        d.constructor,
+        d.arithmetic,
+        d.constructor,
+        d.arithmetic,
+        d.intro(.{"j"}),
+        d.constructor,
+        d.arithmetic,
+        d.arithmetic,
+    });
+    return .{
+        d.define(label, .{}, "Prop", goal),
+        d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),
+    };
+}

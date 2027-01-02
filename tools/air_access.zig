@@ -358,6 +358,152 @@ fn accessFields(w: *Writer, air: *const Air, visited: std.bit_set.Dynamic, zcu: 
     try w.writeByte(']');
 }
 
+// Capture constants at their original operand position. A single opaque
+// reference number can denote arbitrarily many different values.
+fn accessBool(w: *Writer, ref: Air.Inst.Ref, pc: usize, pos: usize, comma: *bool) Writer.Error!void {
+    const id = ref.toInterned() orelse return;
+    if (id != .bool_true and id != .bool_false) return;
+    if (comma.*) try w.writeByte(',');
+    comma.* = true;
+    try w.print("[{d},{d},{}]", .{ pc, pos, id == .bool_true });
+}
+
+fn accessBools(w: *Writer, air: *const Air, visited: std.bit_set.Dynamic, zcu: *Zcu) Writer.Error!void {
+    try w.writeByte('[');
+    var comma = false;
+    for (air.instructions.items(.tag), 0..) |tag, pc| {
+        if (!visited.isSet(pc)) continue;
+        const index: Air.Inst.Index = @fromBackingInt(@intCast(pc));
+        const data = air.instructions.items(.data)[pc];
+        switch (tag) {
+            .store, .store_safe => try accessBool(w, data.bin_op.rhs, pc, 1, &comma),
+            .br => try accessBool(w, data.br.operand, pc, 0, &comma),
+            .call => for (air.unwrapCall(index).args, 0..) |arg, pos| {
+                try accessBool(w, arg, pc, pos, &comma);
+            },
+            .aggregate_init => {
+                const n: usize = @intCast(air.typeOfIndex(index, &zcu.intern_pool).arrayLen(zcu));
+                const elems: []const Air.Inst.Ref = @ptrCast(air.extra.items[data.ty_pl.payload..][0..n]);
+                for (elems, 0..) |val, pos| try accessBool(w, val, pc, pos, &comma);
+            },
+            else => {},
+        }
+    }
+    try w.writeByte(']');
+}
+
+// A pointer to a constant struct may carry functions, even though no
+// function address is stored by any runtime instruction in this caller.
+// Only exact, non-null, unadjusted direct fields are exported. This
+// evidence says nothing about the resolution of an arbitrary later load.
+const Operand = struct { pc: usize, pos: usize, id: InternPool.Index };
+
+pub const PendingMethods = struct {
+    path: [69]u8,
+    offset: u64,
+    operands: []Operand,
+};
+
+// A named constant may have a type before its value is analyzed.
+// Freeze only the call operand identities here, never a borrowed AIR
+// reference. Seal the JSON line once all named constants are resolved.
+fn accessMethods(file: *std.Io.File.Writer, path: [69]u8, air: *const Air, visited: std.bit_set.Dynamic, zcu: *Zcu) !void {
+    const ip = &zcu.intern_pool;
+    const comp = zcu.comp;
+    var items: std.ArrayList(Operand) = .empty;
+    defer items.deinit(comp.gpa);
+    for (air.instructions.items(.tag), 0..) |tag, pc| {
+        if (!visited.isSet(pc) or tag != .call) continue;
+        const call = air.unwrapCall(@fromBackingInt(@intCast(pc)));
+        for (call.args, 0..) |arg, pos| {
+            const id = arg.toInterned() orelse continue;
+            if (id == .none or ip.indexToKey(id) != .ptr) continue;
+            const ty = air.typeOf(arg, ip);
+            if (ty.zigTypeTag(zcu) != .pointer or !accessFieldPointer(ty, zcu) or
+                !ty.ptrInfo(zcu).flags.is_const or ip.indexToKey(ty.childType(zcu).toIntern()) != .struct_type) continue;
+            try items.append(comp.gpa, .{ .pc = pc, .pos = pos, .id = id });
+        }
+    }
+    const w = &file.interface;
+    try w.writeAll("],\"methodArguments\":[");
+    if (items.items.len == 0) return w.writeAll("]}\n");
+    try w.flush();
+    comp.zag_methods_mutex.lockUncancelable(comp.io);
+    defer comp.zag_methods_mutex.unlock(comp.io);
+    const operands = try items.toOwnedSlice(comp.gpa);
+    errdefer comp.gpa.free(operands);
+    try comp.zag_methods.append(comp.gpa, .{ .path = path, .offset = file.pos, .operands = operands });
+}
+
+pub fn finishMethods(zcu: *Zcu) !void {
+    const comp = zcu.comp;
+    if (comp.zag_methods.items.len == 0) return;
+    const ip = &zcu.intern_pool;
+    const dir = try std.Io.Dir.cwd().openDir(comp.io, comp.semantic_export_dir.?, .{});
+    defer dir.close(comp.io);
+    for (comp.zag_methods.items) |record| {
+        const output = try dir.openFile(comp.io, &record.path, .{ .mode = .write_only });
+        defer output.close(comp.io);
+        var buffer: [4096]u8 = undefined;
+        var writer = output.writer(comp.io, &buffer);
+        try writer.seekTo(record.offset);
+        const w = &writer.interface;
+        var comma = false;
+        for (record.operands) |op| {
+            const pc = op.pc;
+            const pos = op.pos;
+            const id = op.id;
+            const ptr = switch (ip.indexToKey(id)) {
+                .ptr => |p| p,
+                else => continue,
+            };
+            const ty = Type.fromInterned(ptr.ty);
+            if (ty.zigTypeTag(zcu) != .pointer or
+                !accessFieldPointer(ty, zcu) or !ty.ptrInfo(zcu).flags.is_const or
+                ty.ptrInfo(zcu).flags.alignment.toByteUnits() != null) continue;
+            const owner = ty.childType(zcu);
+            if (ip.indexToKey(owner.toIntern()) != .struct_type) continue;
+            const value = accessBacking(ptr, zcu) orelse continue;
+            const backing = switch (ip.indexToKey(value.toIntern())) {
+                .aggregate => |a| a,
+                else => continue,
+            };
+            if (backing.ty != owner.toIntern() or backing.storage == .bytes) continue;
+            const info = ip.loadStructType(owner.toIntern());
+            if (!info.want_layout or info.layout == .@"packed" or info.field_is_comptime_bits.len != 0) continue;
+            for (info.field_types.get(ip), 0..) |field, ordinal| {
+                const member = Type.fromInterned(field);
+                if (member.zigTypeTag(zcu) != .pointer or !accessFieldPointer(member, zcu) or
+                    !member.ptrInfo(zcu).flags.is_const or member.ptrInfo(zcu).flags.alignment.toByteUnits() != null or
+                    member.childType(zcu).zigTypeTag(zcu) != .@"fn") continue;
+                const key = switch (backing.storage) {
+                    .elems => |elems| elems[ordinal],
+                    .repeated_elem => |e| e,
+                    .bytes => unreachable,
+                };
+                if (key == .none) continue;
+                const method = switch (ip.indexToKey(key)) {
+                    .ptr => |p| p,
+                    else => continue,
+                };
+                if (method.ty != field) continue;
+                const addr = accessBacking(method, zcu) orelse continue;
+                const func = addr.getFunction(zcu) orelse continue;
+                if (func.ty != member.childType(zcu).toIntern()) continue;
+                if (comma) try w.writeByte(',');
+                comma = true;
+                try w.print("[{d},{d},{d},{d},", .{ pc, pos, @backingInt(id), @backingInt(value.toIntern()) });
+                try accessType(w, ty, zcu);
+                try w.print(",{d},{d},{d},", .{ ordinal, @backingInt(key), @backingInt(addr.toIntern()) });
+                try accessType(w, member, zcu);
+                try w.writeByte(']');
+            }
+        }
+        try w.writeAll("]}\n");
+        try w.flush();
+    }
+}
+
 // Function pointer assignments can publish new entry points without a
 // direct call. Retain only resolved, type-identical function addresses.
 // Never resolve an indirect call just because its signature matches.

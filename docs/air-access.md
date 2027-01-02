@@ -60,7 +60,9 @@ exhaustive enum names, Boolean values and null exits. V11 records function
 types, calling conventions and typed function stores. V12 preserves the
 operand and ordinal of `field_parent_ptr`, the compiler's byte layouts
 for forward and inverse projections and the actual pointer alignments.
-V2 through V11 fixtures remain readable. Rebuild the patched compiler for new captures. Mixing projection
+V13 adds indexed Boolean operands and resolved members of immutable
+table arguments. V2 through V12 fixtures remain readable. Rebuild the
+patched compiler for new captures. Mixing projection
 versions in one graph is rejected.
 
 ## Read a constant table through a checked index
@@ -1021,6 +1023,59 @@ this extract, select records 134767, 38302 and 38372 by the suffix of
 `name` from the V12 EVMC stream and save each original JSON line with
 the SHA-256 of its UTF-8 name as the filename, followed by `.json`.
 
+## Follow the origin of an enclosing pointer
+
+```sh
+./zag check-access tests/issuer-example --air tests/issuer-example/air
+./zag check-access "$GUILLOTINE" --air tests/evmc-pool/air --record /tmp/pool.json
+```
+
+The [small example](../tests/issuer-example/src/root.zig) returns a
+nested pointer, carries it across an error wrapper and publishes a fresh
+projection of a copied parent. These are three separate summaries. The
+compiler can also recover the function in the named constant `ops`.
+Rebuild the example from its `src` directory with the V13 compiler and
+the same flags as the guard example, writing to a fresh AIR directory.
+
+| Receipt | What the checker binds | What still needs a proof |
+| --- | --- | --- |
+| `projectionResults` | The exact success return, two field layouts, all explicit error exits and the final pointer spill | Initialized live owner and permission for that precise embedded parent |
+| `selection` within a result | Indexed load, the same selected owner through its spill, count advance, flag and length reset | Stable pool with a free slot, disjoint objects and header, valid storage for the slice and frame |
+| `projectionWrappers` | Direct calls returning the same success payload, mapping errors to OutOfMemory | Valid typed context including alignment, provenance and lifetime, and the underlying callee contract |
+| `projectionOthers` | Remaining known direct sites into the recognized producers | All their obligations |
+| `receiverUpdates` | A straight-line suffix storing the whole parent and projecting from the destination, then writing separate flags | Defined source, disjoint writable live objects and stable spills, all earlier code and lifetime after publication |
+| `methodArguments` | Constant operand, backing object, field, method address, type and available target record | Connection to a later dispatch, continued validity of its context and the target contract |
+
+[CallClosure.zag](../lib/CallClosure.zag) proves the nested bounds,
+recovery with the original parent token, success or error transfer,
+and the index partition after one advance under `used < size ≤ 2^64−1`.
+The final link and flag proofs track which operand was stored in each
+field. An SSA identifier does not grant lifetime or provenance. The AIR
+checker separately validates the matched instructions. It never treats
+a comparison after the increment as evidence of spare capacity.
+
+In the EVMC extract, at call 141 in body 6547 the third operand is a
+named table. Its fields reference 514645 and 514647. The former forwards
+the result of 454067 at call 7. That producer returns the selected
+reservation's list or exits with an error at 24, 33 or 45. Body 38305
+copies a reservation at 166, stores the destination's list pointer at
+172, clears the inline flag at 175 and sets the reserved flag at 178.
+The receiver invariant is needed at later reads. The separate pooled
+path, prior branch conditions, grants and stability are still open.
+
+For named tables the exporter saves the interned pointer and operand
+position when AIR is live, then resolves the constant after semantic
+analysis. Only immutable, unadjusted table and function pointers with
+matching types qualify. A record missing its completed footer cannot
+be packaged. Members are compiler observations, with no kernel claim
+of dispatch. An absent observation or unmatched producer implies
+nothing. The examples do not mint any entry permissions.
+
+To regenerate the eleven-body extract from the V13 EVMC stream, use
+the filename rule above with 6547, 38302, 38305, 38372, 134767, 238122,
+238140, 238365, 454067, 514645 and 514647. Two of these are library
+bodies with compiler records outside Guillotine's source tree.
+
 ## Look up every known caller
 
 Each pinned library receipt includes a `projectInventory` built from Git
@@ -1045,7 +1100,8 @@ PY
 * A body with zero known incoming calls may still be called indirectly.
   Unknown targets stay separate. No internal caller inherits host grants.
 * `possibleClosure` starts at exports and every captured stored function
-  with a body. This wider graph can include unused functions and miss
+  with a body. V13 also includes resolved immutable table members with a
+  body, listed separately as `methodTargets`. This wider graph can include unused functions and miss
   indirect targets. It creates no new host grants.
 * `files` lists every tracked Zig file. One matching body counts that file
   once. Other declarations and configurations still require coverage.

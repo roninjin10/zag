@@ -82,6 +82,7 @@ jobs:
           python3 tests/air_callback.py
           python3 tests/air_parent.py
           python3 tests/air_route.py
+          python3 tests/air_issuer.py
           python3 tests/air_graph.py
           python3 tests/air_contracts.py
           python3 tests/air_buffers.py

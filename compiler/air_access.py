@@ -8,7 +8,8 @@ import tempfile
 import zlib
 
 from . import (access_allocation, access_callback, access_capture, access_control, access_fill, access_frame,
-               access_loan, access_parent, access_route, access_project, access_relay, access_request, access_result, access_scalar, access_search,
+               access_issuer, access_loan, access_parent, access_project, access_relay, access_request, access_result,
+               access_route, access_scalar, access_search,
                access_text, access_total, air_host, call_closure)
 from .access_body import analyze, READ, WRITE, STORE, counted
 from .access_evidence import metadata, postcondition, prefix_record, spans
@@ -93,7 +94,7 @@ def propagate_results(bodies, saved):
 
 def read_graph(project, path):
     header, bodies, config, files = {}, {}, None, {}
-    saved, uses, control, returned = {}, {}, {}, {}
+    saved, uses, control, returned, issuers = {}, {}, {}, {}, set()
     schema = None
     for raw, r in access_capture.read(path, header):
         schema = schema or r["schema"]
@@ -134,11 +135,15 @@ def read_graph(project, path):
                     or body.function_stores or access_callback.candidate(r) or body.inverses
                     or any(e.projections for e in body.calls)):
                 returned[key] = saved.get(key) or zlib.compress(raw, 1)
+            if access_issuer.candidate(r):
+                issuers.add(key)
+                if key not in returned:
+                    returned[key] = saved.get(key) or zlib.compress(raw, 1)
             error_leaf = (access_capture.version(r) >= 9 and not body.calls and not body.barrier and
                           len(body.params) == 2 and body.params[1][1] == "error_set")
             if ((body.calls or error_leaf) and access_capture.version(r) >= 8 and
                     any(n and n[0] in ("cond_br", "switch_br", "try", "try_cold") for n in r["instructions"])):
-                control[key] = saved.get(key) or zlib.compress(raw, 1)
+                control[key] = returned.get(key) or saved.get(key) or zlib.compress(raw, 1)
         except (ValueError, IndexError, KeyError, TypeError, AttributeError, RecursionError) as e:
             raise Unsupported(f"invalid access projection for {name}: {e}") from e
     require(bodies, "empty access graph")
@@ -161,6 +166,8 @@ def read_graph(project, path):
                 returned[key] = stream
     for key in bound:
         bodies[key].source_bound = True
+    for key in issuers:
+        bodies[key].issuer = True
     for key, stream in returned.items():
         bodies[key].returned = stream
     for key, stream in control.items():
@@ -403,6 +410,7 @@ def report(bodies, bound, entries):
     result.update(access_callback.derive(bodies, active, bound, records))
     result.update(access_parent.derive(bodies, result, projections))
     result.update(access_route.derive(bodies, result))
+    result.update(access_issuer.derive(bodies, result))
     result.update(access_search.derive(bodies, active, result))
     if projections:
         result["controlBoundary"] = (
@@ -635,7 +643,8 @@ def run(opts, publish):
             possible = coverage["possibleClosure"]
             print(f"Git inventory · {coverage['withBodies']} of {coverage['tracked']} Zig files have matching AIR · "
                   f"{coverage['withoutBodies']} have none")
-            print(f"Exports plus stored addresses · {possible['admitted']} of {possible['bodies']} bodies · "
+            starts = "stored addresses and table members" if "methodTargets" in coverage else "stored addresses"
+            print(f"Exports plus {starts} · {possible['admitted']} of {possible['bodies']} bodies · "
                   f"{possible['openSites']} open resolved sites · {possible['unresolvedSites']} unresolved")
             incoming = coverage["incoming"]["counts"]
             print(f"Known calls into project code · {incoming['body']} in admitted bodies · "
@@ -655,6 +664,14 @@ def run(opts, publish):
                   f"{sum('read' in s for s in routes)} subsequent reads · "
                   f"{len(data['otherParentRoutes'])} other calls")
             print("  " + data["routeBoundary"])
+        if "issuerBoundary" in data:
+            print(f"Enclosing producers · {len(data['projectionResults'])} success results · "
+                  f"{len(data['projectionWrappers'])} forwarding wrappers · "
+                  f"{len(data['projectionOthers'])} other direct sites · "
+                  f"{len(data['receiverUpdates'])} receiver updates")
+            print(f"Immutable methods at calls · {len(data['methodArguments'])} member references · "
+                  f"{len({v['target'] for v in data['methodArguments']})} distinct targets")
+            print("  " + data["issuerBoundary"])
         if "functionStores" in data:
             methods = data["functionStores"]
             print(f"Stored function addresses · {len(methods)} sites · "

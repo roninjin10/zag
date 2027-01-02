@@ -62,6 +62,29 @@ def apply(source, zean):
         from air_focus import access
         exporter = source / "src" / "SemanticExport.zig"
         exporter.write_text(access(exporter.read_text()))
+        # The compiler has analyzed argument types by the time it emits
+        # AIR but a named constant's initializer can be a later work item.
+        compilation = source / "src/Compilation.zig"
+        body = compilation.read_text()
+        for anchor, suffix in [
+            ("semantic_export_dir: ?[]const u8,", '''
+zag_methods: std.ArrayList(@import("SemanticExport.zig").PendingMethods) = .empty,
+zag_methods_mutex: std.Io.Mutex = .init,'''),
+            ("pub fn destroy(comp: *Compilation) void {", '''
+    for (comp.zag_methods.items) |record| comp.gpa.free(record.operands);
+    comp.zag_methods.deinit(comp.gpa);'''),
+            ("            try pt.processExports();", '''
+            if (comp.semantic_export_dir != null) {
+                @import("SemanticExport.zig").finishMethods(zcu) catch |err| {
+                    comp.lockAndSetMiscFailure(.semantic_export, "constant resolution failed: {s}", .{@errorName(err)});
+                    return;
+                };
+            }'''),
+        ]:
+            if body.count(anchor) != 1:
+                sys.exit("unexpected constant resolution anchor in Compilation.zig")
+            body = body.replace(anchor, anchor + suffix)
+        compilation.write_text(body)
         print("Building the access projection exporter")
     elif selection := os.environ.get("ZAG_AIR_FOCUS"):
         if os.environ.get("ZAG_AIR_COMPACT") == "1":

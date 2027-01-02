@@ -240,7 +240,7 @@ fn writeProjection(w: *Writer, air: *const Air, index: Air.Inst.Index, visited: 
 def access(source):
     """Retain a compact structured, indexed memory projection of every body."""
     from pathlib import Path
-    source = compact(source).replace("zag.air-inventory.v2", "zag.air-access.v12")
+    source = compact(source).replace("zag.air-inventory.v2", "zag.air-access.v13")
     i = source.index("fn writeInstruction(")
     j = source.index("fn writeSwitchRange(", i)
     source = source[:i] + Path(__file__).with_name("air_access.zig").read_text() + "\n" + source[j:]
@@ -265,7 +265,14 @@ def access(source):
     try accessFunctions(w, air, visited, zcu);
     try w.writeAll(",\"fieldLayouts\":");
     try accessFields(w, air, visited, zcu);
+    try w.writeAll(",\"booleanOperands\":");
+    try accessBools(w, air, visited, zcu);
     try w.writeAll(",\"body\":");
     try writeIndices(w, air.getMainBody());
 ''' + source[j:]
-    return source
+    tail = r'    try w.writeAll("]}\n");'
+    body = source.index("pub fn captureFunction(")
+    if source.count(tail, body) != 1:
+        raise ValueError("unexpected capture footer")
+    return source[:body] + source[body:].replace(
+        tail, "    try accessMethods(&file_writer, path_buffer, air, visited, zcu);")
