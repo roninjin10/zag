@@ -90,6 +90,7 @@ class Body:
     local: dict = field(default_factory=dict)
     events: list = field(default_factory=list)
     prefix: list = field(default_factory=list)
+    control: bytes | None = None
     post: Origin | str | None = None
     instantiations: dict = field(default_factory=dict)
     bounds: list = field(default_factory=list)
@@ -227,7 +228,7 @@ def immutable_arguments(r, tab):
     return args
 
 
-def analyze(r, checksum, results=None, specialized=None, writers=None):
+def analyze(r, checksum, results=None, specialized=None, writers=None, *, selected=None):
     params = tuple(map(kind, r["parameters"]))
     result = kind(r["result"])
     v8 = r.get("schema") == "zag.air-access.v8"
@@ -409,6 +410,11 @@ def analyze(r, checksum, results=None, specialized=None, writers=None):
         nonlocal before_loop
         require(isinstance(seq, list), "bad access block")
         for order, pc in enumerate(seq):
+            if selected is not None and pc not in selected:
+                # Only the predecessor-closed projection may elide a
+                # suffix. Preserve all original SSA identities and the
+                # full store/exit inventories, including omitted arms.
+                break
             previous = seq[order-1] if order else None
             require(integer(pc) and pc < len(tab) and pc not in seen and tab[pc],
                     "duplicate or missing AIR instruction")
@@ -908,6 +914,11 @@ def analyze(r, checksum, results=None, specialized=None, writers=None):
             elif op not in SCALAR:
                 b.stop(pc, op)
     walk(main, set(), set(), {})
+    if selected is not None:
+        require(selected == seen, "incomplete predecessor traversal")
+        b.calls.sort(key=lambda e: e.pc)
+        b.instructions = len(seen)
+        return b  # A projection can never produce a return summary.
     require(len(seen) == sum(v is not None and v != ["opaque_call"] for v in tab), "incomplete AIR traversal")
     if b.barrier is None and returns and returns[0] and all(v == returns[0] for v in returns):
         b.post = returns[0]

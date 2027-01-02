@@ -805,3 +805,46 @@ pub fn duplicateAt(comptime label: []const u8, comptime id: usize, comptime sour
         d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),
     };
 }
+
+// All finite executions ending at a retained call, in forward order.
+// The earlier instructions need not follow numerical instruction order.
+// Unlike callClosure, the premise is on the *last* instruction.
+pub fn predecessorRule(comptime label: []const u8, comptime id: usize) [2]d.Decl {
+    const back = all(pair, imp(.{ "edge", "a", "b" }, imp(.{ "member", "b" }, .{ "member", "a" })));
+    const checked = all(.{.{ "a", "Nat" }}, imp(.{ "member", "a" }, .{ "holds", "a" }));
+    const follows = all(.{index}, imp(.{ "LT.lt", "i", "n" }, call));
+    const last = .{ "member", .{ "walk", "n" } };
+    const held = all(.{index}, imp(.{ "LE.le", "i", "n" }, .{ "holds", src }));
+    const args = graph ++ .{.{ "holds", pred }} ++ path;
+    const goal = all(args, imp(back, imp(checked, imp(follows, imp(last, held)))));
+    const shorter = all(.{index}, imp(.{ "LT.lt", "i", "m" }, call));
+    const proof = d.seq(.{
+        d.unfold(label),
+        d.intro(.{ "edge", "member", "holds", "walk", "n", "back", "checked" }),
+        d.induction("n", .{}),
+        d.branch(.{"zero"}, d.seq(.{
+            d.intro(.{ "steps", "endpt", "j", "bound" }),
+            d.lemma("first", d.claim(d.eq("j", 0), d.arithmetic)),
+            d.simp(.{"first"}, null),
+            d.exact(.{ "checked", .{ "walk", 0 }, "endpt" }),
+        })),
+        d.branch(.{ "succ", "m", "ih" }, d.seq(.{
+            d.intro(.{ "steps", "endpt", "j", "bound" }),
+            d.byCases("final", d.eq("j", .{ "Nat.succ", "m" }), d.seq(.{
+                d.simp(.{"final"}, null),
+                d.exact(.{ "checked", .{ "walk", .{ "Nat.succ", "m" } }, "endpt" }),
+            }), d.seq(.{
+                d.lemma("earlier", d.claim(shorter, d.seq(.{
+                    d.intro(.{ "i", "lt" }),
+                    d.exact(.{ "steps", "i", d.by(d.arithmetic) }),
+                }))),
+                d.obtain("prev", .{ "back", .{ "walk", "m" }, .{ "walk", .{ "Nat.succ", "m" } }, .{ "steps", "m", d.by(d.arithmetic) }, "endpt" }),
+                d.exact(.{ "ih", "earlier", "prev", "j", d.by(d.arithmetic) }),
+            })),
+        })),
+    });
+    return .{
+        d.define(label, .{}, "Prop", goal),
+        d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),
+    };
+}

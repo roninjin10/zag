@@ -624,6 +624,50 @@ and sizes to fit. The returned slice's ABI correspondence, alignment,
 writable disjoint storage, callback and lifetime obligations all remain
 explicit premises. The copy proof grants no heap authority.
 
+## Check calls on separate branches
+
+```sh
+./zag check-access tests/control-example --air tests/control-example/air \
+  --record /tmp/control.json
+```
+
+Compare two functions in the [fixture](../tests/control-example/src/root.zig).
+Both call an open function that changes a global. In `alternative`, that
+branch returns. Any path that calls `peek(p)` must have skipped the change.
+Zag can check the call given a live initialized byte at `p`. In
+`continuation`, both branches can reach `peek`. Zag keeps the site open
+because the effects of `change` could reach it. Both callers remain open.
+
+Of the fixture's 37 direct sites, 19 have conditional proofs in open
+callers. Sixteen of those rely on control flow across 11 functions.
+Inspect `control` next to `prefix` for the entry instruction, complete
+successor table, selected instructions and newly covered calls.
+Instruction IDs have no execution ordering. To regenerate the fixture,
+use the [compiler build below](#both-guillotine-library-compilations) and
+run the stripped release capture command from the allocation request
+example in `tests/control-example/src`.
+
+The [checker](../compiler/access_control.py) constructs successors from
+block continuations, branch destinations, switch arms, loops, returns and
+`try` edges. Every selected call must be reachable. Its predecessors
+include **every** instruction that could precede the call in this
+activation, regardless of branch probability. No path through an open
+effect, unresolved target or loop can enter this set. A failure removes
+all candidate calls downstream. The checker repeats until it can check
+one joint set of requirements for every retained call or falls back to
+the original prefix. A projection must strictly extend that prefix.
+
+The [Zag induction](../lib/CallClosure.zag) covers any finite forward
+walk ending at a selected instruction. It assumes membership is closed
+under every incoming edge and that the local property holds on each
+member. The kernel checks that the property holds at every point of the
+walk. During replay a forward traversal independently checks the outgoing
+edges built by the reverse traversal, including those of omitted arms.
+Zag also rebuilds the full prefix record from the original AIR, including
+private slots, actual argument roots, counts, guards and result uses.
+The connection between AIR and these premises is structural. No return
+summary or whole-body proof originates in a projection.
+
 ## Both Guillotine library compilations
 
 Use a clean [Guillotine checkout](https://github.com/evmts/guillotine/tree/2cf86f4ffcdb82a450870753c1ccde5cf079e673)
@@ -687,9 +731,10 @@ The direct call total partitions into `admittedDirectSites`,
 `prefixDirectSites` and `openDirectSites`. `unresolvedSites` is additional.
 An open body can have a `prefix` with its own requirements and transferred
 permissions. Only calls reached before a loop, an unsupported effect or
-a call without a proof are eligible. The analysis conservatively accumulates all
-earlier obligations across branch arms. Each selected call needs an
-admitted callee or an exact scalar specialization. The counters
+a call without a proof are eligible. In V8, a projection may exclude
+arms that cannot reach any selected call. `projectedSites` counts the
+additional calls already included in `prefixDirectSites`. Each selected
+call needs an admitted callee or an exact scalar specialization. The counters
 `admittedScalarSites` and `prefixScalarSites` are subsets of the first
 two direct counts. `scalarSites` also includes isolated proofs in open
 suffixes. Nested steps in a specialized path add no coverage to the

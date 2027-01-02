@@ -7,8 +7,9 @@ import subprocess
 import tempfile
 import zlib
 
-from . import access_allocation, access_capture, access_fill, access_loan, access_request, access_result, access_scalar, air_host, call_closure
-from .access_body import analyze, READ, WRITE, STORE, Origin, counted
+from . import access_allocation, access_capture, access_control, access_fill, access_loan, access_request, access_result, access_scalar, air_host, call_closure
+from .access_body import analyze, READ, WRITE, STORE, counted
+from .access_evidence import metadata, postcondition, prefix_record, spans
 from .access_graph import solve, reachable, prefixes
 from .air_graph import _object
 from .air import digest
@@ -84,16 +85,9 @@ def propagate_results(bodies, saved):
                 new.add(k)
 
 
-def postcondition(post):
-    if isinstance(post, Origin):
-        return dict(root=post.root, type=post.ty, path=post.path)
-    return post
-
-
-
 def read_graph(project, path):
     header, bodies, config, files = {}, {}, None, {}
-    saved, uses = {}, {}
+    saved, uses, control = {}, {}, {}
     schema = None
     for raw, r in access_capture.read(path, header):
         schema = schema or r["schema"]
@@ -129,6 +123,9 @@ def read_graph(project, path):
             access_fill.recognize(r, body)
             if body.calls and (body.prefix or body.barrier is None):
                 saved[key] = zlib.compress(raw, 1)
+            if (body.calls and schema == "zag.air-access.v8" and
+                    any(n and n[0] in ("cond_br", "switch_br", "try", "try_cold") for n in r["instructions"])):
+                control[key] = saved.get(key) or zlib.compress(raw, 1)
         except (ValueError, IndexError, KeyError, TypeError, AttributeError, RecursionError) as e:
             raise Unsupported(f"invalid access projection for {name}: {e}") from e
     require(bodies, "empty access graph")
@@ -141,6 +138,8 @@ def read_graph(project, path):
     bound = {i for i, b in bodies.items() if files[b.source] == b.sha}
     require(bound, "no project source matches the capture")
     propagate_results(bodies, saved)
+    for key, stream in control.items():
+        bodies[key].control = stream
     for key, sites in uses.items():
         bodies[key].allocations = sites
     return header, bodies, config, bound
@@ -305,6 +304,7 @@ def immutable_inputs(bodies, result):
 def report(bodies, bound, entries):
     active, stopped = solve(bodies)
     partial = prefixes(bodies, active)
+    projections = access_control.extend(bodies, active, partial)
     roots = {}
     for name, (k, permissions) in entries.items():
         if k in active:
@@ -332,14 +332,19 @@ def report(bodies, bound, entries):
         prefix_transfer = sum(bool(active[e.target]) for k in keys if k in partial
                               for e in partial[k][0] if e.pc not in bodies[k].scalar_sites)
         coverage = {}
+        if projections:
+            paths = [projections[k][1] for k in keys if k in projections]
+            coverage.update(projectedBodies=len(paths), projectedSites=sum(len(p["additional"]) for p in paths))
         scalar = sum(len(bodies[k].scalar_sites) for k in keys)
         if scalar:
-            coverage = dict(scalarSites=scalar, admittedScalarSites=sum(len(bodies[k].scalar_sites) for k in closed),
+            coverage.update(scalarSites=scalar, admittedScalarSites=sum(len(bodies[k].scalar_sites) for k in closed),
                             prefixScalarSites=sum(e.pc in bodies[k].scalar_sites for k in keys
                                                   if k in partial for e in partial[k][0]))
         tables = sum(len(bodies[k].static_tables) for k in closed)
-        early_tables = sum(sum(pc in bodies[k].static_tables for pc, *_ in bodies[k].bounds[:partial[k][4]])
-                           for k in keys if k in partial)
+        early_tables = 0
+        for k in keys & partial.keys():
+            current = projections[k][0] if k in projections else bodies[k]
+            early_tables += sum(pc in current.static_tables for pc, *_ in current.bounds[:partial[k][4]])
         if tables or early_tables:
             coverage.update(tableReads=tables, prefixTableReads=early_tables)
         return dict(**coverage, bodies=len(keys), sourceBound=len(keys & bound), admitted=len(closed),
@@ -357,20 +362,6 @@ def report(bodies, bound, entries):
     if entries:
         keys = set(k for k, _ in entries.values())
         metrics.update(entries=counts(keys), directClosure=counts(reachable(bodies, keys)))
-    def spans(body, required, edges, nevents):
-        edges = [e for e in edges if e.pc not in body.scalar_sites]
-        extent = {p: p+1 for p in required if counted(body.params, p)}
-        substitutions = [[e.pc, p, e.counts[p+1]] for e in edges
-                         for p in sorted(active[e.target]) if counted(bodies[e.target].params, p)]
-        row = dict(extents=extent, countSubstitutions=substitutions)
-        guards = [[e.pc, p, e.actual[p].root+1, *e.floors[p]] for e in edges
-                  for p in sorted(bodies[e.target].minima) if e.actual[p].root in extent]
-        if guards:
-            row["minimumGuards"] = guards
-        if body.minima:
-            row.update(minimumElements=body.minima, minimumAccesses=[
-                [pc, p, size] for i, pc, p, size in body.minimum_sites if i < nevents])
-        return row
 
     records, arithmetic = {}, {}
     for k, b in sorted(bodies.items()):
@@ -394,47 +385,19 @@ def report(bodies, bound, entries):
             if b.post == "record":
                 row["directReturns"] = b.direct_returns
                 row["normalExits"] = b.direct_exits
-            row.update(**spans(b, active[k], b.calls, len(b.events)), requires=active[k], local=b.events, bounds=b.bounds,
+            row.update(**spans(bodies, active, b, active[k], b.calls, len(b.events)), requires=active[k], local=b.events, bounds=b.bounds,
                        result=postcondition(b.post),
                        instantiations={pc: postcondition(post) for pc, post in b.instantiations.items()}, transfers=[
                 [edge.pc, p, edge.actual[p].root, mode]
                 for edge in b.calls if edge.pc not in b.scalar_sites for p, mode in sorted(active[edge.target].items())])
         else:
             row["open"] = stopped[k]
+            if k in projections:
+                b, row["control"] = projections[k]
             if k in partial:
-                edges, needed, _, nevents, nbounds = partial[k]
-                row["prefix"] = dict(**spans(b, needed, edges, nevents), requires=needed, local=b.events[:nevents],
-                                     bounds=b.bounds[:nbounds],
-                                     instantiations={e.pc: postcondition(b.instantiations[e.pc])
-                                                     for e in edges if e.pc in b.instantiations},
-                                     calls=[[e.pc, e.target] for e in edges], transfers=[
-                                         [e.pc, p, e.actual[p].root, mode]
-                                         for e in edges if e.pc not in b.scalar_sites for p, mode in sorted(active[e.target].items())])
-        scope = row if k in active else row.get("prefix")
-        if scope and b.fresh:
-            fresh = {root: b.fresh[root] for _, op, root in scope["local"] if op == "declare"}
-            if fresh:
-                scope["freshSlots"] = fresh
-            selected = {pc for pc, _ in scope["calls"]}
-            writes = {e.pc: e.output for e in b.calls if e.output and e.pc in selected}
-            if writes:
-                scope["outputSlots"] = writes
-        if scope and b.choices:
-            size = len(b.choices) if k in active else b.choice_cutoffs.get(scope["calls"][-1][0], 0)
-            if size:
-                scope["selections"] = b.choices[:size]
-        if scope and b.direct_stores:
-            events = {pc for pc, _, _ in scope["local"]}
-            stores = [item for item in b.direct_stores if item[0] in events]
-            if stores:
-                scope["directStores"] = stores
-        if scope and (b.static_tables or b.ceilings or b.reduced_indices):
-            pcs = {q[0] for q in scope["bounds"]}
-            for name, facts in (("staticTables", b.static_tables), ("guardCeilings", b.ceilings),
-                                ("reducedIndices", b.reduced_indices)):
-                selected = {pc: value for pc, value in facts.items() if pc in pcs}
-                if selected:
-                    scope[name] = selected
+                row["prefix"] = prefix_record(bodies, active, b, partial[k])
+        if k in active:
+            metadata(b, row, complete=True)
         records[k] = row
     declarations = outputs = 0
     for row in records.values():
@@ -448,6 +411,12 @@ def report(bodies, bound, entries):
                 outputs += 1
     result = dict(counts=metrics, entries=roots, barriers=dict(Counter(reason for _, reason in stopped.values())),
                   conditionalBodies=sorted(active), records=records)
+    if projections:
+        result["controlBoundary"] = (
+            "A projected prefix is checked only on paths to its listed calls. The structural checker derives "
+            "all incoming edges from structured AIR and rebuilds permissions on the predecessor closure. "
+            "The kernel proves every point of every finite trace ending there is covered under those premises. "
+            "Neither the omitted arms nor a complete return are certified.")
     fills = sum(bodies[k].fill is not None for k in active)
     if fills:
         result["arrayFills"] = fills
@@ -479,7 +448,7 @@ def report(bodies, bound, entries):
             "to branch decisions. Defined scalar evaluation and defined other arguments remain premises. "
             "Only the indicated invocations can use these facts. Invocations beyond checked prefixes do not "
             "establish caller safety. Nested calls are witnesses only.")
-    limited = sum(bool(bodies[k].minima) for k in (*active, *partial))
+    limited = sum(bool(r.get("prefix", r).get("minimumElements")) for r in records.values())
     if limited:
         result["minimumContracts"] = limited
         result["minimumBoundary"] = (
@@ -561,7 +530,7 @@ def verify(opts):
                                         json.loads(opts.against_scope.read_bytes(), object_pairs_hook=_object))
     data = report(bodies, bound, entries)
     with tempfile.TemporaryDirectory(prefix="zag-access-") as work:
-        theorem = call_closure.verify(Path(work), opts.timeout, call_closure.bindings(data))
+        theorem = call_closure.verify(Path(work), opts.timeout, call_closure.bindings(data, bodies))
     return dict(format="zag/air-access/1", status="conditional", complete=False, scope=header,
                 host=host, population=population, configuration=config, boundary=boundary("constructedResults" in data or "directResults" in data, "taggedResults" in data),
                 induction=theorem, **data)
@@ -638,6 +607,9 @@ def run(opts, publish):
             if "requestedSlices" in data:
                 print(f"Slice counts and ABI strides matched to requests · {len(data['requestedSlices'])}")
                 print("  " + data["sliceBoundary"])
+        if "controlBoundary" in data:
+            print(f"Additional prefix sites from control flow · {c['projectedSites']} in {c['projectedBodies']} bodies")
+            print("  " + data["controlBoundary"])
         if "immutableArguments" in data:
             print(f"Immutable slice arguments · {len(data['immutableArguments'])}")
             print("  " + data["immutableBoundary"])

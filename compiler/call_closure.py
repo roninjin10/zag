@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+from . import access_control
 from .access_fill import WIDTH as FILL_WIDTH
 from .capture import require
 from .comptime import plan_section
@@ -342,7 +343,41 @@ def immutable_paths(data):
     return static, groups
 
 
-def bindings(data):
+def predecessor_paths(data, bodies):
+    count = sites = 0
+    active = summaries = writers = None
+    for k, body in data["records"].items():
+        if "control" not in body:
+            continue
+        require("open" in body and "prefix" in body, "projection outside open caller")
+        cert, scope = body["control"], body["prefix"]
+        graph = dict(cert["successors"])
+        require(len(graph) == len(cert["successors"]) == body["instructions"] and
+                all(type(pc) is int and pc >= 0 and set(edges) <= graph.keys()
+                    for pc, edges in graph.items()), "incomplete control edges")
+        selected, extra = set(cert["selected"]), set(cert["additional"])
+        require(sorted(selected) == cert["selected"] and extra and sorted(extra) == cert["additional"],
+                "duplicate or missing control evidence")
+        calls = {pc: dst for pc, dst in body["calls"] if pc in selected}
+        require(calls == dict(scope["calls"]) and len(calls) == len(scope["calls"]) and
+                extra <= calls.keys() and all(pc in selected for pc, *_ in scope["local"] + scope["bounds"]),
+                "unbound projected instruction")
+        access_control.audit(cert["start"], graph, selected, calls)
+        require(bodies and k in bodies, "missing original projected caller")
+        if active is None:
+            active = {i: r["requires"] for i, r in data["records"].items() if "open" not in r}
+            summaries = {i: (bodies[i].params, bodies[i].post) for i in active if bodies[i].post is not None}
+            writers = {i: bodies[i].writer for i in active if bodies[i].writer}
+        access_control.recheck(k, bodies, body, active, summaries, writers)
+        count += 1
+        sites += len(extra)
+    totals = data["counts"]["all"]
+    require((count, sites) == (totals.get("projectedBodies", 0), totals.get("projectedSites", 0)),
+            "wrong projected site count")
+    return {"PredecessorClosure": ("predecessors", None, None)} if count else {}
+
+
+def bindings(data, bodies=None):
     """Independently reconstruct each renaming from the checked graph."""
     static, storage = immutable_paths(data)
     graph = data["records"]
@@ -477,6 +512,7 @@ def bindings(data):
             and targets == {k for k, rec in graph.items() if "wholeStore" in rec}, "private output count mismatch")
     result.update(spans)
     result.update(scalar_paths(graph, counts))
+    result.update(predecessor_paths(data, bodies))
     result.update(loan_paths(data))
     result.update(choice_paths(data))
     require(direct_copies == data.get("directCopies", 0), "missing direct result store")
@@ -659,6 +695,24 @@ def statement(rows):
 
     if isinstance(rows, tuple):
         kind, pos, length = rows
+        if kind == "predecessors":
+            def imply(a, b):
+                return mk("implies", a, b)
+
+            pred = imply("Nat", "Prop")
+            rel = imply("Nat", pred)
+            args = app(app("edge", rel), app("member", pred), app("holds", pred),
+                       app("walk", imply("Nat", "Nat")), app("n", "Nat"))
+            back = mk("all", app(app("a", "Nat"), app("b", "Nat")),
+                      imply(app("edge", "a", "b"), imply(app("member", "b"), app("member", "a"))))
+            check = mk("all", app(app("a", "Nat")), imply(app("member", "a"), app("holds", "a")))
+            index = app(app("i", "Nat"))
+            here = app("walk", "i")
+            step = app("edge", here, app("walk", app("Nat.succ", "i")))
+            follows = mk("all", index, imply(app("LT.lt", "i", "n"), step))
+            end = app("member", app("walk", "n"))
+            holds = mk("all", index, imply(app("LE.le", "i", "n"), app("holds", here)))
+            return mk("all", args, imply(back, imply(check, imply(follows, imply(end, holds)))))
         if kind == "duplicate":
             source, read, payload, write, returned = pos
             stride, scale = length
@@ -918,6 +972,10 @@ def instantiate(groups):
     for i, (label, rows) in enumerate(groups.items(), start=len(CLAIMS)):
         if isinstance(rows, tuple):
             kind, x, n = rows
+            if kind == "predecessors":
+                require(x is None and n is None and label == "PredecessorClosure", "wrong predecessor rule")
+                expr.append(f'predecessorRule("{label}",{i})')
+                continue
             if kind == "duplicate":
                 require(len(x) == 5 and len(n) == 2 and min(n) > 0 and
                         all(type(q) is int and 0 <= q < 2**64 for q in (*x, *n)), "invalid duplication")

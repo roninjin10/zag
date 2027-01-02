@@ -52,7 +52,9 @@ The manifest binds permissions, extents and callback obligations to the
 
 Use [`zag check-access`](docs/air-access.md) to infer memory permissions
 through a resolved library call graph. It checks the permission transfer
-at each admitted call, including recursive calls. Open bodies, unproved
+at each admitted call, including recursive calls. It can also [check calls
+on separate branches](docs/air-access.md#check-calls-on-separate-branches)
+when some paths remain open. Open bodies, unproved
 calls and external assumptions are listed separately in the receipt.
 These results cover a subset of typed accesses. For an example of a
 separate arithmetic guarantee, [trace an allocation request](docs/air-access.md#trace-an-allocation-request)

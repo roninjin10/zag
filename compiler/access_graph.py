@@ -266,7 +266,7 @@ def audit_obligations(bodies, active, body, required, local, calls, end=None):
                 "missing argument separation")
 
 
-def prefixes(bodies, active):
+def prefixes(bodies, active, *, candidates=None):
     """Check calls before the first unsupported effect in an open function.
 
     Stops before entering any loop or any callee outside the closed set.
@@ -274,7 +274,7 @@ def prefixes(bodies, active):
     proof here only covers these sites and never enters the fixed point.
     """
     selected = {}
-    for i, b in bodies.items():
+    for i, b in (bodies if candidates is None else candidates).items():
         if i in active:
             continue
         calls, previous = [], {}
