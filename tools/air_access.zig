@@ -121,6 +121,93 @@ fn accessResultLayout(w: *Writer, air: *const Air, visited: std.bit_set.Dynamic,
     try w.writeAll("null");
 }
 
+fn accessBacking(ptr: InternPool.Key.Ptr, zcu: *Zcu) ?Value {
+    const ip = &zcu.intern_pool;
+    if (ptr.byte_offset != 0) return null;
+    return switch (ptr.base_addr) {
+        .uav => |u| blk: {
+            const original = Type.fromInterned(u.orig_ty).ptrInfo(zcu);
+            if (original.flags.alignment.toByteUnits() != null or original.flags.address_space != .generic) return null;
+            break :blk Value.fromInterned(u.val);
+        },
+        .nav => |nav| blk: {
+            const n = ip.getNav(nav).resolved orelse return null;
+            if (!n.@"const" or n.is_extern_decl or n.@"threadlocal" or n.value == .none or
+                n.@"addrspace" != .generic or n.@"align".toByteUnits() != null) return null;
+            break :blk Value.fromInterned(n.value);
+        },
+        else => return null,
+    };
+}
+
+// Only a zero-offset view of an immutable, initialized [n:0]u8
+// object supports a static string return. The pointer type is not
+// evidence of the allocation, extent, or contents of that object.
+fn accessLiteral(id: InternPool.Index, zcu: *Zcu) ?[7]u64 {
+    const ip = &zcu.intern_pool;
+    const ptr = ip.indexToKey(id).ptr;
+    if (ptr.ty != .manyptr_const_u8_sentinel_0_type) return null;
+    const backing = accessBacking(ptr, zcu) orelse return null;
+    const array = backing.typeOf(zcu);
+    if (array.zigTypeTag(zcu) != .array or array.childType(zcu).toIntern() != .u8_type or
+        !accessDefined(backing, zcu, 0)) return null;
+    const sentinel = array.sentinel(zcu) orelse return null;
+    if (sentinel.isUndef(zcu) or (sentinel.getUnsignedInt(zcu) orelse return null) != 0) return null;
+    const n = array.arrayLen(zcu);
+    if (n == std.math.maxInt(u64) or array.abiSize(zcu) != n + 1) return null;
+    return .{ @backingInt(id), @backingInt(ptr.ty), @backingInt(backing.toIntern()), @backingInt(array.toIntern()), n, array.abiSize(zcu), 0 };
+}
+
+// Preserve constant identity for returns whose compact reference code
+// only says "defined". In particular a null optional and a full payload
+// must never be inferred from the same negative reference marker.
+fn accessReturns(w: *Writer, air: *const Air, visited: std.bit_set.Dynamic, zcu: *Zcu, result: Type) Writer.Error!void {
+    const ip = &zcu.intern_pool;
+    try w.writeByte('[');
+    var comma = false;
+    const opt = result.zigTypeTag(zcu) == .optional;
+    if (opt or result.toIntern() == .bool_type) {
+        for (air.instructions.items(.tag), 0..) |tag, pc| {
+            if (!visited.isSet(pc) or tag != .ret) continue;
+            const operand = air.instructions.items(.data)[pc].un_op;
+            const id = operand.toInterned() orelse continue;
+            if (id == .none or air.typeOf(operand, ip).toIntern() != result.toIntern()) continue;
+            if (opt) {
+                const key = ip.indexToKey(id);
+                if (key != .opt or key.opt.val != .none) continue;
+                if (comma) try w.writeByte(',');
+                try w.print("[{d},\"null\",{d}]", .{ pc, @backingInt(result.optionalChild(zcu).toIntern()) });
+            } else {
+                if (id != .bool_true and id != .bool_false) continue;
+                if (comma) try w.writeByte(',');
+                try w.print("[{d},\"bool\",{}]", .{ pc, id == .bool_true });
+            }
+            comma = true;
+        }
+    }
+    try w.writeByte(']');
+}
+
+fn accessNames(w: *Writer, air: *const Air, index: Air.Inst.Index, operand: Air.Inst.Ref, zcu: *Zcu) Writer.Error!void {
+    const ip = &zcu.intern_pool;
+    const ty = air.typeOf(operand, ip);
+    const loaded = resolvedEnum(ty, zcu) orelse return;
+    if (loaded.nonexhaustive or loaded.field_names.len == 0 or
+        air.typeOfIndex(index, ip).toIntern() != .slice_const_u8_sentinel_0_type) return;
+    try w.writeByte(',');
+    try accessRef(w, operand, zcu);
+    try w.print(",{d},{d},{d},{d},[", .{
+        @backingInt(ty.toIntern()),                                     @backingInt(InternPool.Index.slice_const_u8_sentinel_0_type),
+        @backingInt(InternPool.Index.manyptr_const_u8_sentinel_0_type), loaded.field_names.len,
+    });
+    for (loaded.field_names.get(ip), 0..) |name, i| {
+        if (i != 0) try w.writeByte(',');
+        const n = name.toSlice(ip).len;
+        try w.print("[{d},{d},{d},{d},0]", .{ i, @backingInt(name), n, n + 1 });
+    }
+    try w.print("],{d}", .{@backingInt(loaded.int_tag_type)});
+}
+
 // An immutable table needs a real backing object. Reject derived
 // addresses, offsets, unresolved externs and mutable global initializers.
 // Element values must be defined throughout the original array.
@@ -142,21 +229,7 @@ fn accessTable(ref: Air.Inst.Ref, zcu: *Zcu) ?[6]u64 {
         .ptr => |p| p,
         else => return null,
     };
-    if (ptr.byte_offset != 0) return null;
-    const backing: Value = switch (ptr.base_addr) {
-        .uav => |u| blk: {
-            const original = Type.fromInterned(u.orig_ty).ptrInfo(zcu);
-            if (original.flags.alignment.toByteUnits() != null or original.flags.address_space != .generic) return null;
-            break :blk .fromInterned(u.val);
-        },
-        .nav => |nav| blk: {
-            const n = ip.getNav(nav).resolved orelse return null;
-            if (!n.@"const" or n.is_extern_decl or n.@"threadlocal" or n.value == .none or
-                n.@"addrspace" != .generic or n.@"align".toByteUnits() != null) return null;
-            break :blk .fromInterned(n.value);
-        },
-        else => return null,
-    };
+    const backing = accessBacking(ptr, zcu) orelse return null;
     const array = backing.typeOf(zcu);
     if (array.zigTypeTag(zcu) != .array or array.childType(zcu).toIntern() != info.child) return null;
     const elem = array.childType(zcu);
@@ -383,12 +456,17 @@ fn writeInstruction(w: *Writer, air: *const Air, index: Air.Inst.Index, visited:
             try w.writeByte(',');
             try accessType(w, air.typeOf(bin.lhs, ip), zcu);
         },
+        .tag_name => try accessNames(w, air, index, inst.data.un_op, zcu),
         .ret, .ret_safe => {
             const operand = inst.data.un_op;
             try w.writeByte(',');
             try accessRef(w, operand, zcu);
             if (operand.toInterned()) |id| {
                 if (id != .none) switch (ip.indexToKey(id)) {
+                    .ptr => if (accessLiteral(id, zcu)) |literal| {
+                        try w.writeByte(',');
+                        try json(w, literal);
+                    },
                     .error_union => |eu| switch (eu.val) {
                         .err_name => |name| {
                             try w.writeByte(',');

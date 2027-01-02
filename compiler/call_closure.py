@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from . import access_control, access_frame
+from . import access_control, access_frame, access_search, access_text, access_total
 from .access_fill import WIDTH as FILL_WIDTH
 from .capture import require
 from .comptime import plan_section
@@ -377,9 +377,49 @@ def predecessor_paths(data, bodies):
     return {"PredecessorClosure": ("predecessors", None, None)} if count else {}
 
 
-def bindings(data, bodies=None):
+def check_population(data, bodies, entries):
+    """Recompute admission from the captured graph, never from a receipt flag."""
+    from .access_graph import solve
+    from .access_body import STORE, WRITE
+    from .air_check import encoded
+
+    graph = data["records"]
+    require(graph.keys() == bodies.keys(), "changed AIR body population")
+    active, stopped = solve(bodies)
+    require(encoded(data["conditionalBodies"]) == encoded(sorted(active)), "changed admitted bodies")
+    for k, b in bodies.items():
+        row = graph[k]
+        require(row["sourceBound"] is b.source_bound and row["record"] == b.record and
+                row["name"] == b.name and row["source"] == b.source and row["sourceSha256"] == b.sha,
+                "changed source binding")
+        if k in active:
+            require("open" not in row and encoded(row["requires"]) == encoded(active[k]),
+                    "changed admission or requirements")
+        else:
+            require("requires" not in row and encoded(row["open"]) == encoded(stopped[k]),
+                    "changed open effect")
+    if entries is None:
+        # Unit-level callers without a host policy must not supply roots.
+        require(not data["entries"], "missing independent export bindings")
+        return
+    roots = {}
+    for name, (k, grant) in entries.items():
+        if k not in active:
+            roots[name] = dict(id=k, status="open body")
+            continue
+        need = active[k]
+        missing = {p: m for p, m in need.items()
+                   if p in bodies[k].minima or grant.get(p) != (WRITE if m == STORE else m)}
+        verdict = "missing foreign premise" if missing else "conditional typed accesses"
+        roots[name] = dict(id=k, status=verdict, missing=missing, supplied=grant, requires=need)
+    require(encoded(roots) == encoded(data["entries"]), "changed export bindings")
+
+
+def bindings(data, bodies=None, entries=None):
     """Independently reconstruct each renaming from the checked graph."""
     if bodies is not None:
+        if any(b.returned for b in bodies.values()):
+            check_population(data, bodies, entries)
         immutable = []
         for k, caller in bodies.items():
             if not caller.immutable:
@@ -530,6 +570,9 @@ def bindings(data, bodies=None):
     result.update(predecessor_paths(data, bodies))
     result.update(loan_paths(data))
     result.update(choice_paths(data))
+    result.update(access_text.bindings(data, bodies))
+    result.update(access_total.bindings(data, bodies))
+    result.update(access_search.bindings(data, bodies))
     for name, spec in access_frame.bindings(data, bodies).items():
         require(result.setdefault(name, spec) == spec, "conflicting record theorem")
     require(direct_copies == data.get("directCopies", 0), "missing direct result store")
@@ -712,6 +755,67 @@ def statement(rows):
 
     if isinstance(rows, tuple):
         kind, pos, length = rows
+        if kind == "search":
+            args = app(app("table", mk("implies", "Nat", "Nat")), app("key", "Nat"))
+            hit = mk("eq", app("table", "p"), "key")
+            compare = mk("if", hit, "p", app("Nat.succ", "p"))
+            step = mk("lambda", app("p", ["hole"]), mk("if", app("LT.lt", "p", pos), compare, "p"))
+            at = app("List.foldl", step, 0, app("List.range", "i"))
+            valid = mk("eq", app("table", at), "key")
+            room = mk("both", app("LT.lt", at, length), app("LE.le", app("Nat.succ", at), 2**64-1))
+            read = mk("implies", app("LT.lt", at, pos), mk("both", room, mk("implies", mk("eq", "i", pos), valid)))
+            miss = mk("implies", mk("eq", app("table", "j"), "key"), "False")
+            skipped = mk("all", app(app("j", "Nat")), mk("implies", app("LT.lt", "j", at), miss))
+            within = app("LT.lt", at, pos)
+            reply = mk("if", within, app("Option.some", app("table", at)), "Option.none")
+            bit = mk("if", mk("eq", app("Option.isSome", reply), "true"), 1, 0)
+            flag = mk("eq", bit, mk("if", within, 1, 0))
+            params = app(app("nameOf", mk("implies", "Nat", "Nat")), app("fallback", "Nat"),
+                         app("valid", mk("implies", "Nat", "Prop")))
+            chosen = app("Option.getD", app("Option.map", "nameOf", reply), "fallback")
+            item = app("valid", app("nameOf", app("table", "j")))
+            items = mk("all", app(app("j", "Nat")), mk("implies", app("LT.lt", "j", pos), item))
+            text = mk("all", params, mk("implies", app("valid", "fallback"), mk("implies", items, app("valid", chosen))))
+            callers = mk("implies", mk("eq", "i", pos), mk("both", flag, text))
+            state = mk("both", app("LE.le", at, "i"), mk("both", skipped, mk("both", read, callers)))
+            invariant = mk("all", app(app("i", "Nat")), mk("implies", app("LE.le", "i", pos), state))
+            return mk("both", app("LE.le", pos, length), mk("all", args, invariant))
+        if kind == "immediate":
+            ty, code, aux = pos
+            args = app(app("mem", mk("implies", "Nat", "Nat")), app("trace", app("List", "Nat")))
+
+            def outcome(status, value):
+                state = app("Prod.mk", "mem", "trace")
+                return app("Prod.mk", status, app("Prod.mk", status, app("Prod.mk", value, state)))
+
+            boolean = mk("both", mk("eq", code, 3), app("LT.lt", aux, 2))
+            fits = mk("both", app("LE.le", 4, code), app("LT.lt", code, 2**64+4))
+            word = mk("both", mk("eq", ty, 15), mk("both", mk("eq", aux, 0), fits))
+            value = mk("if", mk("eq", ty, 33), aux, app("Nat.sub", code, 4))
+            ok, stuck = outcome(1, value), outcome(0, 0)
+            run = mk("if", mk("eq", ty, 33), mk("if", boolean, ok, stuck), mk("if", word, ok, stuck))
+            return mk("all", args, mk("eq", run, outcome(1, length)))
+        if kind == "spill":
+            slots = mk("implies", "Nat", "Nat")
+            pred = mk("implies", "Nat", "Prop")
+            args = app(app("slots", slots), app("safe", pred), app("value", "Nat"))
+            read = mk("if", mk("eq", length, pos), "value", app("slots", length))
+            good = mk("implies", app("safe", "value"), app("safe", read))
+            return mk("all", args, mk("both", mk("eq", read, "value"), good))
+        if kind == "scanZero":
+            end, size = pos
+            series = mk("implies", "Nat", "Nat")
+            args = app(app("byte", series), app("cursor", series))
+            item = app(app("i", "Nat"))
+            at = app("cursor", "i")
+            zero = mk("eq", app("byte", at), 0)
+            advance = mk("if", zero, at, app("Nat.succ", at))
+            step = mk("all", item, mk("eq", app("cursor", app("Nat.succ", "i")), advance))
+            reached = mk("implies", mk("eq", "i", end), zero)
+            safe = mk("all", item, mk("implies", app("LE.le", "i", end), mk("both", app("LT.lt", at, size), reached)))
+            run = mk("implies", mk("eq", app("cursor", 0), 0), mk("implies", step, safe))
+            scan = mk("all", args, mk("implies", mk("eq", app("byte", end), length), run))
+            return mk("both", mk("eq", length, 0), mk("both", app("LT.lt", end, size), scan))
         if kind == "firstError":
             arrow = mk("implies", "Nat", "Nat")
             args = app(app("state", arrow), app("code", arrow))
@@ -1029,6 +1133,24 @@ def instantiate(groups):
     for i, (label, rows) in enumerate(groups.items(), start=len(CLAIMS)):
         if isinstance(rows, tuple):
             kind, x, n = rows
+            if kind == "search":
+                require(all(type(v) is int and 0 <= v < 2**64 for v in (x, n)), "invalid search extent")
+                expr.append(f'searchAt("{label}",{i},{x},{n})')
+                continue
+            if kind == "immediate":
+                require(len(x) == 3 and all(type(v) is int and 0 <= v < 2**64 for v in (x[0], x[2], n))
+                        and type(x[1]) is int and 0 <= x[1] < 2**128, "invalid immediate return")
+                expr.append(f'immediateReturn("{label}",{i},{x[0]},{x[1]},{x[2]},{n})')
+                continue
+            if kind == "spill":
+                require(all(type(z) is int and 0 <= z < 2**32 for z in (x, n)), "invalid spill")
+                expr.append(f'spillAt("{label}",{i},{x},{n})')
+                continue
+            if kind == "scanZero":
+                require(len(x) == 2 and all(type(z) is int and 0 <= z < 2**64 for z in (*x, n)),
+                        "invalid zero scan")
+                expr.append(f'scanZero("{label}",{i},{x[0]},{x[1]},{n})')
+                continue
             if kind == "firstError":
                 require(label == "FirstRecordedError" and x is None and n is None, "wrong error rule")
                 expr.append(f'firstError("{label}",{i})')

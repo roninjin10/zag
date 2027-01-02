@@ -55,7 +55,8 @@ and the layout of aggregate result slots. V6 retains immutable scalar array
 storage and operands of division and remainder. V7 adds struct constructor
 types, constant empty views, union tag and error-cast operands. V8 adds
 immutable slice operands at calls. V9 supplies local record layouts and
-empty optional fields in direct constructors. V2 through V8 fixtures remain
+empty optional fields in direct constructors. V10 identifies static text,
+exhaustive enum names, Boolean values and null exits. V2 through V9 fixtures remain
 readable. Rebuild the patched compiler for new captures. Mixing projection
 versions in one graph is rejected.
 
@@ -720,6 +721,99 @@ returned slice through this rule.
   sequence of these transitions on one field with no intervening writes.
   The count `firstErrorUses` includes only conditional frames with a
   matching handler.
+
+## Prove a table search and follow both kinds of caller
+
+```sh
+./zag check-access tests/text-example --air tests/text-example/air \
+  --record /tmp/text.json
+./zag check-access tests/text-example --air tests/text-example/air \
+  --against /tmp/text.json
+```
+
+The [example](../tests/text-example/src/root.zig) has two public functions
+accepting an arbitrary byte. Both use a sparse enum with three tags.
+`member` returns 1 or 0. `label` returns the name or a fallback through two
+wrappers. The capture includes the instantiated Zig standard library search.
+To regenerate the V10 fixture, run the stripped release command from the
+allocation request example in `tests/text-example/src` with a fresh output path.
+
+| Receipt field | Evidence in the fixture |
+| --- | --- |
+| `tableSearches` | One search of an immutable three-element table |
+| `searchCallers` | Both consumers and three forwarding wrappers |
+| `otherSearchCalls` | Empty. A direct caller outside the rule appears here |
+| `staticText` | Four bodies, including the separate two-literal return |
+| `immediateReturns` | Three closed Boolean or machine-word returns |
+
+The fixture replays 26 kernel claims. Two bodies remain open. The unknown
+callback has no resolved target and the non-exhaustive enum can have
+unnamed values. A body can also have all its modeled accesses checked and
+still lack a result guarantee. For example `mixed` can return the supplied
+pointer, whose type alone establishes no static storage.
+
+### Where the search guarantee comes from
+
+[Zag at comptime](../lib/CallClosure.zag) defines a step on a cursor.
+If it is in range and the current element differs from the key, advance
+by one. A match or exhaustion leaves the cursor unchanged. At any prefix
+of the fold the cursor is bounded by the number of steps, every skipped
+comparison failed, and an in-range read and its successor fit. At the
+table length, an in-range cursor identifies the first match. Otherwise
+the table has no match. This holds for any contents and key.
+
+The model constructs the optional from that cursor. Testing it returns
+exactly the membership bit. Mapping the payload to a name and defaulting
+on absence preserves any predicate that holds for every candidate name
+and the fallback. The [structural checker](../compiler/access_search.py)
+binds that model to the complete AIR loop and checks the caller's argument,
+guard polarity, payload type, result constants, exit and forwarding calls.
+It requires an initialized private counter, exact backedge and a genuine
+null return of the same optional child type. It records other calls to
+the same search separately. The evaluator, target types and correspondence
+between AIR and the fold are trusted. The compiler supplies the table
+contents and valid typed elements. Source binding of a wrapper does not
+imply source binding of its standard library dependencies.
+
+### What a static result allows
+
+The [text checker](../compiler/access_text.py) follows each normal return
+to an immutable, initialized zero-offset byte array with a zero sentinel,
+a guarded payload of an exhaustive named enum, or a direct call with a
+checked result. It checks all name lengths, including enums with more than
+64 fields. An exact spill requires the descriptor store and the projection
+of its pointer component, with no intervening clobber. A postcondition
+cannot be introduced by a cycle of forwarding calls. The structural
+checker binds slot identities and all exit operands to the capture.
+The kernel proves slot preservation, selection, type transport and the
+read-through-zero bound. The scan allows empty strings and interior zeros.
+
+Storage is assumed to remain mapped and immutable for the lifetime of
+the loaded image. This result permits a bounded scan through the first
+zero. It grants no writes, release, arbitrary indexing or general pointer
+permission. The kernel relies on the compiler's lowering of enum names.
+The ordinary scalar and valid-tag premises still apply to conditional
+checks. A direct unverified enum argument supplies no name evidence.
+
+### Complete single-instruction returns
+
+For a [source-bound function](../compiler/access_total.py) with no
+parameters, a single immediate `ret` and no other instructions, Zag
+evaluates the exact signed reference encoding as a magnitude. Boolean
+returns also need the compiler's truth value. The kernel checks the type,
+range and exact result, one normal step and unchanged memory and event
+trace for every initial state. The structural checker establishes the
+one-instruction shape, source and return operand. There are no internal
+calls, scalar operations or input premises. The guarantee ends at the
+captured AIR, before legalization. Foreign ABI entry, machine execution
+and other callers remain separate. A host signature outside the supported
+spelling receives no immediate-return proof.
+
+The verifier regenerates admission and entry requirements before using
+these proofs. The [binding checks](../compiler/call_closure.py) recheck
+the callees, their table evidence and the original captures alongside
+the generated kernel statements. A proof for one result never changes
+the whole-project completeness gate.
 
 ## Both Guillotine library compilations
 

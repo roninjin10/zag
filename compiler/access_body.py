@@ -7,6 +7,7 @@ the behavior of that program. No manifest or symbol names enter this pass.
 from collections import Counter
 from dataclasses import dataclass, field
 
+from . import access_text
 from .access_capture import version
 from .air_graph import DEBUG_ONLY, DIRECT_CALLS
 from .capture import require
@@ -93,6 +94,9 @@ class Body:
     prefix: list = field(default_factory=list)
     control: bytes | None = None
     result_layout: list | None = None
+    returned: bytes | None = None
+    source_bound: bool = False
+    immediate_abi: bool = True
     post: Origin | str | None = None
     instantiations: dict = field(default_factory=dict)
     bounds: list = field(default_factory=list)
@@ -251,6 +255,10 @@ def analyze(r, checksum, results=None, specialized=None, writers=None, *, select
     require(type(r["varargs"]) is bool, "invalid variadic flag")
     if r["varargs"]:
         b.stop(-1, "variadic function")
+    if schema >= 10:
+        access_text.validate(r)
+    else:
+        require("returnConstants" not in r, "unexpected return constants")
     if v8:
         b.immutable = immutable_arguments(r, tab)
     else:
@@ -702,6 +710,15 @@ def analyze(r, checksum, results=None, specialized=None, writers=None, *, select
                                 nulls[pos] = typ
                             if nulls:
                                 constructors[pc]["nullFields"] = sorted(nulls.items())
+            elif schema >= 10 and op == "tag_name" and len(node) > 1:
+                # Only a valid exhaustive enum can select static storage.
+                # A defined descriptor is never itself a readable region.
+                ref(node[1])
+                if (node[1] in values and result == access_text.POINTER and
+                        access_text.named(tab, node, b.choices)):
+                    values.add(pc)
+                else:
+                    b.stop(pc, "unproved enum name")
             elif v7 and op in {"error_cast", "get_union_tag"}:
                 ref(node[1])
                 if valid(node[1]):
@@ -839,7 +856,7 @@ def analyze(r, checksum, results=None, specialized=None, writers=None, *, select
                 elif results and target in results and b.barrier is None:
                     signature, post = results[target]
                     edge = b.calls[-1]
-                    if post in ("scalar", "aggregate", "record", "tagged"):
+                    if post in ("scalar", "aggregate", "record", "tagged", "static-z"):
                         # A constructed result supplies a defined representation,
                         # never the right to dereference an embedded pointer.
                         values.add(pc)
@@ -957,6 +974,11 @@ def analyze(r, checksum, results=None, specialized=None, writers=None, *, select
                 b.post = None
             else:
                 b.tag_exits = tuple(exits)
+    if schema >= 10 and result == access_text.POINTER and b.barrier is None:
+        if access_text.exits(r, b) is not None:
+            b.post = "static-z"
+        elif any(n and n[0] == "tag_name" for n in tab):
+            b.stop(main[-1], "unproved static text exits")
     if (v7 and result[1] == "void" and not b.barrier and not b.calls and len(b.events) == 1
             and tab[main[-1]][0] in ("ret", "ret_safe") and len(main) == len(seen)
             and all(tab[pc][0] not in CONTAINERS | {"br", "repeat", "ret", "ret_safe", "ret_load"}

@@ -7,7 +7,9 @@ import subprocess
 import tempfile
 import zlib
 
-from . import access_allocation, access_capture, access_control, access_fill, access_frame, access_loan, access_request, access_result, access_scalar, air_host, call_closure
+from . import (access_allocation, access_capture, access_control, access_fill, access_frame,
+               access_loan, access_request, access_result, access_scalar, access_search,
+               access_text, access_total, air_host, call_closure)
 from .access_body import analyze, READ, WRITE, STORE, counted
 from .access_evidence import metadata, postcondition, prefix_record, spans
 from .access_graph import solve, reachable, prefixes
@@ -20,10 +22,13 @@ ROOT = Path(__file__).resolve().parents[1]
 TARGETS = {"shared": {"evm_c_api.zig", "evm_c_api_chains.zig"}, "evmc": {"evmc_c_api.zig"}}
 
 
-def boundary(constructed, tagged=False):
+def boundary(constructed, tagged=False, text=False, immediate=False):
     summaries = "scalar, initialized aggregate or formal-origin" if constructed else "scalar or formal-origin"
     if tagged:
         summaries += " or tagged"
+    if text:
+        summaries += " or static NUL-terminated text"
+    termination = "Termination is open except for immediate returns." if immediate else "Termination is open."
     return [
         "Typed-access results are conditional on valid initialized entry objects for reads, writable objects "
         "for stores, separation from writers, and live ordinary memory without outside interference.",
@@ -34,7 +39,7 @@ def boundary(constructed, tagged=False):
         "Starting by-value arguments must be defined, including their active fields.",
         "Stack slots are fresh and live throughout their lexical region and nested ordinary calls. "
         "Stack capacity is sufficient. Scalar and register evaluations "
-        f"are assumed defined. Only recorded {summaries} return summaries are available. Termination is open.",
+        f"are assumed defined. Only recorded {summaries} return summaries are available. {termination}",
         "All records must be from one trusted compilation. sourceBound checks the named file only, "
         "not imports, code generation, or build options.",
         "Only the explicit operations supported by this projection are covered. Generation, record completeness, "
@@ -87,7 +92,7 @@ def propagate_results(bodies, saved):
 
 def read_graph(project, path):
     header, bodies, config, files = {}, {}, None, {}
-    saved, uses, control = {}, {}, {}
+    saved, uses, control, returned = {}, {}, {}, {}
     schema = None
     for raw, r in access_capture.read(path, header):
         schema = schema or r["schema"]
@@ -123,6 +128,8 @@ def read_graph(project, path):
             access_fill.recognize(r, body)
             if body.calls and (body.prefix or body.barrier is None):
                 saved[key] = zlib.compress(raw, 1)
+            if access_capture.version(r) >= 10 and (access_text.candidate(r) or access_search.candidate(r)):
+                returned[key] = saved.get(key) or zlib.compress(raw, 1)
             error_leaf = (access_capture.version(r) >= 9 and not body.calls and not body.barrier and
                           len(body.params) == 2 and body.params[1][1] == "error_set")
             if ((body.calls or error_leaf) and access_capture.version(r) >= 8 and
@@ -140,6 +147,10 @@ def read_graph(project, path):
     bound = {i for i, b in bodies.items() if files[b.source] == b.sha}
     require(bound, "no project source matches the capture")
     propagate_results(bodies, saved)
+    for key in bound:
+        bodies[key].source_bound = True
+    for key, stream in returned.items():
+        bodies[key].returned = stream
     for key, stream in control.items():
         bodies[key].control = stream
     for key, sites in uses.items():
@@ -168,6 +179,7 @@ def bind(project, header, bodies, bound, host, target):
         name = e["name"]
         require(k in bound and "src/" + body.source == e["file"] and
                 body.sha == host["sources"][body.source], "unbound export")
+        body.immediate_abi = access_total.signature(name, e["signature"], body)
         params = signatures[name][2]
         require(len(params) == len(body.params), f"{name}: ABI argument mismatch")
         require(name not in result, "ambiguous export")
@@ -413,6 +425,9 @@ def report(bodies, bound, entries):
                 outputs += 1
     result = dict(counts=metrics, entries=roots, barriers=dict(Counter(reason for _, reason in stopped.values())),
                   conditionalBodies=sorted(active), records=records)
+    result.update(access_text.derive(bodies, active))
+    result.update(access_total.derive(bodies, active, bound))
+    result.update(access_search.derive(bodies, active, result))
     if projections:
         result["controlBoundary"] = (
             "A projected prefix is checked only on paths to its listed calls. The structural checker derives "
@@ -533,9 +548,11 @@ def verify(opts):
                                         json.loads(opts.against_scope.read_bytes(), object_pairs_hook=_object))
     data = report(bodies, bound, entries)
     with tempfile.TemporaryDirectory(prefix="zag-access-") as work:
-        theorem = call_closure.verify(Path(work), opts.timeout, call_closure.bindings(data, bodies))
+        theorem = call_closure.verify(Path(work), opts.timeout, call_closure.bindings(data, bodies, entries))
     return dict(format="zag/air-access/1", status="conditional", complete=False, scope=header,
-                host=host, population=population, configuration=config, boundary=boundary("constructedResults" in data or "directResults" in data, "taggedResults" in data),
+                host=host, population=population, configuration=config,
+                boundary=boundary("constructedResults" in data or "directResults" in data, "taggedResults" in data,
+                                  "staticText" in data, "immediateReturns" in data),
                 induction=theorem, **data)
 
 
@@ -610,6 +627,19 @@ def run(opts, publish):
             if "requestedSlices" in data:
                 print(f"Slice counts and ABI strides matched to requests · {len(data['requestedSlices'])}")
                 print("  " + data["sliceBoundary"])
+        if "tableSearches" in data:
+            print(f"Bounded table searches · {len(data['tableSearches'])} loops · "
+                  f"{len(data['searchCallers'])} checked callers · {len(data['otherSearchCalls'])} other direct uses")
+            print("  " + data["searchBoundary"])
+        if "immediateReturns" in data:
+            full = data["immediateReturns"]
+            print(f"Whole immediate AIR executions · {len(full)} bodies · "
+                  f"{sum(e['id'] in full for e in data['entries'].values())} exports")
+            print("  " + data["immediateBoundary"])
+        if "staticText" in data:
+            print(f"Static NUL-terminated results · {len(data['staticText'])} bodies · "
+                  f"{data['staticTextUses']} checked calls")
+            print("  " + data["textBoundary"])
         if "controlBoundary" in data:
             print(f"Additional prefix sites from control flow · {c['projectedSites']} in {c['projectedBodies']} bodies")
             print("  " + data["controlBoundary"])

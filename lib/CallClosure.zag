@@ -951,3 +951,191 @@ pub fn firstError(comptime label: []const u8, comptime id: usize) [2]d.Decl {
         d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),
     };
 }
+
+// A read-until-zero scan may stop before the declared sentinel. The
+// cursor stays on that first zero thereafter. No constraint on earlier
+// bytes, or on bytes beyond the sentinel, is needed.
+pub fn scanZero(comptime label: []const u8, comptime id: usize, comptime end: u64, comptime size: u64, comptime sentinel: u64) [2]d.Decl {
+    const series = imp("Nat", "Nat");
+    const args = .{ .{ "byte", series }, .{ "cursor", series } };
+    const here = .{ "cursor", "i" };
+    const zero = d.eq(.{ "byte", here }, 0);
+    const advance = d.choose(zero, here, .{ "Nat.succ", here });
+    const step = all(.{index}, d.eq(.{ "cursor", next }, advance));
+    const invariant = all(.{index}, d.both(.{ "LE.le", here, "i" }, imp(.{ "LT.lt", here, "i" }, zero)));
+    const safe = all(.{index}, imp(.{ "LE.le", "i", end }, d.both(.{ "LT.lt", here, size }, imp(d.eq("i", end), zero))));
+    const scan = all(args, imp(d.eq(.{ "byte", end }, sentinel), imp(d.eq(.{ "cursor", 0 }, 0), imp(step, safe))));
+    const goal = d.both(d.eq(sentinel, 0), d.both(.{ "LT.lt", end, size }, scan));
+    const progress = d.seq(.{
+        d.intro(.{"i"}),
+        d.induction("i", .{}),
+        d.branch(.{"zero"}, d.arithmetic),
+        d.branch(.{ "succ", "i", "ih" }, d.seq(.{
+            d.obtain("upper", "ih.1"),
+            d.rewrite(.{.{ "step", "i" }}),
+            d.split(d.arithmetic, d.seq(.{
+                d.rename("advance"),
+                d.lemma("same", d.claim(d.eq(here, "i"), d.byCases("early", .{ "LT.lt", here, "i" }, d.exact(.{ "False.elim", .{ "advance", .{ "ih.2", "early" } } }), d.arithmetic))),
+                d.arithmetic,
+            })),
+        })),
+    });
+    const proof = d.seq(.{
+        d.unfold(label),
+        d.constructor,
+        d.refl,
+        d.constructor,
+        d.arithmetic,
+        d.intro(.{ "byte", "cursor", "last", "initial", "step" }),
+        d.lemma("progress", d.claim(invariant, progress)),
+        d.intro(.{ "i", "bound" }),
+        d.obtain("now", .{ "progress", "i" }),
+        d.obtain("upper", "now.1"),
+        d.constructor,
+        d.arithmetic,
+        d.intro(.{"final"}),
+        d.byCases("early", .{ "LT.lt", here, "i" }, d.exact(.{ "now.2", "early" }), d.seq(.{
+            d.lemma("atEnd", d.claim(d.eq(here, end), d.arithmetic)),
+            d.rewrite(.{"atEnd"}),
+            d.exact("last"),
+        })),
+    });
+    return .{
+        d.define(label, .{}, "Prop", goal),
+        d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),
+    };
+}
+
+// Reading the pointer component from the written descriptor preserves
+// any predicate on that component, including its storage lifetime.
+pub fn spillAt(comptime label: []const u8, comptime id: usize, comptime written: u64, comptime loaded: u64) [2]d.Decl {
+    const args = .{ .{ "slots", imp("Nat", "Nat") }, .{ "safe", pred }, .{ "value", "Nat" } };
+    const read = d.choose(d.eq(loaded, written), "value", .{ "slots", loaded });
+    const holds = imp(.{ "safe", "value" }, .{ "safe", read });
+    const goal = all(args, d.both(d.eq(read, "value"), holds));
+    const proof = d.seq(.{ d.unfold(label), d.intro(.{ "slots", "safe", "value" }), d.constructor, d.refl, d.intro(.{"ok"}), d.exact("ok") });
+    return .{
+        d.define(label, .{}, "Prop", goal),
+        d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),
+    };
+}
+
+// Operational semantics of the single-instruction AIR fragment. The
+// compact reference is stored as its magnitude. Code 3 requires an
+// independently captured Boolean. Codes 4+n denote unsigned literals.
+// Execution produces (normal, steps, result, memory, trace).
+fn immediateStep(comptime ty: u64, comptime code: u128, comptime aux: u64) d.Term {
+    const stuck = .{ "Prod.mk", 0, .{ "Prod.mk", 0, .{ "Prod.mk", 0, .{ "Prod.mk", "mem", "trace" } } } };
+    const value = d.choose(d.eq(ty, 33), aux, .{ "Nat.sub", code, 4 });
+    const normal = .{ "Prod.mk", 1, .{ "Prod.mk", 1, .{ "Prod.mk", value, .{ "Prod.mk", "mem", "trace" } } } };
+    const boolean = d.both(d.eq(code, 3), .{ "LT.lt", aux, 2 });
+    const word = d.both(d.eq(ty, 15), d.both(d.eq(aux, 0), d.both(.{ "LE.le", 4, code }, .{ "LT.lt", code, 18446744073709551620 })));
+    return d.choose(d.eq(ty, 33), d.choose(boolean, normal, stuck), d.choose(word, normal, stuck));
+}
+
+pub fn immediateReturn(comptime label: []const u8, comptime id: usize, comptime ty: u64, comptime code: u128, comptime aux: u64, comptime expected: u64) [2]d.Decl {
+    const args = .{ .{ "mem", imp("Nat", "Nat") }, .{ "trace", .{ "List", "Nat" } } };
+    const returned = .{ "Prod.mk", 1, .{ "Prod.mk", 1, .{ "Prod.mk", expected, .{ "Prod.mk", "mem", "trace" } } } };
+    const goal = all(args, d.eq(immediateStep(ty, code, aux), returned));
+    const proof = d.seq(.{ d.unfold(label), d.intro(.{ "mem", "trace" }), d.refl });
+    return .{
+        d.define(label, .{}, "Prop", goal),
+        d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),
+    };
+}
+
+// Bounded search over an immutable table. A step compares only while
+// the cursor is in range. The first matching cursor is absorbing. This
+// executes a finite number of steps, independent of the table contents.
+pub fn searchAt(comptime label: []const u8, comptime id: usize, comptime count: u64, comptime capacity: u64) [2]d.Decl {
+    const args = .{ .{ "table", imp("Nat", "Nat") }, .{ "key", "Nat" } };
+    const found = d.eq(.{ "table", "p" }, "key");
+    const step = d.lambda(.{ "p", d.hole }, d.choose(.{ "LT.lt", "p", count }, d.choose(found, "p", .{ "Nat.succ", "p" }), "p"));
+    const at = .{ "List.foldl", step, 0, .{ "List.range", "i" } };
+    const hit = d.eq(.{ "table", at }, "key");
+    const upper = .{ "LE.le", at, "i" };
+    const stopped = imp(.{ "LT.lt", at, "i" }, hit);
+    const limit = .{ "LE.le", "i", count };
+    const missed = imp(d.eq(.{ "table", "j" }, "key"), "False");
+    const skipped = all(.{.{ "j", "Nat" }}, imp(.{ "LT.lt", "j", at }, missed));
+    const progress = all(.{index}, imp(limit, d.both(d.both(upper, stopped), skipped)));
+    const room = d.both(.{ "LT.lt", at, capacity }, .{ "LE.le", .{ "Nat.succ", at }, 18446744073709551615 });
+    const read = imp(.{ "LT.lt", at, count }, d.both(room, imp(d.eq("i", count), hit)));
+    // At exhaustion the computed optional is the caller's discriminator.
+    // One consumer returns a C integer. Another selects a static result.
+    const inside = .{ "LT.lt", at, count };
+    const reply = d.choose(inside, .{ "Option.some", .{ "table", at } }, "Option.none");
+    const bit = d.choose(d.eq(.{ "Option.isSome", reply }, "true"), 1, 0);
+    const flag = d.eq(bit, d.choose(inside, 1, 0));
+    const params = .{ .{ "nameOf", imp("Nat", "Nat") }, .{ "fallback", "Nat" }, .{ "valid", pred } };
+    const chosen = .{ "Option.getD", .{ "Option.map", "nameOf", reply }, "fallback" };
+    const inTable = all(.{.{ "j", "Nat" }}, imp(.{ "LT.lt", "j", count }, .{ "valid", .{ "nameOf", .{ "table", "j" } } }));
+    const text = all(params, imp(.{ "valid", "fallback" }, imp(inTable, .{ "valid", chosen })));
+    const callers = imp(d.eq("i", count), d.both(flag, text));
+    const result = d.both(upper, d.both(skipped, d.both(read, callers)));
+    const goal = d.both(.{ "LE.le", count, capacity }, all(args, all(.{index}, imp(limit, result))));
+    const invariant = d.seq(.{
+        d.intro(.{"i"}),
+        d.induction("i", .{}),
+        d.branch(.{"zero"}, d.seq(.{
+            d.intro(.{"limit"}),
+            d.simplify(.{}, null),
+        })),
+        d.branch(.{ "succ", "i", "ih" }, d.seq(.{
+            d.intro(.{"limit"}),
+            d.obtain("prior", .{ "ih", d.by(d.arithmetic) }),
+            d.obtain("upper", "prior.1.1"),
+            d.simp(.{ "List.range_succ", "List.foldl_append", "List.foldl_cons", "List.foldl_nil" }, null),
+            d.split(d.split(d.seq(.{ d.constructor, d.arithmetic, d.exact("prior.2") }), d.seq(.{
+                d.rename("miss"),
+                d.lemma("same", d.claim(d.eq(at, "i"), d.byCases("early", .{ "LT.lt", at, "i" }, d.exact(.{ "False.elim", .{ "miss", .{ "prior.1.2", "early" } } }), d.arithmetic))),
+                d.constructor,
+                d.arithmetic,
+                d.intro(.{ "j", "below" }),
+                d.byCases("older", .{ "LT.lt", "j", at }, d.exact(.{ "prior.2", "j", "older" }), d.seq(.{
+                    d.lemma("current", d.claim(d.eq("j", at), d.arithmetic)),
+                    d.rewrite(.{"current"}),
+                    d.exact("miss"),
+                })),
+            })), d.arithmetic),
+        })),
+    });
+    const proof = d.seq(.{
+        d.unfold(label),
+        d.constructor,
+        d.arithmetic,
+        d.intro(.{ "table", "key" }),
+        d.lemma("progress", d.claim(progress, invariant)),
+        d.intro(.{ "i", "limit" }),
+        d.obtain("ready", .{ "progress", "i", "limit" }),
+        d.constructor,
+        d.exact("ready.1.1"),
+        d.constructor,
+        d.exact("ready.2"),
+        d.constructor,
+        d.intro(.{"reading"}),
+        d.constructor,
+        d.arithmetic,
+        d.intro(.{"finished"}),
+        d.apply("ready.1.2"),
+        d.arithmetic,
+        d.intro(.{"finished"}),
+        d.byCases("inside", inside, d.seq(.{
+            d.simp(.{"inside"}, null),
+            d.constructor,
+            d.refl,
+            d.intro(.{ "nameOf", "fallback", "valid", "defaultOk", "allOk" }),
+            d.exact(.{ "allOk", at, "inside" }),
+        }), d.seq(.{
+            d.simp(.{"inside"}, null),
+            d.constructor,
+            d.refl,
+            d.intro(.{ "nameOf", "fallback", "valid", "defaultOk", "allOk" }),
+            d.exact("defaultOk"),
+        })),
+    });
+    return .{
+        d.define(label, .{}, "Prop", goal),
+        d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),
+    };
+}
