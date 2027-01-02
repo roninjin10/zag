@@ -7,6 +7,7 @@ the behavior of that program. No manifest or symbol names enter this pass.
 from collections import Counter
 from dataclasses import dataclass, field
 
+from .access_capture import version
 from .air_graph import DEBUG_ONLY, DIRECT_CALLS
 from .capture import require
 
@@ -91,6 +92,7 @@ class Body:
     events: list = field(default_factory=list)
     prefix: list = field(default_factory=list)
     control: bytes | None = None
+    result_layout: list | None = None
     post: Origin | str | None = None
     instantiations: dict = field(default_factory=dict)
     bounds: list = field(default_factory=list)
@@ -228,14 +230,11 @@ def immutable_arguments(r, tab):
     return args
 
 
-def analyze(r, checksum, results=None, specialized=None, writers=None, *, selected=None):
+def analyze(r, checksum, results=None, specialized=None, writers=None, *, selected=None, widen=None):
     params = tuple(map(kind, r["parameters"]))
     result = kind(r["result"])
-    v8 = r.get("schema") == "zag.air-access.v8"
-    v7 = v8 or r.get("schema") == "zag.air-access.v7"
-    v6 = v7 or r.get("schema") == "zag.air-access.v6"
-    v4 = v6 or r.get("schema") in {"zag.air-access.v4", "zag.air-access.v5"}
-    extended = v4 or r.get("schema") == "zag.air-access.v3"
+    schema = version(r)
+    v9, v8, v7, v6, v4, extended = (schema >= n for n in (9, 8, 7, 6, 4, 3))
     scalar_result = result[1] in {"int", "bool", "enum", "float"}
     tagged_result = v7 and (result[1] in ("optional", "error_union") or (len(result) == 6 and result[4]))
     branches = {}
@@ -246,7 +245,7 @@ def analyze(r, checksum, results=None, specialized=None, writers=None, *, select
     returns = []
     b = Body(r["name"], r["sourceFile"], r["sourceSha256"], checksum, params)
     b.scalar_sites = specialized or {}
-    b.static_extents = v6 or r.get("schema") == "zag.air-access.v5"
+    b.static_extents = schema >= 5
     tab, main = r["instructions"], r["body"]
     require(isinstance(tab, list) and isinstance(main, list) and main, "missing AIR body")
     require(type(r["varargs"]) is bool, "invalid variadic flag")
@@ -256,6 +255,14 @@ def analyze(r, checksum, results=None, specialized=None, writers=None, *, select
         b.immutable = immutable_arguments(r, tab)
     else:
         require("immutableArguments" not in r, "unexpected immutable operands")
+    if v9:
+        b.result_layout = r["resultLayout"]
+        if b.result_layout is not None:
+            require(result[1] == "struct" and isinstance(b.result_layout, list) and
+                    len(b.result_layout) == 3 and b.result_layout[0] == result[0],
+                    "wrong result layout type")
+    else:
+        require("resultLayout" not in r, "unexpected result layout")
     stores = Counter()
     for i, inst in enumerate(tab):
         if inst is None:
@@ -534,6 +541,13 @@ def analyze(r, checksum, results=None, specialized=None, writers=None, *, select
                     # Wrapping a non-null representation alone supplies
                     # no permission to use it after a join or return.
                     values.add(pc)
+                elif (v9 and widen and op == "ptr_cast" and pc == widen[0] and node[1] == widen[1]
+                      and valid(node[1]) and node[1] >= 0 and tab[node[1]][0] == "unwrap_errunion_payload"
+                      and len(ty) == 6 and (old := kind(tab[node[1]][2]))[1:] == ("slice", ty[2], False, False, True)
+                      and ty[1:] == ("slice", old[2], True, False, True)):
+                    # Only within a separately checked conditional return.
+                    # Widening the representation grants no access.
+                    values.add(pc)
                 elif op == "bit_cast" and ty in words and node[1] in unsigned:
                     unsigned.add(pc)
                     values.add(pc)
@@ -680,6 +694,14 @@ def analyze(r, checksum, results=None, specialized=None, writers=None, *, select
                         constructors[pc] = dict(type=result[0], arity=len(node[1]),
                             operands=[(i, v) for i, v in enumerate(node[1]) if i not in empty],
                             emptyViews=[(i, *val) for i, val in sorted(empty.items())])
+                        if v9:
+                            nulls = {}
+                            for pos, typ in node[4]:
+                                require(integer(pos) and pos < len(node[1]) and integer(typ) and
+                                        node[1][pos] == -3 and pos not in nulls, "invalid null initializer")
+                                nulls[pos] = typ
+                            if nulls:
+                                constructors[pc]["nullFields"] = sorted(nulls.items())
             elif v7 and op in {"error_cast", "get_union_tag"}:
                 ref(node[1])
                 if valid(node[1]):

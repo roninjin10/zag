@@ -12,7 +12,12 @@ from .air_check import encoded
 from .air_graph import _object
 from .capture import require
 
-SCHEMAS = {"zag.air-access.v2", "zag.air-access.v3", "zag.air-access.v4", "zag.air-access.v5", "zag.air-access.v6", "zag.air-access.v7", "zag.air-access.v8"}
+VERSIONS = {f"zag.air-access.v{i}": i for i in range(2, 10)}
+SCHEMAS = frozenset(VERSIONS)
+
+
+def version(record):
+    return VERSIONS.get(record.get("schema"), 0)
 
 
 def decode(raw):

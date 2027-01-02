@@ -104,6 +104,23 @@ fn accessLayout(w: *Writer, ty: Type, zcu: *Zcu, budget: *usize, depth: usize) W
     try w.writeAll("]]");
 }
 
+// By-value result fields are indexed by their declaration order. Supply
+// actual byte offsets only when this function materializes its own result
+// type on the stack. A return signature by itself supplies no field facts.
+fn accessResultLayout(w: *Writer, air: *const Air, visited: std.bit_set.Dynamic, zcu: *Zcu, result: Type) Writer.Error!void {
+    if (result.zigTypeTag(zcu) == .@"struct") {
+        const ip = &zcu.intern_pool;
+        for (air.instructions.items(.tag), 0..) |tag, pc| {
+            if (!visited.isSet(pc) or tag != .alloc) continue;
+            const ty = air.typeOfIndex(@fromBackingInt(@intCast(pc)), ip);
+            if (ty.childType(zcu).toIntern() != result.toIntern()) continue;
+            var remaining: usize = 64;
+            return accessLayout(w, result, zcu, &remaining, 0);
+        }
+    }
+    try w.writeAll("null");
+}
+
 // An immutable table needs a real backing object. Reject derived
 // addresses, offsets, unresolved externs and mutable global initializers.
 // Element values must be defined throughout the original array.
@@ -303,6 +320,17 @@ fn writeInstruction(w: *Writer, air: *const Air, index: Air.Inst.Index, visited:
                     try w.print("[{d},{d},{d},{d}]", .{ i, view[0], view[1], view[2] });
                     comma = true;
                 }
+            }
+            try w.writeAll("],[");
+            comma = false;
+            for (elems, 0..) |elem, i| {
+                if (elem == .none) continue;
+                const id = elem.toInterned() orelse continue;
+                const key = ip.indexToKey(id);
+                if (key != .opt or key.opt.val != .none) continue;
+                if (comma) try w.writeByte(',');
+                try w.print("[{d},{d}]", .{ i, @backingInt(air.typeOf(elem, ip).toIntern()) });
+                comma = true;
             }
             try w.writeByte(']');
         },

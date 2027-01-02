@@ -4,6 +4,7 @@ The complete loop and both exits are matched against resolved AIR. Scalar
 calculations may branch within the expression. No path may skip the store,
 read the incomplete buffer or change the counter within that expression.
 """
+from .access_capture import version
 from .access_body import BINARY, integer, kind, literal, single, parameter_positions
 from .access_result import layouts
 
@@ -132,7 +133,7 @@ def derive(r, b):
 
 
 def recognize(r, b):
-    if r.get("schema") not in {"zag.air-access.v7", "zag.air-access.v8"} or r["varargs"] or not b.fresh:
+    if version(r) < 7 or r["varargs"] or not b.fresh:
         return
     try:
         construction, events, fill = derive(r, b)

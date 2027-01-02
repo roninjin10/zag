@@ -75,6 +75,7 @@ jobs:
           python3 tests/air_allocation.py
           python3 tests/air_static.py
           python3 tests/air_control.py
+          python3 tests/air_frame.py
           python3 tests/air_graph.py
           python3 tests/air_contracts.py
           python3 tests/air_buffers.py

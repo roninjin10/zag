@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from . import access_control
+from . import access_control, access_frame
 from .access_fill import WIDTH as FILL_WIDTH
 from .capture import require
 from .comptime import plan_section
@@ -379,6 +379,21 @@ def predecessor_paths(data, bodies):
 
 def bindings(data, bodies=None):
     """Independently reconstruct each renaming from the checked graph."""
+    if bodies is not None:
+        immutable = []
+        for k, caller in bodies.items():
+            if not caller.immutable:
+                continue
+            calls = {edge.pc: edge.target for edge in caller.calls}
+            for (pc, p), (origin, table) in caller.immutable.items():
+                target = calls[pc]
+                if target in bodies:
+                    immutable.append((k, pc, target, p, origin.root, origin.ty, bodies[target].params[p], table))
+        require(sorted(immutable) == data.get("immutableArguments", []), "unmatched immutable inventory")
+        for use in data.get("allocationUses", ()):
+            if "duplicate" in use:
+                observed = bodies[use["caller"]].allocations.get(use["at"], {})
+                require(observed.get("duplicate") == use["duplicate"], "unbound copy site")
     static, storage = immutable_paths(data)
     graph = data["records"]
     result, spans = {}, {}
@@ -515,6 +530,8 @@ def bindings(data, bodies=None):
     result.update(predecessor_paths(data, bodies))
     result.update(loan_paths(data))
     result.update(choice_paths(data))
+    for name, spec in access_frame.bindings(data, bodies).items():
+        require(result.setdefault(name, spec) == spec, "conflicting record theorem")
     require(direct_copies == data.get("directCopies", 0), "missing direct result store")
     require(direct_uses == data.get("directUses", 0), "wrong direct use count")
     direct_results = fills = 0
@@ -695,6 +712,46 @@ def statement(rows):
 
     if isinstance(rows, tuple):
         kind, pos, length = rows
+        if kind == "firstError":
+            arrow = mk("implies", "Nat", "Nat")
+            args = app(app("state", arrow), app("code", arrow))
+            index = app(app("i", "Nat"))
+            later = app("state", app("Nat.succ", "i"))
+
+            def update(j):
+                old = app("state", j)
+                return mk("if", mk("eq", old, 0), app("Nat.succ", app("code", j)), old)
+
+            step = mk("all", index, mk("eq", later, update("i")))
+            held = mk("both", app("LT.lt", 0, later), mk("eq", later, update(0)))
+            return mk("all", args, mk("implies", step, mk("all", index, held)))
+        if kind == "fieldPair":
+            lo, end, other, high = pos
+            fits = mk("both", app("LT.lt", lo, end),
+                      mk("both", app("LT.lt", other, high), app("LE.le", high, length)))
+            left = mk("both", app("LE.le", lo, "i"), app("LT.lt", "i", end))
+            right = mk("both", app("LE.le", other, "i"), app("LT.lt", "i", high))
+            apart = mk("all", app(app("i", "Nat")), mk("implies", left, mk("implies", right, "False")))
+            return mk("both", fits, apart)
+        if kind == "resultFrame":
+            arrow = mk("implies", "Nat", "Nat")
+            relation = mk("implies", "Nat", mk("implies", "Nat", "Prop"))
+            args = app(app("valid", relation), app("before", arrow), app("after", arrow), app("value", "Nat"))
+            old, saved = app("before", "i"), app("after", "i")
+            same = mk("eq", "i", pos)
+            write = mk("if", same, "value", saved)
+
+            def each(prop):
+                return mk("all", app(app("i", "Nat")), mk("implies", app("LT.lt", "i", length), prop))
+
+            start = each(app("valid", "i", old))
+            kept = each(mk("eq", saved, old))
+            failure = mk("both", app("valid", "i", saved), mk("eq", saved, old))
+            update = mk("both", app("valid", "i", write), mk("eq", write, mk("if", same, "value", old)))
+            success = mk("implies", app("valid", pos, "value"), update)
+            effect = each(mk("both", failure, success))
+            rule = mk("all", args, mk("implies", start, mk("implies", kept, effect)))
+            return mk("both", app("LT.lt", pos, length), rule)
         if kind == "predecessors":
             def imply(a, b):
                 return mk("implies", a, b)
@@ -972,6 +1029,17 @@ def instantiate(groups):
     for i, (label, rows) in enumerate(groups.items(), start=len(CLAIMS)):
         if isinstance(rows, tuple):
             kind, x, n = rows
+            if kind == "firstError":
+                require(label == "FirstRecordedError" and x is None and n is None, "wrong error rule")
+                expr.append(f'firstError("{label}",{i})')
+                continue
+            if kind in ("resultFrame", "fieldPair"):
+                values = (x, n) if kind == "resultFrame" else (*x, n)
+                require(len(values) == (2 if kind == "resultFrame" else 5) and
+                        all(type(v) is int and 0 <= v < 2**64 for v in values), "invalid frame argument")
+                terms = ",".join(map(str, values))
+                expr.append(f'{kind}("{label}",{i},{terms})')
+                continue
             if kind == "predecessors":
                 require(x is None and n is None and label == "PredecessorClosure", "wrong predecessor rule")
                 expr.append(f'predecessorRule("{label}",{i})')

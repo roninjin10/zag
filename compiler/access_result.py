@@ -4,6 +4,7 @@ Recognize straight-line constructors. A field's byte range is useful for
 bounds and disjointness, but coverage is by logical path, never by writing
 the padding of its parent. The ABI supplies a fresh result slot.
 """
+from .access_capture import version
 from .access_body import FIELDS, integer, kind, single, parameter_positions
 
 FIELD = FIELDS - {"ptr_slice_len_ptr", "ptr_slice_ptr_ptr"}
@@ -41,7 +42,7 @@ def layouts(node, origin, path, cells):
 
 def recognize(record, body):
     """Only refine a body rejected at its first hidden return slot."""
-    if (record.get("schema") not in {"zag.air-access.v5", "zag.air-access.v6", "zag.air-access.v7", "zag.air-access.v8"} or body.calls or not body.barrier or
+    if (version(record) < 5 or body.calls or not body.barrier or
             body.barrier[1] != "ret_ptr" or record["result"][1] != "struct"):
         return
     tab, main = record["instructions"], record["body"]

@@ -3,6 +3,7 @@
 The raw bodies stay in the call graph. No lifetime or storage authority
 is created here. This projection checks the caller's direct actions only.
 """
+from .access_capture import version
 from .access_body import FIELDS, SCALAR, children, integer
 from .access_request import ANY, WORD, Different, check, matches
 from .air_graph import DIRECT_CALLS
@@ -156,7 +157,7 @@ def caller(t, main, pos, spec):
 
 
 def recognize(r):
-    if r["schema"] not in {"zag.air-access.v5", "zag.air-access.v6", "zag.air-access.v7", "zag.air-access.v8"} or r["varargs"]:
+    if version(r) < 5 or r["varargs"]:
         return None
     t, main = r["instructions"], r["body"]
     if any(n and n[0] == "opaque_call" for n in t):

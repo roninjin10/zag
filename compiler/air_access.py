@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import zlib
 
-from . import access_allocation, access_capture, access_control, access_fill, access_loan, access_request, access_result, access_scalar, air_host, call_closure
+from . import access_allocation, access_capture, access_control, access_fill, access_frame, access_loan, access_request, access_result, access_scalar, air_host, call_closure
 from .access_body import analyze, READ, WRITE, STORE, counted
 from .access_evidence import metadata, postcondition, prefix_record, spans
 from .access_graph import solve, reachable, prefixes
@@ -123,7 +123,9 @@ def read_graph(project, path):
             access_fill.recognize(r, body)
             if body.calls and (body.prefix or body.barrier is None):
                 saved[key] = zlib.compress(raw, 1)
-            if (body.calls and schema == "zag.air-access.v8" and
+            error_leaf = (access_capture.version(r) >= 9 and not body.calls and not body.barrier and
+                          len(body.params) == 2 and body.params[1][1] == "error_set")
+            if ((body.calls or error_leaf) and access_capture.version(r) >= 8 and
                     any(n and n[0] in ("cond_br", "switch_br", "try", "try_cold") for n in r["instructions"])):
                 control[key] = saved.get(key) or zlib.compress(raw, 1)
         except (ValueError, IndexError, KeyError, TypeError, AttributeError, RecursionError) as e:
@@ -511,6 +513,7 @@ def report(bodies, bound, entries):
             f"return value, {other}, allocator identity, callback safety, alignment, storage, "
             "lifetime and callers outside the matched path remain open. This grants no memory permissions.")
     immutable_inputs(bodies, result)
+    result.update(access_frame.derive(bodies, active, result))
     return result
 
 
@@ -618,6 +621,13 @@ def run(opts, publish):
                   f"counted borrows {len(data['duplicateBorrows'])} · "
                   f"source arguments open {len(data['otherDuplicateCalls'])}")
             print("  " + data["duplicateBoundary"])
+        if "recordFrames" in data:
+            print(f"Conditional record updates · {len(data['recordFrames'])} · "
+                  f"other immutable copy sites {len(data['otherRecordCopies'])} · allocator obligations open")
+            print("  " + data["frameBoundary"])
+            if data["firstErrorHandlers"]:
+                print(f"First-error retention · {len(data['firstErrorHandlers'])} handlers · "
+                      f"{data['firstErrorUses']} conditional calls")
         if "allocationUses" in data:
             uses = data["allocationUses"]
             print(f"Allocation callers · checked result branches {len(uses)} · "

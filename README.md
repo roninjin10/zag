@@ -62,6 +62,9 @@ through checked multiplication, overflow and null recovery. You can also
 [follow a result to its caller](docs/air-access.md#follow-an-allocation-result-to-the-caller)
 through `try`, `catch` and forwarding functions. The [slice copy example](docs/air-access.md#check-the-source-of-a-slice-copy)
 connects a source argument to an allocation, a copy and its returned view.
+[Check a fallible copy](docs/air-access.md#check-records-across-a-fallible-copy)
+to see how Zag traces the error to a handler and checks which result
+fields change while keeping allocator obligations open.
 
 For resolved interprocedural checks, [check-air](docs/air.md) compiles
 Guillotine’s nine upstream verification units unchanged. It checks the

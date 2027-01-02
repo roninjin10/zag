@@ -5,6 +5,7 @@ never becomes usable by the typed-access solver through this analysis.
 """
 from collections import defaultdict, deque
 
+from .access_capture import version
 from .access_body import children, integer, literal, parameter_positions
 from .access_request import ANY, WORD, Different, Sequence, check, matches
 from .capture import require
@@ -130,7 +131,7 @@ def duplicate(r, t, item):
 
 
 def identify(r, body):
-    if (r["schema"] not in {"zag.air-access.v7", "zag.air-access.v8"} or r["varargs"] or
+    if (version(r) < 7 or r["varargs"] or
             not any(e.target is not None and len(e.actual) == 2 for e in body.calls)):
         return {}
     t = r["instructions"]
@@ -161,7 +162,7 @@ def identify(r, body):
             all(integer(t[p][2]) for p in r["body"][:2]) and t[r["body"][0]][2] < t[r["body"][1]][2]):
         item = next(iter(found.values()))
         try:
-            if r["schema"] == "zag.air-access.v8" and len(body.params) == 2 and body.params[1][1] == "slice":
+            if version(r) >= 8 and len(body.params) == 2 and body.params[1][1] == "slice":
                 item["duplicate"] = duplicate(r, t, item)
             else:
                 item["forward"] = wrapper(r, t, item)

@@ -848,3 +848,106 @@ pub fn predecessorRule(comptime label: []const u8, comptime id: usize) [2]d.Decl
         d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),
     };
 }
+
+// A private record survives a fallible call. The frame premise relates
+// field values across the call and any error handler. It says nothing
+// about the allocator's private state. A field with a wrapped slice is
+// checked as a representation only, with no permission on the pointee.
+pub fn resultFrame(comptime label: []const u8, comptime id: usize, comptime field: u64, comptime count: u64) [2]d.Decl {
+    const map = imp("Nat", "Nat");
+    const args = .{ .{ "valid", relation }, .{ "before", map }, .{ "after", map }, .{ "value", "Nat" } };
+    const old = .{ "before", "i" };
+    const saved = .{ "after", "i" };
+    const write = d.choose(d.eq("i", field), "value", saved);
+    const bounded = .{ "LT.lt", "i", count };
+    const initial = all(.{index}, imp(bounded, .{ "valid", "i", old }));
+    const kept = all(.{index}, imp(bounded, d.eq(saved, old)));
+    const failure = d.both(.{ "valid", "i", saved }, d.eq(saved, old));
+    const updated = d.both(.{ "valid", "i", write }, d.eq(write, d.choose(d.eq("i", field), "value", old)));
+    const success = imp(.{ "valid", field, "value" }, updated);
+    const effect = all(.{index}, imp(bounded, d.both(failure, success)));
+    const goal = d.both(.{ "LT.lt", field, count }, all(args, imp(initial, imp(kept, effect))));
+    const proof = d.seq(.{
+        d.unfold(label),
+        d.constructor,
+        d.arithmetic,
+        d.intro(.{ "valid", "before", "after", "value", "initial", "kept", "i", "bound" }),
+        d.rewrite(.{.{ "kept", "i", "bound" }}),
+        d.constructor,
+        d.exact(.{ "And.intro", .{ "initial", "i", "bound" }, "rfl" }),
+        d.intro(.{"payload"}),
+        d.constructor,
+        d.byCases("same", d.eq("i", field), d.seq(.{
+            d.simp(.{"same"}, null),
+            d.exact("payload"),
+        }), d.seq(.{
+            d.simp(.{"same"}, null),
+            d.exact(.{ "initial", "i", "bound" }),
+        })),
+        d.refl,
+    });
+    return .{
+        d.define(label, .{}, "Prop", goal),
+        d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),
+    };
+}
+
+// The entire optional field, including its tag representation, is
+// disjoint from each other runtime field. Intervals are half open.
+pub fn fieldPair(comptime label: []const u8, comptime id: usize, comptime lo: u64, comptime end: u64, comptime other: u64, comptime high: u64, comptime size: u64) [2]d.Decl {
+    const left = d.both(.{ "LE.le", lo, "i" }, .{ "LT.lt", "i", end });
+    const right = d.both(.{ "LE.le", other, "i" }, .{ "LT.lt", "i", high });
+    const apart = all(.{index}, imp(left, imp(right, "False")));
+    const fits = d.both(.{ "LT.lt", lo, end }, d.both(.{ "LT.lt", other, high }, .{ "LE.le", high, size }));
+    const goal = d.both(fits, apart);
+    const proof = d.seq(.{
+        d.unfold(label),
+        d.constructor,
+        d.constructor,
+        d.arithmetic,
+        d.constructor,
+        d.arithmetic,
+        d.arithmetic,
+        d.intro(.{ "i", "left", "right" }),
+        d.arithmetic,
+    });
+    return .{
+        d.define(label, .{}, "Prop", goal),
+        d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),
+    };
+}
+
+// Optional errors use zero for none, successor for some code. All
+// finite, uninterrupted sequences of calls retain the first error.
+pub fn firstError(comptime label: []const u8, comptime id: usize) [2]d.Decl {
+    const map = imp("Nat", "Nat");
+    const args = .{ .{ "state", map }, .{ "code", map } };
+    const present = .{ "state", "i" };
+    const later = .{ "state", next };
+    const keep = d.choose(d.eq(present, 0), .{ "Nat.succ", .{ "code", "i" } }, present);
+    const step = all(.{index}, d.eq(later, keep));
+    const initial = .{ "state", 0 };
+    const first = d.choose(d.eq(initial, 0), .{ "Nat.succ", .{ "code", 0 } }, initial);
+    const invariant = d.both(.{ "LT.lt", 0, later }, d.eq(later, first));
+    const goal = all(args, imp(step, all(.{index}, invariant)));
+    const proof = d.seq(.{
+        d.unfold(label),
+        d.intro(.{ "state", "code", "step", "i" }),
+        d.induction("i", .{}),
+        d.branch(.{"zero"}, d.seq(.{
+            d.constructor,
+            d.rewrite(.{.{ "step", 0 }}),
+            d.split(d.arithmetic, d.arithmetic),
+            d.exact(.{ "step", 0 }),
+        })),
+        d.branch(.{ "succ", "i", "ih" }, d.seq(.{
+            d.obtain("positive", "ih.1"),
+            d.rewrite(.{.{ "step", next }}),
+            d.split(d.arithmetic, d.exact("ih")),
+        })),
+    });
+    return .{
+        d.define(label, .{}, "Prop", goal),
+        d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),
+    };
+}

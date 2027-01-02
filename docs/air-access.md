@@ -54,7 +54,9 @@ constant error returns. V5 records the element stride on pointer addition
 and the layout of aggregate result slots. V6 retains immutable scalar array
 storage and operands of division and remainder. V7 adds struct constructor
 types, constant empty views, union tag and error-cast operands. V8 adds
-immutable slice operands at calls. V2 through V7 fixtures remain readable. Rebuild the patched compiler for new captures. Mixing projection
+immutable slice operands at calls. V9 supplies local record layouts and
+empty optional fields in direct constructors. V2 through V8 fixtures remain
+readable. Rebuild the patched compiler for new captures. Mixing projection
 versions in one graph is rejected.
 
 ## Read a constant table through a checked index
@@ -668,6 +670,57 @@ private slots, actual argument roots, counts, guards and result uses.
 The connection between AIR and these premises is structural. No return
 summary or whole-body proof originates in a projection.
 
+## Check records across a fallible copy
+
+```sh
+./zag check-access tests/frame-example --air tests/frame-example/air \
+  --record /tmp/frame.json
+```
+
+In the [example](../tests/frame-example/src/root.zig), `copy` and
+`nonempty` start with a private report whose optional slice is null.
+On success they store a read-only view and return the updated report.
+On failure they pass the error to `remember` and return the original
+report. The checker leaves `changed` out because its error arm also
+mutates the report. A dynamic input in `other` still needs a source
+contract. Regenerate the V9 fixture from `tests/frame-example/src`
+using the stripped release command from the allocation request example.
+
+Inspect `recordFrames` for the two conditional derivations and
+`otherRecordCopies` for unmatched immutable inputs. Every derived caller
+still has `open` in the main graph. This rule adds no calls to the
+prefix or closed counts. No downstream code receives access to the
+returned slice through this rule.
+
+* The [checker](../compiler/access_frame.py) replays the original AIR
+  with a defined tagged reply at one specific copy call. All other calls
+  must be admitted. It checks the saved receiver, allocator field, direct
+  constructor, its explicit null at every exit, both branch subjects,
+  assignment, handler argument, permission transfers and both returns.
+  Value-preserving const widening is local to this analysis.
+* `dependency` identifies the duplicate operation, allocation, slice
+  layout, byte request and unresolved indirect dispatch. `openPremises`
+  separates shared requirements from success and failure requirements.
+  On either path, the allocator must preserve the caller's private
+  record, saved pointer and live entry permissions. Its own state and
+  backing storage can change outside that footprint. Only a successful
+  nonempty copy needs a fresh destination. The allocator obligations
+  belong to the internal call graph. The foreign policy supplies none.
+* The [Zag proofs](../lib/CallClosure.zag) check the field index, byte
+  ends and separation of the entire written field from every other
+  runtime field. For any field validity predicate and any record
+  preserved across the call, the failure result equals the original
+  field by field. Given a valid wrapped value on success, the new record
+  remains valid and only that field changes. Padding is outside this
+  property. The structural checker connects the theorem to both exits.
+* `firstErrorHandlers` requires a separate exact check of a handler
+  testing an optional field for null and storing the supplied error on
+  that branch only. A handler with update permission alone receives no
+  such claim. The kernel proves first-error retention for any finite
+  sequence of these transitions on one field with no intervening writes.
+  The count `firstErrorUses` includes only conditional frames with a
+  matching handler.
+
 ## Both Guillotine library compilations
 
 Use a clean [Guillotine checkout](https://github.com/evmts/guillotine/tree/2cf86f4ffcdb82a450870753c1ccde5cf079e673)
@@ -731,7 +784,7 @@ The direct call total partitions into `admittedDirectSites`,
 `prefixDirectSites` and `openDirectSites`. `unresolvedSites` is additional.
 An open body can have a `prefix` with its own requirements and transferred
 permissions. Only calls reached before a loop, an unsupported effect or
-a call without a proof are eligible. In V8, a projection may exclude
+a call without a proof are eligible. From V8 onward a projection may exclude
 arms that cannot reach any selected call. `projectedSites` counts the
 additional calls already included in `prefixDirectSites`. Each selected
 call needs an admitted callee or an exact scalar specialization. The counters

@@ -5,6 +5,7 @@ never removes an indirect call or provides a heap permission. All control
 blocks, operands and uses in each recognized body must match. No symbol
 name, source file or interned function number selects a rule.
 """
+from .access_capture import version
 from .access_body import integer, literal
 
 WORD = [15, "int"]
@@ -216,7 +217,7 @@ def allocate_slice(seq, allocator, result):
 
 
 def recognize(record):
-    layout = record.get("schema") in {"zag.air-access.v5", "zag.air-access.v6", "zag.air-access.v7", "zag.air-access.v8"}
+    layout = version(record) >= 5
     if not (layout or record.get("schema") == "zag.air-access.v4") or record["varargs"]:
         return None
     params, result = record["parameters"], record["result"]
