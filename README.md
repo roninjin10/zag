@@ -81,7 +81,8 @@ to see which callers can supply the parent permission required by
 through a second function and see which receiver invariant still needs
 a proof. [Follow a pool allocation](docs/air-access.md#follow-the-origin-of-an-enclosing-pointer)
 through its success and error returns, and inspect the callbacks passed
-in a named constant table.
+in a named constant table. [Check the pool index](docs/air-access.md#check-both-paths-to-an-indexed-read)
+after reuse or growth, including the caller store that initializes a new cell.
 
 For resolved interprocedural checks, [check-air](docs/air.md) compiles
 Guillotine’s nine upstream verification units unchanged. It checks the

@@ -95,6 +95,7 @@ class Body:
     prefix: list = field(default_factory=list)
     control: bytes | None = None
     issuer: bool = False
+    growth: bytes | None = None
     result_type: tuple = ()
     function_type: int | None = None
     convention: str | None = None

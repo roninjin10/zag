@@ -9,7 +9,8 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from compiler import access_issuer, access_parent, access_project, air_access, air_host as host, call_closure
+from compiler import (access_capture, access_issuer, access_parent, access_project,
+                      air_access, air_host as host, call_closure)
 from compiler.air import digest
 from compiler.air_check import encoded
 from compiler.capture import Unsupported
@@ -48,9 +49,9 @@ class Host(unittest.TestCase):
 
     def test_evmc_returns_and_selection(self):
         _, b, _, bound = air_access.read_graph(PROJECT, ROOT / "tests/evmc-pool/air")
-        self.assertEqual(set(b) - bound, {238122, 238140})
+        self.assertEqual(set(b) - bound, {135, 8860, 238115, 238122, 238140})
         d = air_access.report(b, bound, {})
-        self.assertEqual(d["conditionalBodies"], [38372])
+        self.assertEqual(d["conditionalBodies"], [8860, 38372])
         self.assertEqual([(m["caller"], m["at"], m["position"], m["callee"], m["field"], m["target"],
                            m["parameter"], m["dispatch"]) for m in d["methodArguments"]],
                          [(6547, 141, 2, 238365, i, target, "exact", "open")
@@ -75,7 +76,7 @@ class Host(unittest.TestCase):
         self.assertEqual(groups["NestedResult454067Advance"], ("selectSlot", 1, 2**64-1))
         with tempfile.TemporaryDirectory() as folder:
             replay = call_closure.verify(Path(folder), 120, groups)
-        self.assertEqual(replay["replay"], "kernel replay accepted 20")
+        self.assertEqual(replay["replay"], "kernel replay accepted 27")
         for pc, pos, bad in [(65, 1, 63), (65, 2, 64), (66, 1, 64), (73, 2, -6), (74, 2, 72), (83, 2, -5)]:
             r = access_issuer.capture(b[454067])
             r["instructions"][pc][pos] = bad
@@ -87,6 +88,73 @@ class Host(unittest.TestCase):
         slot["advance"] = 0
         with self.assertRaisesRegex(Unsupported, "changed enclosing producer inventory"):
             call_closure.bindings(d, b)
+
+    def test_capacity_helper_contracts(self):
+        _, b, _, bound = air_access.read_graph(PROJECT, ROOT / "tests/evmc-pool/air")
+        d = air_access.report(b, bound, {})
+        self.assertEqual(list(d["capacityPaths"]), [454067])
+        path = d["capacityPaths"][454067]
+        self.assertEqual(path["requires"], dict(ensure=(16, 238155), create=(30, 238120),
+                                               initialize=(36, 38355), destroy=(43, 238208)))
+        self.assertEqual(path["errors"], [24, 33, 45])
+        self.assertEqual((path["used"], path["length"], path["full"], path["reused"],
+                          path["grown"], path["join"]), (7, 12, 15, 56, 55, 58))
+        self.assertEqual((path["consumedBy"], path["publishedBy"], path["allocation"]), (34, 34, 34))
+        push, reserve = path["append"], path["reserve"]
+        cell = push["cell"]
+        self.assertEqual((push["target"], cell["target"], cell["guard"]["target"]), (238122, 238140, 135))
+        self.assertEqual((cell["increment"], cell["store"], cell["index"], cell["address"]), (19, 20, 27, 29))
+        self.assertIs(cell["initialized"], False)
+        self.assertEqual((reserve["target"], reserve["sum"]["target"], reserve["sum"]["failure"]),
+                         (238115, 8860, 16))
+        groups = call_closure.bindings(d, b)
+        self.assertEqual(groups["Growth454067Cleanup"], ("growthCleanup", (34, 34), 34))
+        for part, rule in (("", "growthJoin"), ("Append", "appendOne"), ("Read", "growthRead"),
+                           ("Request", "capacityRequest")):
+            self.assertEqual(groups["Growth454067"+part], (rule, 1, 2**64-1))
+        for change in (lambda x: x["requires"].clear(), lambda x: x["append"]["cell"].update(initialized=True),
+                       lambda x: x["errors"].pop(), lambda x: x["reserve"]["sum"].update(total=17)):
+            changed = deepcopy(d)
+            change(changed["capacityPaths"][454067])
+            with self.assertRaisesRegex(Unsupported, "changed growth path"):
+                call_closure.bindings(changed, b)
+        for rule in (("growthCleanup", (35, 34), 34), ("growthCleanup", (34, 35), 34),
+                     ("growthJoin", 0, 2**64-1), ("appendOne", 2, 2**64-1),
+                     ("growthRead", 0, 2**64-1), ("growthRead", 2, 2**64-1)):
+            with self.subTest(rule=rule), tempfile.TemporaryDirectory() as folder:
+                with self.assertRaisesRegex(ValueError, "call closure lean failed"):
+                    call_closure.verify(Path(folder), 120, {"BadGrowth": rule})
+
+    def test_require_each_growth_step(self):
+        src = ROOT / "tests/evmc-pool/air"
+        raw = {int(r["name"].split("#")[-1]): (line, r) for line, r in access_capture.directory_records(src)}
+        # Recompute from changed AIR, without the complete fixture's summaries.
+        cases = [(135, 5, 1, 0), (8860, 4, 0, "sub_with_overflow"), (8860, 15, 0, "cmp_eq"),
+                 (8860, 20, 1, 0), (238115, 11, 2, [10, 10]), (238115, 16, 2, [6, 1, 2]),
+                 (238122, 7, 1, 2), (238122, 7, 2, 0), (238140, 13, 0, "cmp_lte"),
+                 (238140, 19, 2, -6), (238140, 27, 2, -4), (238140, 29, 2, 26),
+                 (454067, 15, 0, "cmp_neq"), (454067, 21, 2, [17, 20, -6]),
+                 (454067, 43, 2, [40, 0]), (454067, 47, 2, 34), (454067, 54, 2, [17, 34])]
+        for k in (135, 8860, 238115, 238122, 238140):
+            cases.extend([(k, "missing", None, None), (k, "opaque", None, None)])
+        for key, pc, position, value in cases:
+            with self.subTest(key=key, pc=pc), tempfile.TemporaryDirectory() as directory:
+                folder = Path(directory)
+                for k, (line, r) in raw.items():
+                    if key == k:
+                        if pc == "missing":
+                            continue
+                        r = deepcopy(r)
+                        if pc == "opaque":
+                            r["instructions"].append(["opaque_call"])
+                        else:
+                            r["instructions"][pc][position] = value
+                        line = encoded(r)
+                    (folder/(digest(r["name"].encode())+".json")).write_bytes(line)
+                _, b, _, bound = air_access.read_graph(PROJECT, folder)
+                d = air_access.report(b, bound, {})
+                self.assertNotIn("capacityPaths", d)
+                self.assertIn("open", d["records"][454067])
 
     def test_evmc_route_at_both_levels(self):
         # Unmodified get_u256_evm, Reservation.commit and Reservation.of

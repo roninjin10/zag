@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from . import (access_callback, access_control, access_frame, access_issuer, access_parent, access_relay,
+from . import (access_callback, access_control, access_frame, access_growth, access_issuer, access_parent, access_relay,
                access_route, access_search, access_text, access_total)
 from .access_fill import WIDTH as FILL_WIDTH
 from .capture import require
@@ -603,6 +603,7 @@ def bindings(data, bodies=None, entries=None, *, project_scope=None):
     result.update(access_parent.bindings(data, bodies, projected))
     result.update(access_route.bindings(data, bodies))
     result.update(access_issuer.bindings(data, bodies))
+    result.update(access_growth.bindings(data, bodies))
     if project_scope or "projectInventory" in data or "evmcMethods" in data:
         from . import access_project
         access_project.audit(data, bodies, project_scope)
@@ -845,6 +846,86 @@ def statement(rows):
             state = mk("both", app("LE.le", at, "i"), mk("both", skipped, mk("both", read, callers)))
             invariant = mk("all", app(app("i", "Nat")), mk("implies", app("LE.le", "i", pos), state))
             return mk("both", app("LE.le", pos, length), mk("all", args, invariant))
+        if kind == "appendOne":
+            args = app(app("len", "Nat"), app("cap", "Nat"), app("cells", mk("implies", "Nat", "Nat")),
+                       app("input", "Nat"), app("valid", mk("implies", "Nat", "Prop")))
+            grown = app("HAdd.hAdd", "len", pos)
+            slot = app("HSub.hSub", grown, 1)
+            index = app(app("i", "Nat"))
+            old = app("cells", "i")
+            prior = mk("all", index, mk("implies", app("LT.lt", "i", "len"), app("valid", old)))
+            val = mk("if", mk("eq", "i", slot), "input", old)
+            written = mk("all", index, mk("implies", app("LT.lt", "i", grown), app("valid", val)))
+            fits = mk("both", mk("eq", slot, "len"), app("LT.lt", slot, grown))
+            bounds = mk("both", app("LE.le", grown, "cap"), app("LE.le", grown, length))
+            post = mk("both", bounds, mk("both", fits, written))
+            return mk("all", args, mk("implies", app("LT.lt", "len", "cap"),
+                      mk("implies", app("LE.le", "cap", length),
+                      mk("implies", prior, mk("implies", app("valid", "input"), post)))))
+        if kind == "capacityRequest":
+            total = app("Nat.add", "len", pos)
+            modulus = app("Nat.succ", length)
+            fits = app("LT.lt", total, modulus)
+            call = mk("if", fits, 1, 0)
+            sent = mk("if", fits, app("HMod.hMod", total, modulus), 0)
+            ok = mk("both", mk("eq", call, 1), mk("both", mk("eq", sent, total), app("LE.le", total, length)))
+            err = mk("both", mk("eq", call, 0), mk("eq", sent, 0))
+            return mk("all", app(app("len", "Nat")), mk("if", fits, ok, err))
+        if kind == "growthRead":
+            mapping = mk("implies", "Nat", "Nat")
+            args = app(app("used", "Nat"), app("len", "Nat"), app("cap", "Nat"), app("afterCap", "Nat"),
+                       app("before", mapping), app("after", mapping), app("item", "Nat"),
+                       app("valid", mk("implies", "Nat", "Prop")))
+            full = mk("eq", "used", "len")
+            index = app(app("i", "Nat"))
+            old = app("LT.lt", "i", "len")
+            before, after = app("before", "i"), app("after", "i")
+            initialized = mk("all", index, mk("implies", old, app("valid", before)))
+            total = app("HAdd.hAdd", "len", pos)
+            modulus = app("Nat.succ", length)
+            fits = app("LT.lt", total, modulus)
+            low = app("HMod.hMod", total, modulus)
+            frame = mk("all", index, mk("implies", old, mk("eq", after, before)))
+            grants = mk("implies", full, mk("both", fits, mk("both", app("LE.le", low, "afterCap"),
+                        mk("both", frame, app("valid", "item")))))
+            cap = mk("if", full, "afterCap", "cap")
+            size = mk("if", full, total, "len")
+            last = app("HSub.hSub", total, 1)
+            write = mk("if", mk("eq", "i", last), "item", after)
+            at = mk("if", full, write, before)
+            ready = mk("all", index, mk("implies", app("LT.lt", "i", size), app("valid", at)))
+            bound = mk("both", app("LT.lt", "used", size),
+                       mk("both", app("LE.le", size, cap), app("LE.le", size, length)))
+            post = mk("both", bound, ready)
+            pre = mk("implies", app("LE.le", "len", "cap"), mk("implies", app("LE.le", "cap", length),
+                     mk("implies", initialized, mk("implies", grants, post))))
+            return mk("all", args, mk("implies", app("LE.le", "used", "len"), pre))
+        if kind == "growthCleanup":
+            args = app(app("reserve", "Bool"), app("create", "Bool"), app("init", "Bool"),
+                       app("token", mk("implies", "Nat", "Nat")))
+            room, made, ready = (mk("eq", arg, "true") for arg in ("reserve", "create", "init"))
+            issued = mk("if", room, mk("if", made, 1, 0), 0)
+            destroyed = mk("if", room, mk("if", made, mk("if", ready, 0, 1), 0), 0)
+            appended = mk("if", room, mk("if", made, mk("if", ready, 1, 0), 0), 0)
+            accounted = mk("eq", app("HAdd.hAdd", destroyed, appended), issued)
+            token = app("token", length)
+            freed = mk("implies", mk("eq", destroyed, 1), mk("eq", app("token", pos[0]), token))
+            sent = mk("implies", mk("eq", appended, 1), mk("eq", app("token", pos[1]), token))
+            selected = mk("eq", appended, mk("if", mk("both", room, mk("both", made, ready)), 1, 0))
+            return mk("all", args, mk("both", accounted, mk("both", freed, mk("both", sent, selected))))
+        if kind == "growthJoin":
+            args = app(app("used", "Nat"), app("len", "Nat"), app("capacityAfter", "Nat"))
+            full = mk("eq", "used", "len")
+            grown = app("HAdd.hAdd", "len", pos)
+            demand = mk("implies", full, app("LE.le", grown, "capacityAfter"))
+            size = mk("if", full, grown, "len")
+            read = app("LT.lt", "used", size)
+            advance = app("LE.le", app("Nat.succ", "used"), size)
+            post = mk("both", read, mk("both", advance, app("LE.le", size, "capacityAfter")))
+            return mk("all", args, mk("implies", app("LE.le", "used", "len"),
+                      mk("implies", app("LE.le", "len", "capacityAfter"),
+                      mk("implies", app("LE.le", "capacityAfter", length),
+                      mk("implies", demand, mk("both", post, app("LE.le", size, length)))))))
         if kind == "nestedProjection":
             relation = mk("implies", "Nat", mk("implies", "Nat", "Prop"))
             args = app(app("token", "Nat"), app("base", "Nat"), app("limit", "Nat"), app("need", relation))
@@ -1307,7 +1388,11 @@ def instantiate(groups):
                 require(all(type(v) is int and 0 <= v < 2**64 for v in (x, n)), "invalid search extent")
                 expr.append(f'searchAt("{label}",{i},{x},{n})')
                 continue
-            if kind in ("forwardProjection", "selectSlot"):
+            if kind == "growthCleanup":
+                require(len(x) == 2 and all(access_callback.index(v) for v in (*x, n)), "bad growth operand")
+                expr.append(f'growthCleanup("{label}",{i},{x[0]},{x[1]},{n})')
+                continue
+            if kind in ("forwardProjection", "selectSlot", "appendOne", "capacityRequest", "growthJoin", "growthRead"):
                 require(all(access_text.word(v) for v in (x, n)), "invalid projection parameter")
                 expr.append(f'{kind}("{label}",{i},{x},{n})')
                 continue

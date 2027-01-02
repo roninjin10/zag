@@ -1071,10 +1071,55 @@ be packaged. Members are compiler observations, with no kernel claim
 of dispatch. An absent observation or unmatched producer implies
 nothing. The examples do not mint any entry permissions.
 
-To regenerate the eleven-body extract from the V13 EVMC stream, use
-the filename rule above with 6547, 38302, 38305, 38372, 134767, 238122,
-238140, 238365, 454067, 514645 and 514647. Two of these are library
-bodies with compiler records outside Guillotine's source tree.
+To regenerate the fourteen-body extract from the V13 EVMC stream, use
+the filename rule above with 135, 6547, 8860, 38302, 38305, 38372,
+134767, 238115, 238122, 238140, 238365, 454067, 514645 and 514647.
+Five of these are library bodies outside Guillotine's source tree.
+
+## Check both paths to an indexed read
+
+Look up `capacityPaths["454067"]` in the pool receipt. The selector
+loads `used` and the list length, compares them at 15 and rejoins at 58.
+A valid entry requires `used ≤ length ≤ capacity`. If the two counts
+differ, that alone proves there is an element to select. Otherwise,
+the checker follows these resolved calls.
+
+| Caller | Call | Callee | What must hold |
+| --- | --- | --- | --- |
+| 454067 | 21 | 238115 | Reserve one additional cell, preserving existing items |
+| 238115 | 11 | 8860 | Reject overflow before a resize can see a truncated length |
+| 454067 | 54 | 238122 | Append the newly initialized slot |
+| 238122 | 6 | 238140 | Return the cell at the old length, initially uninitialized |
+| 238140 | 14 | 135 | Spare capacity implies the assertion follows its returning branch |
+
+The caller of 238140 initializes exactly that cell at instruction 7.
+`Growth454067Read` proves the index bound and validity of every element
+in the resulting prefix under an arbitrary state-independent predicate.
+Existing elements must remain valid through reservation, creation,
+initialization and append. The proof accepts
+a completely new mapping for the relocated buffer. The proof requires
+the old prefix to agree, successful checked addition, enough capacity
+for the actual low word sent to the resizer and a valid new element.
+A comparison or assertion after a memory access supplies no earlier
+permission. The proof does not require a resize on the reuse arm.
+
+On failure at 24, 33 or 45 the code bypasses selection. Only the last
+exit goes through cleanup at 43. The cleanup theorem accounts for the
+slot operand on every combination of helper outcomes. It relies on
+the callees fulfilling their contracts. A failed creation can follow
+a successful relocation, so an unchanged buffer address is never
+required on failure.
+
+The four remaining sites are listed in `requires`. The resize at
+238115 instruction 16 must establish capacity and preserve the logical
+contents. Calls 30, 36 and 43 of 454067 still need proofs of fresh
+storage, valid initialization and destruction. The two zero stores and
+parent assignment alone do not prove every owner field initialized.
+All byte extents, exclusive access, disjointness, lifetimes and frame
+conditions remain obligations. The kernel checks the arithmetic and
+logical transfers. The structural checker matches the AIR. A missing
+helper summary or hidden effect leaves the path out of this table
+and the original caller open.
 
 ## Look up every known caller
 

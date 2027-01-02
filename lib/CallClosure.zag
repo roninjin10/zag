@@ -1430,3 +1430,182 @@ pub fn selectSlot(comptime label: []const u8, comptime id: usize, comptime delta
         d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),
     };
 }
+
+// The cell returned by the inner function is still uninitialized.
+// The caller stores its input there. Frame the old elements under
+// an arbitrary predicate which includes any required token identity.
+pub fn appendOne(comptime label: []const u8, comptime id: usize, comptime delta: u64, comptime maximum: u64) [2]d.Decl {
+    const args = .{
+        .{ "len", "Nat" },   .{ "cap", "Nat" },  .{ "cells", imp("Nat", "Nat") },
+        .{ "input", "Nat" }, .{ "valid", pred },
+    };
+    const grown = .{ "HAdd.hAdd", "len", delta };
+    const slot = .{ "HSub.hSub", grown, 1 };
+    const prior = all(.{index}, imp(.{ "LT.lt", "i", "len" }, .{ "valid", .{ "cells", "i" } }));
+    const same = d.eq("i", slot);
+    const val = d.choose(same, "input", .{ "cells", "i" });
+    const written = all(.{index}, imp(.{ "LT.lt", "i", grown }, .{ "valid", val }));
+    const indexFits = d.both(d.eq(slot, "len"), .{ "LT.lt", slot, grown });
+    const bounds = d.both(.{ "LE.le", grown, "cap" }, .{ "LE.le", grown, maximum });
+    const post = d.both(bounds, d.both(indexFits, written));
+    const goal = all(args, imp(.{ "LT.lt", "len", "cap" }, imp(.{ "LE.le", "cap", maximum }, imp(prior, imp(.{ "valid", "input" }, post)))));
+    const proof = d.seq(.{
+        d.unfold(label),
+        d.intro(.{ "len", "cap", "cells", "input", "valid", "room", "fits", "before", "item" }),
+        d.constructor,
+        d.arithmetic,
+        d.constructor,
+        d.arithmetic,
+        d.intro(.{ "i", "bound" }),
+        d.split(d.exact("item"), d.exact(.{ "before", "i", d.by(d.arithmetic) })),
+    });
+    return .{
+        d.define(label, .{}, "Prop", goal),
+        d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),
+    };
+}
+
+// Check the size before calling the resizer. A failing checked addition
+// skips the request. In particular MAX + 1 never produces a zero request.
+pub fn capacityRequest(comptime label: []const u8, comptime id: usize, comptime delta: u64, comptime maximum: u64) [2]d.Decl {
+    const total = .{ "Nat.add", "len", delta };
+    const modulus = .{ "Nat.succ", maximum };
+    const fits = .{ "LT.lt", total, modulus };
+    const low = .{ "HMod.hMod", total, modulus };
+    const invoked = d.choose(fits, 1, 0);
+    const sent = d.choose(fits, low, 0);
+    const ok = d.both(d.eq(invoked, 1), d.both(d.eq(sent, total), .{ "LE.le", total, maximum }));
+    const err = d.both(d.eq(invoked, 0), d.eq(sent, 0));
+    const goal = all(.{.{ "len", "Nat" }}, d.choose(fits, ok, err));
+    const proof = d.seq(.{
+        d.unfold(label),
+        d.intro(.{"len"}),
+        d.byCases("room", fits, d.seq(.{
+            d.simp(.{ .{ "ite_eq_left", "room" }, .{ "Nat.mod_eq_of_lt", "room" } }, null),
+            d.exact(.{ "And.intro", "True.intro", .{ "And.intro", "True.intro", .{ "Nat.le_of_lt_succ", "room" } } }),
+        }), d.simplify(.{"room"}, null)),
+    });
+    return .{
+        d.define(label, .{}, "Prop", goal),
+        d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),
+    };
+}
+
+// A full pool reaches the join only after appending one. No earlier
+// length or base is used to dereference the possibly relocated buffer.
+pub fn growthJoin(comptime label: []const u8, comptime id: usize, comptime delta: u64, comptime maximum: u64) [2]d.Decl {
+    const args = .{ .{ "used", "Nat" }, .{ "len", "Nat" }, .{ "capacityAfter", "Nat" } };
+    const full = d.eq("used", "len");
+    const grown = .{ "HAdd.hAdd", "len", delta };
+    const demand = imp(full, .{ "LE.le", grown, "capacityAfter" });
+    const size = d.choose(full, grown, "len");
+    const read = .{ "LT.lt", "used", size };
+    const advance = .{ "LE.le", .{ "Nat.succ", "used" }, size };
+    const post = d.both(read, d.both(advance, .{ "LE.le", size, "capacityAfter" }));
+    const goal = all(args, imp(.{ "LE.le", "used", "len" }, imp(.{ "LE.le", "len", "capacityAfter" }, imp(.{ "LE.le", "capacityAfter", maximum }, imp(demand, d.both(post, .{ "LE.le", size, maximum }))))));
+    const proof = d.seq(.{
+        d.unfold(label),
+        d.intro(.{ "used", "len", "capacityAfter", "partition", "old", "limit", "space" }),
+        d.byCases("equal", full, d.seq(.{
+            d.obtain("room", .{ "space", "equal" }),
+            d.simp(.{.{ "ite_eq_left", "equal" }}, null),
+            d.arithmetic,
+        }), d.seq(.{
+            d.simp(.{.{ "ite_eq_right", "equal" }}, null),
+            d.arithmetic,
+        })),
+    });
+    return .{
+        d.define(label, .{}, "Prop", goal),
+        d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),
+    };
+}
+
+// Only the full branch calls these helpers. The token map is arbitrary.
+// Track consumption at the cleanup call or transfer to the append call,
+// never both. The call contracts must give these operations that effect.
+pub fn growthCleanup(comptime label: []const u8, comptime id: usize, comptime cleanup: u64, comptime publish: u64, comptime acquired: u64) [2]d.Decl {
+    const args = .{ .{ "reserve", "Bool" }, .{ "create", "Bool" }, .{ "init", "Bool" }, .{ "token", imp("Nat", "Nat") } };
+    const room = d.eq("reserve", "true");
+    const made = d.eq("create", "true");
+    const ready = d.eq("init", "true");
+    const issued = d.choose(room, d.choose(made, 1, 0), 0);
+    const destroyed = d.choose(room, d.choose(made, d.choose(ready, 0, 1), 0), 0);
+    const appended = d.choose(room, d.choose(made, d.choose(ready, 1, 0), 0), 0);
+    const accounted = d.eq(.{ "HAdd.hAdd", destroyed, appended }, issued);
+    const freed = imp(d.eq(destroyed, 1), d.eq(.{ "token", cleanup }, .{ "token", acquired }));
+    const sent = imp(d.eq(appended, 1), d.eq(.{ "token", publish }, .{ "token", acquired }));
+    const selected = d.eq(appended, d.choose(d.both(room, d.both(made, ready)), 1, 0));
+    const goal = all(args, d.both(accounted, d.both(freed, d.both(sent, selected))));
+    const proof = d.seq(.{
+        d.unfold(label),
+        d.intro(.{ "reserve", "create", "init", "token" }),
+        d.cases("reserve"),
+        d.each(d.cases("create")),
+        d.each(d.cases("init")),
+        d.each(d.simplify(.{}, null)),
+    });
+    return .{
+        d.define(label, .{}, "Prop", goal),
+        d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),
+    };
+}
+
+// Compose the successful paths. The backing cells after reserve may be
+// an entirely different mapping. The resizer owes us equality only on
+// the old prefix and room for the low word actually sent. Creation owes
+// us one defined item. No assumption supplies the index bound at join.
+pub fn growthRead(comptime label: []const u8, comptime id: usize, comptime delta: u64, comptime maximum: u64) [2]d.Decl {
+    const mapping = imp("Nat", "Nat");
+    const args = .{
+        .{ "used", "Nat" },     .{ "len", "Nat" },     .{ "cap", "Nat" },  .{ "afterCap", "Nat" },
+        .{ "before", mapping }, .{ "after", mapping }, .{ "item", "Nat" }, .{ "valid", pred },
+    };
+    const full = d.eq("used", "len");
+    const old = .{ "LT.lt", "i", "len" };
+    const initialized = all(.{index}, imp(old, .{ "valid", .{ "before", "i" } }));
+    const total = .{ "HAdd.hAdd", "len", delta };
+    const modulus = .{ "Nat.succ", maximum };
+    const fits = .{ "LT.lt", total, modulus };
+    const low = .{ "HMod.hMod", total, modulus };
+    const frame = all(.{index}, imp(old, d.eq(.{ "after", "i" }, .{ "before", "i" })));
+    const grants = imp(full, d.both(fits, d.both(.{ "LE.le", low, "afterCap" }, d.both(frame, .{ "valid", "item" }))));
+    const cap = d.choose(full, "afterCap", "cap");
+    const size = d.choose(full, total, "len");
+    const last = .{ "HSub.hSub", total, 1 };
+    const write = d.choose(d.eq("i", last), "item", .{ "after", "i" });
+    const at = d.choose(full, write, .{ "before", "i" });
+    const ready = all(.{index}, imp(.{ "LT.lt", "i", size }, .{ "valid", at }));
+    const bound = d.both(.{ "LT.lt", "used", size }, d.both(.{ "LE.le", size, cap }, .{ "LE.le", size, maximum }));
+    const post = d.both(bound, ready);
+    const pre = imp(.{ "LE.le", "len", "cap" }, imp(.{ "LE.le", "cap", maximum }, imp(initialized, imp(grants, post))));
+    const goal = all(args, imp(.{ "LE.le", "used", "len" }, pre));
+    const proof = d.seq(.{
+        d.unfold(label),
+        d.intro(.{ "used", "len", "cap", "afterCap", "before", "after", "item", "valid", "partition", "room", "limit", "prior", "grants" }),
+        d.byCases("hit", full, d.seq(.{
+            d.obtain("ok", .{ "grants", "hit" }),
+            d.obtain("fits", "ok.1"),
+            d.obtain("space", "ok.2.1"),
+            d.simp(.{.{ "Nat.mod_eq_of_lt", "fits" }}, "space"),
+            d.simp(.{.{ "ite_eq_left", "hit" }}, null),
+            d.constructor,
+            d.arithmetic,
+            d.intro(.{ "i", "bound" }),
+            d.split(d.exact("ok.2.2.2"), d.seq(.{
+                d.lemma("earlier", d.claim(old, d.arithmetic)),
+                d.rewrite(.{.{ "ok.2.2.1", "i", "earlier" }}),
+                d.exact(.{ "prior", "i", "earlier" }),
+            })),
+        }), d.seq(.{
+            d.simp(.{.{ "ite_eq_right", "hit" }}, null),
+            d.constructor,
+            d.arithmetic,
+            d.exact("prior"),
+        })),
+    });
+    return .{
+        d.define(label, .{}, "Prop", goal),
+        d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),
+    };
+}

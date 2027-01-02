@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import zlib
 
-from . import (access_allocation, access_callback, access_capture, access_control, access_fill, access_frame,
+from . import (access_allocation, access_callback, access_capture, access_control, access_fill, access_frame, access_growth,
                access_issuer, access_loan, access_parent, access_project, access_relay, access_request, access_result,
                access_route, access_scalar, access_search,
                access_text, access_total, air_host, call_closure)
@@ -95,6 +95,7 @@ def propagate_results(bodies, saved):
 def read_graph(project, path):
     header, bodies, config, files = {}, {}, None, {}
     saved, uses, control, returned, issuers = {}, {}, {}, {}, set()
+    growth = {}
     schema = None
     for raw, r in access_capture.read(path, header):
         schema = schema or r["schema"]
@@ -139,6 +140,8 @@ def read_graph(project, path):
                 issuers.add(key)
                 if key not in returned:
                     returned[key] = saved.get(key) or zlib.compress(raw, 1)
+            if access_growth.candidate(r):
+                growth[key] = returned.get(key) or saved.get(key) or zlib.compress(raw, 1)
             error_leaf = (access_capture.version(r) >= 9 and not body.calls and not body.barrier and
                           len(body.params) == 2 and body.params[1][1] == "error_set")
             if ((body.calls or error_leaf) and access_capture.version(r) >= 8 and
@@ -166,6 +169,8 @@ def read_graph(project, path):
                 returned[key] = stream
     for key in bound:
         bodies[key].source_bound = True
+    for key, stream in growth.items():
+        bodies[key].growth = stream
     for key in issuers:
         bodies[key].issuer = True
     for key, stream in returned.items():
@@ -411,6 +416,7 @@ def report(bodies, bound, entries):
     result.update(access_parent.derive(bodies, result, projections))
     result.update(access_route.derive(bodies, result))
     result.update(access_issuer.derive(bodies, result))
+    result.update(access_growth.derive(bodies, result))
     result.update(access_search.derive(bodies, active, result))
     if projections:
         result["controlBoundary"] = (
@@ -672,6 +678,10 @@ def run(opts, publish):
             print(f"Immutable methods at calls · {len(data['methodArguments'])} member references · "
                   f"{len({v['target'] for v in data['methodArguments']})} distinct targets")
             print("  " + data["issuerBoundary"])
+        if "capacityPaths" in data:
+            print(f"List growth · {len(data['capacityPaths'])} checked index joins · "
+                  f"{sum(len(r['requires']) for r in data['capacityPaths'].values())} open helper sites")
+            print("  " + data["capacityBoundary"])
         if "functionStores" in data:
             methods = data["functionStores"]
             print(f"Stored function addresses · {len(methods)} sites · "
