@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from . import (access_callback, access_control, access_frame, access_growth, access_issuer, access_parent, access_relay,
+from . import (access_callback, access_context, access_control, access_frame, access_growth, access_issuer, access_parent, access_relay,
                access_route, access_search, access_text, access_total)
 from .access_fill import WIDTH as FILL_WIDTH
 from .capture import require
@@ -434,6 +434,7 @@ def check_population(data, bodies, entries):
         need = active[k]
         missing = {p: m for p, m in need.items()
                    if p in bodies[k].minima or (bodies[k].enclosing and p == bodies[k].enclosing["position"])
+                   or (bodies[k].context and p == bodies[k].context["position"])
                    or grant.get(p) != (WRITE if m == STORE else m)}
         verdict = "missing foreign premise" if missing else "conditional typed accesses"
         roots[name] = dict(id=k, status=verdict, missing=missing, supplied=grant, requires=need)
@@ -602,6 +603,7 @@ def bindings(data, bodies=None, entries=None, *, project_scope=None):
     result.update(access_callback.bindings(data, bodies))
     result.update(access_parent.bindings(data, bodies, projected))
     result.update(access_route.bindings(data, bodies))
+    result.update(access_context.bindings(data, bodies, projected))
     result.update(access_issuer.bindings(data, bodies))
     result.update(access_growth.bindings(data, bodies))
     if project_scope or "projectInventory" in data or "evmcMethods" in data:
@@ -846,6 +848,16 @@ def statement(rows):
             state = mk("both", app("LE.le", at, "i"), mk("both", skipped, mk("both", read, callers)))
             invariant = mk("all", app(app("i", "Nat")), mk("implies", app("LE.le", "i", pos), state))
             return mk("both", app("LE.le", pos, length), mk("all", args, invariant))
+        if kind == "typedContext":
+            relation = mk("implies", "Nat", mk("implies", "Nat", "Prop"))
+            args = app(app("address", "Nat"), app("token", "Nat"), app("grant", mk("implies", "Nat", relation)))
+            opaque, precise = mk("eq", pos[1], length[1]), mk("eq", pos[0], length[0])
+            pair = app("Prod.mk", "address", "token")
+            decoded = mk("if", opaque, pair, app("Prod.mk", 0, 0))
+            pre = app("grant", pos[0], "address", "token")
+            post = app("grant", length[0], app("Prod.fst", decoded), app("Prod.snd", decoded))
+            transfer = mk("implies", pre, mk("both", mk("eq", decoded, pair), post))
+            return mk("both", opaque, mk("both", precise, mk("all", args, transfer)))
         if kind == "appendOne":
             args = app(app("len", "Nat"), app("cap", "Nat"), app("cells", mk("implies", "Nat", "Nat")),
                        app("input", "Nat"), app("valid", mk("implies", "Nat", "Prop")))
@@ -1387,6 +1399,11 @@ def instantiate(groups):
             if kind == "search":
                 require(all(type(v) is int and 0 <= v < 2**64 for v in (x, n)), "invalid search extent")
                 expr.append(f'searchAt("{label}",{i},{x},{n})')
+                continue
+            if kind == "typedContext":
+                require(len(x) == len(n) == 2 and all(access_callback.index(v) for v in (*x, *n)),
+                        "bad context types")
+                expr.append(f'typedContext("{label}",{i},{x[0]},{x[1]},{n[0]},{n[1]})')
                 continue
             if kind == "growthCleanup":
                 require(len(x) == 2 and all(access_callback.index(v) for v in (*x, n)), "bad growth operand")

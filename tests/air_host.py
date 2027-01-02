@@ -47,11 +47,48 @@ class Host(unittest.TestCase):
         modes = Counter(mode for e in self.entries if e["pointers"] for mode, _ in e["pointers"].values())
         self.assertEqual(modes, dict(read=74, write=17, borrow=42, callback=23, release=31))
 
+    def test_unchanged_typed_context_routes(self):
+        _, b, _, bound = air_access.read_graph(PROJECT, ROOT / "tests/shared-context/air")
+        self.assertEqual(set(b), bound)
+        d = air_access.report(b, bound, {})
+        targets = {434950: 5, 490798: 5, 1302214: 4, 1839611: 6, 2190243: 5}
+        self.assertEqual(d["conditionalBodies"], sorted(targets))
+        self.assertEqual(set(d["contextRequirements"]), bound)
+        self.assertEqual(Counter(x["target"] for x in d["contextCalls"]), targets)
+        groups = call_closure.bindings(d, b)
+        for site in d["contextCalls"]:
+            k, pc, dst = site["caller"], site["at"], site["target"]
+            self.assertEqual(site["status"], "prefix")
+            self.assertEqual(d["contextRequirements"][k]["via"], dst)
+            self.assertEqual(d["contextRequirements"][dst]["returnAt"], 2)
+            self.assertTrue(site["evidence"]["forwarded"])
+            self.assertEqual(d["records"][k]["prefix"]["transfers"], [[pc, 0, 0, "read"]])
+            ty = b[dst].result_type
+            self.assertEqual(site["returned"], dict(root=0, type=ty, path=("context",)))
+            self.assertEqual(groups[site["claim"]], ("typedContext", (ty[0], 753), (ty[0], 753)))
+        self.assertEqual(d["records"][434931]["open"], (15, "indirect or foreign call"))
+        with tempfile.TemporaryDirectory() as folder:
+            replay = call_closure.verify(Path(folder), 120, groups)
+        self.assertEqual(replay["replay"], "kernel replay accepted 53")
+        for edit in (lambda x: x["contextCalls"][0]["returned"].update(root=1),
+                     lambda x: x["contextRequirements"][434931].update(via=490798),
+                     lambda x: x["records"][434931]["prefix"]["instantiations"][3].update(root=1),
+                     lambda x: x["records"][434950]["result"].update(path=())):
+            copy = deepcopy(d)
+            edit(copy)
+            with self.assertRaises(Unsupported):
+                call_closure.bindings(copy, b)
+
     def test_evmc_returns_and_selection(self):
         _, b, _, bound = air_access.read_graph(PROJECT, ROOT / "tests/evmc-pool/air")
         self.assertEqual(set(b) - bound, {135, 8860, 238115, 238122, 238140})
         d = air_access.report(b, bound, {})
         self.assertEqual(d["conditionalBodies"], [8860, 38372])
+        self.assertEqual(set(d["contextRequirements"]), {6547, 514645, 514647})
+        self.assertEqual(d["contextRequirements"][6547]["position"], 7)
+        self.assertEqual(d["contextRequirements"][6547]["at"], 11)
+        self.assertEqual(d["contextRequirements"][514645]["object"], (4580, "one", 3781, False, False, True))
+        self.assertEqual(d["contextCalls"], [])
         self.assertEqual([(m["caller"], m["at"], m["position"], m["callee"], m["field"], m["target"],
                            m["parameter"], m["dispatch"]) for m in d["methodArguments"]],
                          [(6547, 141, 2, 238365, i, target, "exact", "open")

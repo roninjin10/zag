@@ -1609,3 +1609,33 @@ pub fn growthRead(comptime label: []const u8, comptime id: usize, comptime delta
         d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),
     };
 }
+
+// A representation-preserving pointer cast keeps address and generation.
+// The permission is indexed by the entire Zig pointer type, including
+// constness. An arbitrary opaque argument grants no such permission.
+pub fn typedContext(comptime label: []const u8, comptime id: usize, comptime supplied: u64, comptime erased: u64, comptime recovered: u64, comptime formal: u64) [2]d.Decl {
+    const args = .{ .{ "address", "Nat" }, .{ "token", "Nat" }, .{ "grant", imp("Nat", relation) } };
+    const matchesFormal = d.eq(erased, formal);
+    const precise = d.eq(supplied, recovered);
+    const packedPtr = .{ "Prod.mk", "address", "token" };
+    const decoded = d.choose(matchesFormal, packedPtr, .{ "Prod.mk", 0, 0 });
+    const pre = .{ "grant", supplied, "address", "token" };
+    const post = .{ "grant", recovered, .{ "Prod.fst", decoded }, .{ "Prod.snd", decoded } };
+    const transfer = imp(pre, d.both(d.eq(decoded, packedPtr), post));
+    const goal = d.both(matchesFormal, d.both(precise, all(args, transfer)));
+    const proof = d.seq(.{
+        d.unfold(label),
+        d.constructor,
+        d.refl,
+        d.constructor,
+        d.refl,
+        d.intro(.{ "address", "token", "grant", "authorized" }),
+        d.constructor,
+        d.refl,
+        d.exact("authorized"),
+    });
+    return .{
+        d.define(label, .{}, "Prop", goal),
+        d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),
+    };
+}

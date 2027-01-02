@@ -80,6 +80,7 @@ class Edge:
     literals: tuple = ()
     output: tuple | None = None
     projections: dict | None = None
+    erasure: dict | None = None
 
 
 @dataclass(slots=True)
@@ -102,6 +103,7 @@ class Body:
     function_stores: tuple = ()
     dispatch: dict = field(default_factory=dict)
     enclosing: dict | None = None
+    context: dict | None = None
     inverses: tuple = ()
     cancellations: dict = field(default_factory=dict)
     relay_exits: list = field(default_factory=list)
@@ -311,6 +313,10 @@ def analyze(r, checksum, results=None, specialized=None, writers=None, *, select
     if positions is None:
         positions = {}
         b.stop(-1, "runtime argument layout")
+    from . import access_context
+    if not b.inverses:
+        b.context = access_context.entry(r, positions, params)
+    erased = {}
     # Only one exact store dominates a recovered stack value. Any mutation
     # through an alias, derived field or call must be independently rejected.
     seen, origins, initialized, values, exits = set(), {}, {}, set(), {}
@@ -579,6 +585,18 @@ def analyze(r, checksum, results=None, specialized=None, writers=None, *, select
                         saved = initialized[(view.root, ())]
                         if saved and saved.ty == ty:
                             origins[pc] = saved
+            elif op == "ptr_cast" and b.context and pc == b.context["at"]:
+                # This access belongs to the recovered object. The typed
+                # premise is additional to a defined opaque representation.
+                p = b.context["position"]
+                src = ref(node[1])
+                if src != Origin(p, params[p]):
+                    b.stop(pc, "missing context argument")
+                else:
+                    obj = Origin(p, b.context["object"], ("context",))
+                    if demand(pc, READ, obj):
+                        origins[pc] = obj
+                        values.add(pc)
             elif op == "ptr_cast" and b.enclosing and pc == b.enclosing["cast"]:
                 # The additional alignment is supplied by the live parent,
                 # never by a pointer permission on the field in isolation.
@@ -646,6 +664,14 @@ def analyze(r, checksum, results=None, specialized=None, writers=None, *, select
                     unsigned.add(pc)
                     values.add(pc)
                     equal_word[pc] = equal_word.get(node[1], node[1])
+                elif (schema >= 13 and op == "ptr_cast" and ptr and not b.enclosing and
+                      order+1 < len(seq) and (witness := access_context.erasure(
+                          tab, positions, params, pc, seq[order+1])) and
+                      ptr == Origin(witness["root"], witness["object"])):
+                    # An erased pointer carries no usable origin except
+                    # as the actual of this single direct call.
+                    erased[seq[order+1]] = witness
+                    values.add(pc)
                 elif len(ty) == 6:
                     b.stop(pc, "pointer reinterpretation")
             elif op == "optional_payload":
@@ -924,6 +950,14 @@ def analyze(r, checksum, results=None, specialized=None, writers=None, *, select
                     ptr if ptr and (ptr.root >= 0 or ready(ptr)) else None
                     for p, ptr in enumerate(actual)), tuple(count_arg(k) for k in argv),
                     tuple(count_floor(ptr, bounded) for ptr in actual) if bounded else ()))
+                if pc in erased:
+                    edge = b.calls[-1]
+                    edge.erasure = erased[pc]
+                    p = edge.erasure["position"]
+                    obj = Origin(edge.erasure["root"], edge.erasure["opaque"], ("erased",))
+                    edge.actual = edge.actual[:p] + (obj,) + edge.actual[p+1:]
+                if results and target in results and not b.inverses and not b.context and pc not in erased:
+                    b.context = access_context.forwarding(r, positions, params, pc, results[target][1])
                 if layouts:
                     b.calls[-1].projections = access_parent.projections(tab, layouts, argv, actual, origins)
                 if v7 and before_loop and not b.barrier and writers and target in writers:
@@ -1093,8 +1127,10 @@ def analyze(r, checksum, results=None, specialized=None, writers=None, *, select
         if (mode == STORE and p >= 0 and single(params[p]) and not params[p][3] and not params[p][4]
                 and b.local == {p: STORE} and positions.get(tab[store][1]) == p):
             b.writer = (p, params[p][0], store)
-    if b.enclosing and isinstance(b.post, Origin):
-        # A child pointer postcondition cannot stand for the parent.
+    if isinstance(b.post, Origin) and (b.enclosing or (
+            ("context" in b.post.path or "erased" in b.post.path) and b.post != access_context.returned(b.context))):
+        # Only the exact helper exports a recovered pointer. Independently
+        # derived returns must survive later discovery of a context premise.
         b.post = None
     b.calls.sort(key=lambda e: e.pc)
     b.instructions = len(seen)

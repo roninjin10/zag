@@ -1076,6 +1076,61 @@ the filename rule above with 135, 6547, 8860, 38302, 38305, 38372,
 134767, 238115, 238122, 238140, 238365, 454067, 514645 and 514647.
 Five of these are library bodies outside Guillotine's source tree.
 
+## Trace a typed object through anyopaque
+
+```sh
+./zag check-access tests/context-example --air tests/context-example/air
+./zag check-access "$GUILLOTINE" --air tests/shared-context/air --record /tmp/contexts.json
+```
+
+In the [example](../tests/context-example/src/root.zig), `inspect` and
+`update` recover a pointer from an opaque argument. Reading requires a
+live initialized object of that exact type. Updating it also requires
+exclusive access. A typed caller can supply this premise by passing its
+parameter through an immediate cast. Identical layout alone is insufficient.
+`read` and `write` pass. The call in `pass` passes before a later open
+indirect call. The argument of `erased` carries no typed evidence and
+the call stays open. Rebuild the example from its `src` directory with the
+V13 compiler and the same flags as the guard example.
+
+Guillotine also uses tiny accessors that take an opaque parameter,
+cast it and return it. The shared fixture contains five accessors and
+their 25 project callers in Arc, Tempo, Monad and the database reader.
+Each caller passes its original parameter to an accessor before any
+other effect apart from spilling unrelated parameters. The checker moves
+the exact object requirement back to that caller. All 25 calls have
+conditional prefix checks. Each of the 25 callers still has an open body.
+For example, Arc's `sload#434931` calls `of#434950` at instruction 3.
+Its call through a loaded function at instruction 15 remains open.
+The 30 source-bound records replay 53 claims including the three graph
+rules. To extract this fixture from the shared V13 capture, keep these
+five accessors and all their direct callers. Retain the original lines
+and the filename convention used for the pool fixture.
+
+| Accessor ID | Caller count |
+| --- | --- |
+| 434950 | 5 |
+| 490798 | 5 |
+| 1302214 | 4 |
+| 1839611 | 6 |
+| 2190243 | 5 |
+
+`contextRequirements` records the opaque and recovered pointer types,
+formal position and cast or accessor call. A `via` entry is an additional
+precondition for that caller. Even a matching host read or update grant
+cannot supply it. `contextCalls` lists resolved incoming sites including
+those left open. For checked sites, the structural replay checks exact
+arguments, control order, the returned origin when applicable and the
+separate mode transfer. Only the exact cast-and-return helper can export
+the recovered pointer as a postcondition.
+
+[CallClosure.zag](../lib/CallClosure.zag) checks type identity including
+constness and transports a permission indexed by address and borrow
+token. This models a cast as preserving both. Linking that model to the
+captured Zig operation is trusted. Initialization, alignment, lifetime
+and separation remain obligations on the calling path. These checks
+give no dispatch or lifetime guarantee for a pointer stored in a table.
+
 ## Check both paths to an indexed read
 
 Look up `capacityPaths["454067"]` in the pool receipt. The selector

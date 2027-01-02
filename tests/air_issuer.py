@@ -48,7 +48,9 @@ class Issuers(unittest.TestCase):
         self.assertEqual((pub["source"], pub["store"], pub["child"], pub["publish"], pub["guard"]),
                          (2, 12, 17, 18, 21))
         self.assertEqual(pub["consumer"], d["guardedParents"][0]["claim"])
-        self.assertEqual(d["conditionalBodies"], [219, 233])
+        self.assertEqual(d["conditionalBodies"], [215, 219, 233])
+        self.assertEqual(d["contextRequirements"][215]["object"], b[219].params[0])
+        self.assertEqual(d["contextCalls"], [])
         self.assertEqual(d["records"][219]["requires"], {0: "read"})
         groups = call_closure.bindings(d, b)
         self.assertEqual(groups["NestedResult219"], ("nestedProjection", row["embedding"], row["layout"]))
@@ -56,7 +58,7 @@ class Issuers(unittest.TestCase):
         self.assertEqual(groups["PreserveProjectionOrOOM"], ("forwardProjection", 0, 1))
         with tempfile.TemporaryDirectory() as tmp:
             result = call_closure.verify(Path(tmp), 120, groups)
-        self.assertEqual(result["replay"], "kernel replay accepted 15")
+        self.assertEqual(result["replay"], "kernel replay accepted 19")
 
     def test_named_constant_only_at_this_call(self):
         b, d = read()

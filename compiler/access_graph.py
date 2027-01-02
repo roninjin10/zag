@@ -6,7 +6,7 @@ is intentionally absent here, including when a Zig call targets an export.
 """
 from collections import defaultdict, deque
 
-from . import access_parent, access_scalar
+from . import access_context, access_parent, access_scalar
 from .access_body import READ, WRITE, STORE, UPDATE, merge, region, counted, fixed_span
 from .capture import require
 
@@ -59,6 +59,9 @@ def transfer(body, edge, callee, needs):
     """
     if len(edge.actual) != len(callee.params):
         return None, "argument count"
+    if ((callee.context or edge.erasure) and (edge.pc in body.scalar_sites or edge.pc in body.dispatch
+            or not access_context.supplies(edge, callee, body))):
+        return None, "unproved typed context"
     if callee.enclosing and not access_parent.supplies(edge, callee):
         return None, "unproved enclosing object"
     if body.immutable and any(not immutable_slot(body, edge, callee, p, needs.get(p))
@@ -228,10 +231,17 @@ def audit_obligations(bodies, active, body, required, local, calls, end=None):
             "missing local permission")
     for e in calls:
         if e.pc in body.scalar_sites:
+            require(not e.erasure and not bodies[e.target].context, "scalar context transfer")
             continue
         require(e.target in active, "certificate is not closed under calls")
         callee = bodies[e.target]
         require(len(e.actual) == len(callee.params), "certificate arity mismatch")
+        if callee.context or e.erasure:
+            require(access_context.passes(body, e, callee) or
+                    (callee.context and e.erasure and e.pc not in body.dispatch and
+                     access_context.supplies(e, callee) and e.erasure["root"] < len(body.params) and
+                     body.params[e.erasure["root"]] == callee.context["object"]),
+                    "missing typed context at call")
         if callee.enclosing:
             require(access_parent.supplies(e, callee), "missing enclosing object at call")
         require(all(immutable_slot(body, e, callee, p, active[e.target].get(p))

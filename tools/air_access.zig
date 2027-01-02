@@ -3,7 +3,7 @@
 // compiler actually producing the projection. All other IDs are local.
 comptime {
     if (@backingInt(InternPool.Index.u32_type) != 7 or @backingInt(InternPool.Index.usize_type) != 15 or
-        @backingInt(InternPool.Index.bool_type) != 33) @compileError("unexpected Zig primitive indices");
+        @backingInt(InternPool.Index.anyopaque_type) != 32 or @backingInt(InternPool.Index.bool_type) != 33) @compileError("unexpected Zig primitive indices");
 }
 
 // The first column is a build-local Zig intern pool type identity.

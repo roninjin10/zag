@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import zlib
 
-from . import (access_allocation, access_callback, access_capture, access_control, access_fill, access_frame, access_growth,
+from . import (access_allocation, access_callback, access_capture, access_context, access_control, access_fill, access_frame, access_growth,
                access_issuer, access_loan, access_parent, access_project, access_relay, access_request, access_result,
                access_route, access_scalar, access_search,
                access_text, access_total, air_host, call_closure)
@@ -133,7 +133,8 @@ def read_graph(project, path):
                 saved[key] = zlib.compress(raw, 1)
             if access_capture.version(r) >= 10 and (
                     access_text.candidate(r) or access_search.candidate(r) or body.post in ("aggregate", "record")
-                    or body.function_stores or access_callback.candidate(r) or body.inverses
+                    or body.function_stores or access_callback.candidate(r) or body.inverses or body.context
+                    or any(e.erasure for e in body.calls)
                     or any(e.projections for e in body.calls)):
                 returned[key] = saved.get(key) or zlib.compress(raw, 1)
             if access_issuer.candidate(r):
@@ -160,7 +161,8 @@ def read_graph(project, path):
     require(bound, "no project source matches the capture")
     propagate_results(bodies, saved)
     for key, stream in saved.items():
-        if any(e.projections or (e.target in bodies and bodies[e.target].enclosing) for e in bodies[key].calls):
+        if bodies[key].context or any(e.projections or (e.target in bodies and bodies[e.target].enclosing)
+                                      for e in bodies[key].calls):
             returned[key] = stream
     if any(b.relay_exits for b in bodies.values()):
         for key, stream in saved.items():
@@ -354,6 +356,7 @@ def report(bodies, bound, entries):
         if k in active:
             missing = {p: op for p, op in active[k].items()
                        if p in bodies[k].minima or (bodies[k].enclosing and p == bodies[k].enclosing["position"])
+                       or (bodies[k].context and p == bodies[k].context["position"])
                        or permissions.get(p) != (WRITE if op == STORE else op)}
             status = "missing foreign premise" if missing else "conditional typed accesses"
             roots[name] = dict(id=k, status=status, missing=missing, supplied=permissions, requires=active[k])
@@ -415,6 +418,7 @@ def report(bodies, bound, entries):
     result.update(access_callback.derive(bodies, active, bound, records))
     result.update(access_parent.derive(bodies, result, projections))
     result.update(access_route.derive(bodies, result))
+    result.update(access_context.derive(bodies, result, projections))
     result.update(access_issuer.derive(bodies, result))
     result.update(access_growth.derive(bodies, result))
     result.update(access_search.derive(bodies, active, result))
@@ -670,6 +674,11 @@ def run(opts, publish):
                   f"{sum('read' in s for s in routes)} subsequent reads · "
                   f"{len(data['otherParentRoutes'])} other calls")
             print("  " + data["routeBoundary"])
+        if "contextBoundary" in data:
+            sites = data["contextCalls"]
+            print(f"Typed context entries · {len(data['contextRequirements'])} premises · "
+                  f"{sum('claim' in s for s in sites)} of {len(sites)} caller sites checked")
+            print("  " + data["contextBoundary"])
         if "issuerBoundary" in data:
             print(f"Enclosing producers · {len(data['projectionResults'])} success results · "
                   f"{len(data['projectionWrappers'])} forwarding wrappers · "

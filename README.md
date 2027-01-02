@@ -83,6 +83,8 @@ a proof. [Follow a pool allocation](docs/air-access.md#follow-the-origin-of-an-e
 through its success and error returns, and inspect the callbacks passed
 in a named constant table. [Check the pool index](docs/air-access.md#check-both-paths-to-an-indexed-read)
 after reuse or growth, including the caller store that initializes a new cell.
+[Trace a typed object through `*anyopaque`](docs/air-access.md#trace-a-typed-object-through-anyopaque)
+to see what each caller has to establish before an adapter can recover a pointer.
 
 For resolved interprocedural checks, [check-air](docs/air.md) compiles
 Guillotine’s nine upstream verification units unchanged. It checks the
