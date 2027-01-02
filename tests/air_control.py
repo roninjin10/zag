@@ -33,6 +33,20 @@ def source(name):
 
 
 class Control(unittest.TestCase):
+    def test_full_inventory_even_after_barrier_without_return_proofs(self):
+        bodies, ids, data = fixture()
+        self.assertFalse(any(b.returned for b in bodies.values()))
+        row = data["records"][ids["after"]]
+        self.assertEqual([pc for pc, _ in row["calls"]], [2, 4])
+        for edit in (lambda r: r["calls"][1].__setitem__(1, None),
+                     lambda r: r["calls"][1].__setitem__(0, 7),
+                     lambda r: r["calls"].reverse(),
+                     lambda r: r.update(instructions=r["instructions"] + 1)):
+            changed = deepcopy(data)
+            edit(changed["records"][ids["after"]])
+            with self.assertRaisesRegex(ValueError, "instruction or call inventory"):
+                call_closure.bindings(changed, bodies)
+
     def test_replay(self):
         bodies, ids, data = fixture()
         self.assertEqual(set(data["conditionalBodies"]), {ids[k] for k in ("peek", "poke", "byte")})

@@ -1139,3 +1139,54 @@ pub fn searchAt(comptime label: []const u8, comptime id: usize, comptime count: 
         d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),
     };
 }
+
+// A return may pass through an arbitrary number of wrappers. Logical
+// fields have stable identities. Nothing is asserted about padding or
+// about the objects to which pointer-valued fields may refer.
+pub fn forwardFields(comptime label: []const u8, comptime id: usize) [2]d.Decl {
+    const map = imp("Nat", "Nat");
+    const args = .{
+        .{ "ty", map },                     .{ "field", imp("Nat", map) }, .{ "active", pred },
+        .{ "valid", imp("Nat", relation) }, .{ "n", "Nat" },
+    };
+    const slot = .{.{ "j", "Nat" }};
+    const live = .{ "active", "j" };
+    const first = .{ "field", 0, "j" };
+    const here = .{ "field", "i", "j" };
+    const after = .{ "field", next, "j" };
+    const initial = all(slot, imp(live, .{ "valid", .{ "ty", 0 }, "j", first }));
+    const unchanged = all(slot, imp(live, d.eq(after, here)));
+    const step = d.both(d.eq(.{ "ty", next }, .{ "ty", "i" }), unchanged);
+    const links = all(.{index}, imp(.{ "LT.lt", "i", "n" }, step));
+    const ready = d.both(d.eq(here, first), .{ "valid", .{ "ty", "i" }, "j", here });
+    const kept = d.both(d.eq(.{ "ty", "i" }, .{ "ty", 0 }), all(slot, imp(live, ready)));
+    const result = all(.{index}, imp(.{ "LE.le", "i", "n" }, kept));
+    const goal = all(args, imp(initial, imp(links, result)));
+    const proof = d.seq(.{
+        d.unfold(label),
+        d.intro(.{ "ty", "field", "active", "valid", "n", "initial", "links", "i" }),
+        d.induction("i", .{}),
+        d.branch(.{"zero"}, d.seq(.{
+            d.intro(.{"bound"}),
+            d.constructor,
+            d.refl,
+            d.intro(.{ "j", "live" }),
+            d.exact(.{ "And.intro", "rfl", .{ "initial", "j", "live" } }),
+        })),
+        d.branch(.{ "succ", "i", "ih" }, d.seq(.{
+            d.intro(.{"bound"}),
+            d.obtain("prior", .{ "ih", d.by(d.arithmetic) }),
+            d.obtain("link", .{ "links", "i", "bound" }),
+            d.rewrite(.{"link.1"}),
+            d.constructor,
+            d.exact("prior.1"),
+            d.intro(.{ "j", "live" }),
+            d.rewrite(.{.{ "link.2", "j", "live" }}),
+            d.exact(.{ "prior.2", "j", "live" }),
+        })),
+    });
+    return .{
+        d.define(label, .{}, "Prop", goal),
+        d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),
+    };
+}

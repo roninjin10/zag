@@ -390,6 +390,52 @@ also stays open. In `noPointeePermission` the raw pointer field lacks
 a verified origin for the read. The fixture contains three direct
 constructors, six checked calls to them and three covered result stores.
 
+## Track a struct through wrappers
+
+```sh
+./zag check-access tests/return-example --air tests/return-example/air \
+  --record /tmp/returns.json
+```
+
+In the [example](../tests/return-example/src/root.zig), `seed` fills
+both logical fields of a fresh hidden return slot. The first field
+contains a pointer. The second holds an index. `first` and `relay`
+return the result unchanged. Both exits of `selected` return one of
+these values. Zag can now justify storing that result on the stack
+and passing it to the reader at `position`. The read through the
+pointer in `noPointee` remains open. The undefined arm of `incomplete`
+prevents its caller `partial` from assuming initialization.
+
+The V10 analysis starts with no assumed forwarded results. A summary
+requires a defined direct constructor or an exact typed call result at
+every normal exit. The checker reconciles the exits with the full AIR
+instruction table and checks that the forwarding chain ends in
+constructors. A cycle cannot supply its own initialization. The current
+selection rule accepts up to 64 exits. Longer chains of wrappers can
+have any finite depth. A prefix can use a summary but cannot export one.
+
+The receipt lists `forwardedResults` with return, call and target IDs
+and any direct constructors. `forwardedStores` records the destination
+operand, root, path and element type for each covered copy. Replay
+reconstructs the complete call inventory, admitted bodies and prefixes,
+including those selected by control flow. It checks the consumer's
+store against the captured instructions. It still trusts Zig's operand
+typing, structure, field layout and SSA dominance.
+
+`FieldPreservation` in [CallClosure.zag](../lib/CallClosure.zag)
+quantifies over a sequence of types, logical field values, active fields
+and a validity predicate. Given valid initial fields and equality of the
+types and active values at each step, induction preserves each original
+field and its validity at every position. The structural checker supplies
+the correspondence to AIR. The kernel also checks each selection, type
+equality and direct construction. Padding, pointee lifetime, external
+ownership and termination remain separate obligations.
+
+The example checks thirteen of fifteen bodies, five wrappers, eight call
+sites including prefixes and four stores. It replays 25 kernel claims.
+Use the fixture capture command with `-fstrip` and fresh caches in
+`tests/return-example/src` to regenerate the inputs.
+
 ## Carry defined values through optional and error paths
 
 ```sh

@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from . import access_control, access_frame, access_search, access_text, access_total
+from . import access_control, access_frame, access_relay, access_search, access_text, access_total
 from .access_fill import WIDTH as FILL_WIDTH
 from .capture import require
 from .comptime import plan_section
@@ -379,25 +379,43 @@ def predecessor_paths(data, bodies):
 
 def check_population(data, bodies, entries):
     """Recompute admission from the captured graph, never from a receipt flag."""
-    from .access_graph import solve
+    from .access_graph import prefixes, scope_counts, solve
     from .access_body import STORE, WRITE
+    from .access_evidence import prefix_record
     from .air_check import encoded
 
     graph = data["records"]
     require(graph.keys() == bodies.keys(), "changed AIR body population")
     active, stopped = solve(bodies)
+    partial = prefixes(bodies, active)
+    projections = access_control.extend(bodies, active, partial)
+    bound = {k for k, b in bodies.items() if b.source_bound}
     require(encoded(data["conditionalBodies"]) == encoded(sorted(active)), "changed admitted bodies")
     for k, b in bodies.items():
         row = graph[k]
         require(row["sourceBound"] is b.source_bound and row["record"] == b.record and
                 row["name"] == b.name and row["source"] == b.source and row["sourceSha256"] == b.sha,
                 "changed source binding")
+        require(type(row["instructions"]) is int and row["instructions"] == b.instructions and
+                encoded(row["calls"]) == encoded([[e.pc, e.target] for e in b.calls]),
+                "changed AIR instruction or call inventory")
+        require(("prefix" in row) == (k in partial) and ("control" in row) == (k in projections),
+                "changed checked prefix population")
+        if k in partial:
+            proof = b
+            if k in projections:
+                proof, control = projections[k]
+                require(encoded(control) == encoded(row["control"]), "changed control footprint")
+            require(encoded(prefix_record(bodies, active, proof, partial[k])) == encoded(row["prefix"]),
+                    "incorrect projected evidence" if k in projections else "changed checked prefix")
         if k in active:
             require("open" not in row and encoded(row["requires"]) == encoded(active[k]),
                     "changed admission or requirements")
         else:
             require("requires" not in row and encoded(row["open"]) == encoded(stopped[k]),
                     "changed open effect")
+    require(encoded(data["counts"]) == encoded(scope_counts(bodies, bound, entries, active, partial, projections)),
+            "changed AIR coverage counts")
     if entries is None:
         # Unit-level callers without a host policy must not supply roots.
         require(not data["entries"], "missing independent export bindings")
@@ -418,8 +436,7 @@ def check_population(data, bodies, entries):
 def bindings(data, bodies=None, entries=None):
     """Independently reconstruct each renaming from the checked graph."""
     if bodies is not None:
-        if any(b.returned for b in bodies.values()):
-            check_population(data, bodies, entries)
+        check_population(data, bodies, entries)
         immutable = []
         for k, caller in bodies.items():
             if not caller.immutable:
@@ -570,6 +587,7 @@ def bindings(data, bodies=None, entries=None):
     result.update(predecessor_paths(data, bodies))
     result.update(loan_paths(data))
     result.update(choice_paths(data))
+    result.update(access_relay.bindings(data, bodies))
     result.update(access_text.bindings(data, bodies))
     result.update(access_total.bindings(data, bodies))
     result.update(access_search.bindings(data, bodies))
@@ -618,11 +636,17 @@ def bindings(data, bodies=None, entries=None):
         if rec.get("result") == "record":
             direct_results += 1
             returns = rec.get("directReturns", [])
+            require(returns, "missing direct result")
+        else:
+            require("directReturns" not in rec and "normalExits" not in rec, "unmatched direct result")
+            returns = data.get("forwardedResults", {}).get(k, {}).get("constructors", [])
+        if returns:
             require(returns and len({r["at"] for r in returns}) == len(returns) and
                     len({(r["type"], r["arity"]) for r in returns}) == 1,
                     "missing or inconsistent direct returns")
             exits = sorted((r["at"], r["constructor"]) for r in returns)
-            require(tuple(exits) == rec.get("normalExits"), "incomplete normal return coverage")
+            if rec.get("result") == "record":
+                require(tuple(exits) == rec.get("normalExits"), "incomplete normal return coverage")
             for r in returns:
                 positions = [pos for pos, v in r["operands"] if type(v) is int and v not in {-1, -2}]
                 require(len(positions) == len(r["operands"]), "undefined aggregate operand")
@@ -636,8 +660,6 @@ def bindings(data, bodies=None, entries=None):
                 require(all(type(r[a]) is int and r[a] >= 0 for a in ("at", "constructor", "type")),
                         "invalid direct return identity")
                 result[name] = ("direct", (r["arity"], sorted(positions)), sizes)
-        else:
-            require("directReturns" not in rec and "normalExits" not in rec, "unmatched direct result")
         tables = dict(rec.get("staticTables", {}))
         guards = dict(rec.get("guardCeilings", {}))
         ceiling_count += len(guards)
@@ -755,6 +777,29 @@ def statement(rows):
 
     if isinstance(rows, tuple):
         kind, pos, length = rows
+        if kind == "relay":
+            natmap = mk("implies", "Nat", "Nat")
+            pred = mk("implies", "Nat", "Prop")
+            args = app(app("ty", natmap), app("field", mk("implies", "Nat", natmap)),
+                       app("active", pred), app("valid", mk("implies", "Nat", mk("implies", "Nat", pred))),
+                       app("n", "Nat"))
+            item, slot = app(app("i", "Nat")), app(app("j", "Nat"))
+            nxt = app("Nat.succ", "i")
+
+            def each(term):
+                return mk("all", slot, mk("implies", app("active", "j"), term))
+
+            def same(a, b):
+                return mk("eq", app("field", a, "j"), app("field", b, "j"))
+
+            def ready(i):
+                return app("valid", app("ty", i), "j", app("field", i, "j"))
+
+            step = mk("both", mk("eq", app("ty", nxt), app("ty", "i")), each(same(nxt, "i")))
+            links = mk("all", item, mk("implies", app("LT.lt", "i", "n"), step))
+            kept = mk("both", mk("eq", app("ty", "i"), app("ty", 0)), each(mk("both", same("i", 0), ready("i"))))
+            goal = mk("all", item, mk("implies", app("LE.le", "i", "n"), kept))
+            return mk("all", args, mk("implies", each(ready(0)), mk("implies", links, goal)))
         if kind == "search":
             args = app(app("table", mk("implies", "Nat", "Nat")), app("key", "Nat"))
             hit = mk("eq", app("table", "p"), "key")
@@ -1133,6 +1178,9 @@ def instantiate(groups):
     for i, (label, rows) in enumerate(groups.items(), start=len(CLAIMS)):
         if isinstance(rows, tuple):
             kind, x, n = rows
+            if kind == "relay":
+                expr.append(f'forwardFields("{label}",{i})')
+                continue
             if kind == "search":
                 require(all(type(v) is int and 0 <= v < 2**64 for v in (x, n)), "invalid search extent")
                 expr.append(f'searchAt("{label}",{i},{x},{n})')

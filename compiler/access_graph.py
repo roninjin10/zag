@@ -326,3 +326,56 @@ def reachable(bodies, roots):
         seen.add(k)
         pending.extend(edge.target for edge in bodies[k].calls if edge.target in bodies)
     return seen
+
+
+def scope_counts(bodies, bound, entries, active, partial, projections):
+    """Measure entire call inventories separately from checked prefixes."""
+    def counts(keys):
+        closed = keys & active.keys()
+        sites = known = checked = transferred = byvalue = 0
+        for k in keys:
+            for edge in bodies[k].calls:
+                sites += 1
+                if edge.target in bodies:
+                    known += 1
+                if k in closed:
+                    checked += 1
+                    byvalue += len(edge.actual)
+                    if edge.pc not in bodies[k].scalar_sites and active[edge.target]:
+                        transferred += 1
+        pieces = [partial[k][0] for k in keys if k in partial]
+        prefix_calls = sum(map(len, pieces))
+        prefix_transfer = sum(bool(active[e.target]) for k in keys if k in partial
+                              for e in partial[k][0] if e.pc not in bodies[k].scalar_sites)
+        coverage = {}
+        if projections:
+            paths = [projections[k][1] for k in keys if k in projections]
+            coverage.update(projectedBodies=len(paths), projectedSites=sum(len(p["additional"]) for p in paths))
+        scalar = sum(len(bodies[k].scalar_sites) for k in keys)
+        if scalar:
+            coverage.update(scalarSites=scalar, admittedScalarSites=sum(len(bodies[k].scalar_sites) for k in closed),
+                            prefixScalarSites=sum(e.pc in bodies[k].scalar_sites for k in keys
+                                                  if k in partial for e in partial[k][0]))
+        tables = sum(len(bodies[k].static_tables) for k in closed)
+        early_tables = 0
+        for k in keys & partial.keys():
+            current = projections[k][0] if k in projections else bodies[k]
+            early_tables += sum(pc in current.static_tables for pc, *_ in current.bounds[:partial[k][4]])
+        if tables or early_tables:
+            coverage.update(tableReads=tables, prefixTableReads=early_tables)
+        return dict(**coverage, bodies=len(keys), sourceBound=len(keys & bound), admitted=len(closed),
+                    open=len(keys) - len(closed), withEntryRequirements=sum(bool(active[k]) for k in closed),
+                    withLocalAccesses=sum(bool(bodies[k].events or bodies[k].static_tables) for k in closed),
+                    accesses=tables + sum(len(bodies[k].events) for k in closed),
+                    bounds=sum(len(bodies[k].bounds) for k in closed), directSites=known,
+                    unresolvedSites=sites-known, admittedDirectSites=checked, withPermissionTransfer=transferred,
+                    definedActuals=byvalue, resultSummaries=sum(bodies[k].post is not None for k in closed),
+                    instantiatedResults=sum(len(bodies[k].instantiations) for k in closed),
+                    prefixBodies=len(pieces), prefixDirectSites=prefix_calls,
+                    prefixTransfers=prefix_transfer, prefixBounds=sum(partial[k][4] for k in keys if k in partial),
+                    openDirectSites=known-checked-prefix_calls)
+    metrics = dict(all=counts(set(bodies)), source=counts(bound))
+    if entries:
+        keys = set(k for k, _ in entries.values())
+        metrics.update(entries=counts(keys), directClosure=counts(reachable(bodies, keys)))
+    return metrics

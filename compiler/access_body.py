@@ -93,6 +93,9 @@ class Body:
     events: list = field(default_factory=list)
     prefix: list = field(default_factory=list)
     control: bytes | None = None
+    result_type: tuple = ()
+    relay_exits: list = field(default_factory=list)
+    relay_stores: list = field(default_factory=list)
     result_layout: list | None = None
     returned: bytes | None = None
     source_bound: bool = False
@@ -234,7 +237,7 @@ def immutable_arguments(r, tab):
     return args
 
 
-def analyze(r, checksum, results=None, specialized=None, writers=None, *, selected=None, widen=None):
+def analyze(r, checksum, results=None, specialized=None, writers=None, *, selected=None, widen=None, result_types=None):
     params = tuple(map(kind, r["parameters"]))
     result = kind(r["result"])
     schema = version(r)
@@ -248,6 +251,7 @@ def analyze(r, checksum, results=None, specialized=None, writers=None, *, select
                 branches.setdefault(node[1], []).append((pos, node[2]))
     returns = []
     b = Body(r["name"], r["sourceFile"], r["sourceSha256"], checksum, params)
+    b.result_type = result
     b.scalar_sites = specialized or {}
     b.static_extents = schema >= 5
     tab, main = r["instructions"], r["body"]
@@ -459,6 +463,8 @@ def analyze(r, checksum, results=None, specialized=None, writers=None, *, select
             elif op in ("store", "store_safe"):
                 dst, src = node[1:]
                 ptr, val = ref(dst), ref(src)
+                if ptr and b.instantiations.get(src) == "forwarded":
+                    b.relay_stores.append((pc, src, dst, ptr.root, ptr.path, ptr.ty[2]))
                 if ptr and b.instantiations.get(src) == "record":
                     b.direct_stores.append((pc, src, ptr.root, ptr.ty[2]))
                 if ptr and ptr.root < 0 and single(ptr.ty) and not ptr.ty[3] and not ptr.ty[4]:
@@ -490,6 +496,13 @@ def analyze(r, checksum, results=None, specialized=None, writers=None, *, select
                 if v7 and src in constructors:
                     b.direct_returns.append(dict(at=pc, constructor=src, **constructors[src]))
                     returns.append("record")
+                elif (schema >= 10 and result[1] == "struct" and result_types and
+                      b.instantiations.get(src) in ("aggregate", "record", "forwarded") and
+                      result_types.get(tab[src][1]) == result):
+                    # This exit returns the call itself. A later load,
+                    # projection or cast needs its own separate proof.
+                    b.relay_exits.append((pc, src, tab[src][1], b.instantiations[src]))
+                    returns.append("forwarded")
                 elif scalar_result and valid(src):
                     returns.append("scalar")
                 elif (ptr and ptr.root >= 0 and ptr.ty == result and
@@ -856,7 +869,7 @@ def analyze(r, checksum, results=None, specialized=None, writers=None, *, select
                 elif results and target in results and b.barrier is None:
                     signature, post = results[target]
                     edge = b.calls[-1]
-                    if post in ("scalar", "aggregate", "record", "tagged", "static-z"):
+                    if post in ("scalar", "aggregate", "record", "tagged", "static-z", "forwarded"):
                         # A constructed result supplies a defined representation,
                         # never the right to dereference an embedded pointer.
                         values.add(pc)
@@ -959,7 +972,15 @@ def analyze(r, checksum, results=None, specialized=None, writers=None, *, select
         b.instructions = len(seen)
         return b  # A projection can never produce a return summary.
     require(len(seen) == sum(v is not None and v != ["opaque_call"] for v in tab), "incomplete AIR traversal")
-    if b.barrier is None and returns and returns[0] and all(v == returns[0] for v in returns):
+    if (b.barrier is None and b.relay_exits and len(returns) <= 64 and
+            all(v in ("record", "forwarded") for v in returns)):
+        normal = [(pc, n[1]) for pc, n in enumerate(tab) if n and n[0] in ("ret", "ret_safe", "ret_load")]
+        covered = [(pc, src) for pc, src, _, _ in b.relay_exits]
+        covered.extend((row["at"], row["constructor"]) for row in b.direct_returns)
+        if normal == sorted(covered):
+            b.post = "forwarded"
+    elif (not b.relay_exits and b.barrier is None and returns and returns[0] and
+          all(v == returns[0] for v in returns)):
         b.post = returns[0]
         if b.post == "record":
             # Enumerate the raw table independently of the structured

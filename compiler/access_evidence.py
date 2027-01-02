@@ -37,6 +37,11 @@ def metadata(b, scope, *, complete):
         size = len(b.choices) if complete else b.choice_cutoffs.get(scope["calls"][-1][0], 0)
         if size:
             scope["selections"] = b.choices[:size]
+    if b.relay_stores:
+        events = {pc for pc, _, _ in scope["local"]}
+        stores = [item for item in b.relay_stores if item[0] in events]
+        if stores:
+            scope["forwardedStores"] = stores
     if b.direct_stores:
         events = {pc for pc, _, _ in scope["local"]}
         stores = [item for item in b.direct_stores if item[0] in events]

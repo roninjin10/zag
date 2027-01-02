@@ -68,6 +68,9 @@ fields change while keeping allocator obligations open.
 [Prove a table search](docs/air-access.md#prove-a-table-search-and-follow-both-kinds-of-caller)
 to follow a byte through Zig’s enum lookup, check a membership flag
 and prove that scanning a returned static string reaches a zero in bounds.
+[Track a struct through wrappers](docs/air-access.md#track-a-struct-through-wrappers)
+to see why copying an iterator preserves its index while access through its
+pointer requires a separate proof.
 
 For resolved interprocedural checks, [check-air](docs/air.md) compiles
 Guillotine’s nine upstream verification units unchanged. It checks the

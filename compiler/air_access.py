@@ -8,11 +8,11 @@ import tempfile
 import zlib
 
 from . import (access_allocation, access_capture, access_control, access_fill, access_frame,
-               access_loan, access_request, access_result, access_scalar, access_search,
+               access_loan, access_relay, access_request, access_result, access_scalar, access_search,
                access_text, access_total, air_host, call_closure)
 from .access_body import analyze, READ, WRITE, STORE, counted
 from .access_evidence import metadata, postcondition, prefix_record, spans
-from .access_graph import solve, reachable, prefixes
+from .access_graph import solve, prefixes, scope_counts
 from .air_graph import _object
 from .air import digest
 from .air_check import encoded
@@ -71,6 +71,7 @@ def propagate_results(bodies, saved):
         for e in bodies[k].calls:
             users[e.target].add(k)
     summaries = {k: (b.params, b.post) for k, b in bodies.items() if b.post is not None}
+    types = {k: b.result_type for k, b in bodies.items()}
     new = set(summaries)
     while new:
         affected = set()
@@ -80,7 +81,7 @@ def propagate_results(bodies, saved):
         for k in sorted(affected):
             old = bodies[k]
             r = access_capture.decode(zlib.decompress(saved[k]))
-            current = analyze(r, old.record, summaries, old.scalar_sites, writers)
+            current = analyze(r, old.record, summaries, old.scalar_sites, writers, result_types=types)
             current.scalar_code = old.scalar_code
             require(old.post is None or old.post == current.post, "nonmonotone result inference")
             current.request, current.loan = old.request, old.loan
@@ -128,7 +129,8 @@ def read_graph(project, path):
             access_fill.recognize(r, body)
             if body.calls and (body.prefix or body.barrier is None):
                 saved[key] = zlib.compress(raw, 1)
-            if access_capture.version(r) >= 10 and (access_text.candidate(r) or access_search.candidate(r)):
+            if access_capture.version(r) >= 10 and (access_text.candidate(r) or access_search.candidate(r)
+                                                    or body.post in ("aggregate", "record")):
                 returned[key] = saved.get(key) or zlib.compress(raw, 1)
             error_leaf = (access_capture.version(r) >= 9 and not body.calls and not body.barrier and
                           len(body.params) == 2 and body.params[1][1] == "error_set")
@@ -147,6 +149,11 @@ def read_graph(project, path):
     bound = {i for i, b in bodies.items() if files[b.source] == b.sha}
     require(bound, "no project source matches the capture")
     propagate_results(bodies, saved)
+    if any(b.relay_exits for b in bodies.values()):
+        for key, stream in saved.items():
+            b = bodies[key]
+            if b.post in ("forwarded", "record") or "forwarded" in b.instantiations.values():
+                returned[key] = stream
     for key in bound:
         bodies[key].source_bound = True
     for key, stream in returned.items():
@@ -328,54 +335,7 @@ def report(bodies, bound, entries):
             roots[name] = dict(id=k, status=status, missing=missing, supplied=permissions, requires=active[k])
         else:
             roots[name] = dict(id=k, status="open body")
-    def counts(keys):
-        closed = keys & active.keys()
-        sites = known = checked = transferred = byvalue = 0
-        for k in keys:
-            for edge in bodies[k].calls:
-                sites += 1
-                if edge.target in bodies:
-                    known += 1
-                if k in closed:
-                    checked += 1
-                    byvalue += len(edge.actual)
-                    if edge.pc not in bodies[k].scalar_sites and active[edge.target]:
-                        transferred += 1
-        pieces = [partial[k][0] for k in keys if k in partial]
-        prefix_calls = sum(map(len, pieces))
-        prefix_transfer = sum(bool(active[e.target]) for k in keys if k in partial
-                              for e in partial[k][0] if e.pc not in bodies[k].scalar_sites)
-        coverage = {}
-        if projections:
-            paths = [projections[k][1] for k in keys if k in projections]
-            coverage.update(projectedBodies=len(paths), projectedSites=sum(len(p["additional"]) for p in paths))
-        scalar = sum(len(bodies[k].scalar_sites) for k in keys)
-        if scalar:
-            coverage.update(scalarSites=scalar, admittedScalarSites=sum(len(bodies[k].scalar_sites) for k in closed),
-                            prefixScalarSites=sum(e.pc in bodies[k].scalar_sites for k in keys
-                                                  if k in partial for e in partial[k][0]))
-        tables = sum(len(bodies[k].static_tables) for k in closed)
-        early_tables = 0
-        for k in keys & partial.keys():
-            current = projections[k][0] if k in projections else bodies[k]
-            early_tables += sum(pc in current.static_tables for pc, *_ in current.bounds[:partial[k][4]])
-        if tables or early_tables:
-            coverage.update(tableReads=tables, prefixTableReads=early_tables)
-        return dict(**coverage, bodies=len(keys), sourceBound=len(keys & bound), admitted=len(closed),
-                    open=len(keys) - len(closed), withEntryRequirements=sum(bool(active[k]) for k in closed),
-                    withLocalAccesses=sum(bool(bodies[k].events or bodies[k].static_tables) for k in closed),
-                    accesses=tables + sum(len(bodies[k].events) for k in closed),
-                    bounds=sum(len(bodies[k].bounds) for k in closed), directSites=known,
-                    unresolvedSites=sites-known, admittedDirectSites=checked, withPermissionTransfer=transferred,
-                    definedActuals=byvalue, resultSummaries=sum(bodies[k].post is not None for k in closed),
-                    instantiatedResults=sum(len(bodies[k].instantiations) for k in closed),
-                    prefixBodies=len(pieces), prefixDirectSites=prefix_calls,
-                    prefixTransfers=prefix_transfer, prefixBounds=sum(partial[k][4] for k in keys if k in partial),
-                    openDirectSites=known-checked-prefix_calls)
-    metrics = dict(all=counts(set(bodies)), source=counts(bound))
-    if entries:
-        keys = set(k for k, _ in entries.values())
-        metrics.update(entries=counts(keys), directClosure=counts(reachable(bodies, keys)))
+    metrics = scope_counts(bodies, bound, entries, active, partial, projections)
 
     records, arithmetic = {}, {}
     for k, b in sorted(bodies.items()):
@@ -425,6 +385,7 @@ def report(bodies, bound, entries):
                 outputs += 1
     result = dict(counts=metrics, entries=roots, barriers=dict(Counter(reason for _, reason in stopped.values())),
                   conditionalBodies=sorted(active), records=records)
+    result.update(access_relay.derive(bodies, active, records))
     result.update(access_text.derive(bodies, active))
     result.update(access_total.derive(bodies, active, bound))
     result.update(access_search.derive(bodies, active, result))
@@ -614,6 +575,10 @@ def run(opts, publish):
             print(f"Optional or error union results · {data['taggedResults']} callees · "
                   f"{data['taggedUses']} calls including prefixes · {data['selectedValues']} selections")
             print("  " + data["flowBoundary"])
+        if "forwardedResults" in data:
+            print(f"Forwarded struct results · {len(data['forwardedResults'])} wrappers · "
+                  f"{data['forwardedUses']} calls including prefixes · {data['forwardedCopies']} stores")
+            print("  " + data["forwardedBoundary"])
         if "directResults" in data:
             print(f"Direct struct results · {data['directResults']} callees · {data['directUses']} calls including prefixes · "
                   f"{data['directCopies']} typed stores")
