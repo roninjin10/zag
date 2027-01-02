@@ -85,6 +85,8 @@ in a named constant table. [Check the pool index](docs/air-access.md#check-both-
 after reuse or growth, including the caller store that initializes a new cell.
 [Trace a typed object through `*anyopaque`](docs/air-access.md#trace-a-typed-object-through-anyopaque)
 to see what each caller has to establish before an adapter can recover a pointer.
+[Check a constant struct](docs/air-access.md#check-a-constant-struct-at-a-call)
+at every direct call to Guillotine’s transaction gas limit validator.
 
 For resolved interprocedural checks, [check-air](docs/air.md) compiles
 Guillotine’s nine upstream verification units unchanged. It checks the

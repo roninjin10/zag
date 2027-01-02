@@ -850,3 +850,92 @@ fn writeInstruction(w: *Writer, air: *const Air, index: Air.Inst.Index, visited:
     }
     try w.writeByte(']');
 }
+
+// A slice stored inside a by-value struct is a pointer and a length.
+// Only establish the representation. No access to its elements follows.
+const Descriptor = struct { ptr: InternPool.Index, len: InternPool.Index, count: u64 };
+
+fn accessDescriptor(id: InternPool.Index, zcu: *Zcu) ?Descriptor {
+    const ip = &zcu.intern_pool;
+    const s = switch (ip.indexToKey(id)) {
+        .slice => |v| v,
+        else => return null,
+    };
+    const ty = Type.fromInterned(s.ty);
+    const info = ty.ptrInfo(zcu);
+    if (info.flags.size != .slice or !info.flags.is_const or info.flags.is_allowzero or
+        info.flags.is_volatile or info.flags.address_space != .generic or info.flags.vector_index != .none or
+        info.packed_offset.host_size != 0 or info.packed_offset.bit_offset != 0 or
+        info.flags.alignment.toByteUnits() != null or ty.sentinel(zcu) != null) return null;
+    if (s.ptr == .none or s.len == .none or ip.indexToKey(s.len) != .int or ip.typeOf(s.len) != .usize_type) return null;
+    const p = switch (ip.indexToKey(s.ptr)) {
+        .ptr => |v| v,
+        else => return null,
+    };
+    const ptr_ty = Type.fromInterned(p.ty);
+    if (ptr_ty.zigTypeTag(zcu) != .pointer or ptr_ty.childType(zcu).toIntern() != info.child) return null;
+    const n = Value.fromInterned(s.len).getUnsignedInt(zcu) orelse return null;
+    switch (p.base_addr) {
+        .uav, .nav => {},
+        .int => if (p.byte_offset == 0) return null,
+        else => return null,
+    }
+    return .{ .ptr = s.ptr, .len = s.len, .count = n };
+}
+
+fn accessStructArguments(w: *Writer, air: *const Air, visited: std.bit_set.Dynamic, zcu: *Zcu) Writer.Error!void {
+    const ip = &zcu.intern_pool;
+    try w.writeByte('[');
+    var first = true;
+    for (air.instructions.items(.tag), 0..) |tag, pc| {
+        if (!visited.isSet(pc) or tag != .call) continue;
+        const call = air.unwrapCall(@fromBackingInt(@intCast(pc)));
+        operands: for (call.args, 0..) |arg, pos| {
+            const id = arg.toInterned() orelse continue;
+            if (id == .none) continue;
+            const agg = switch (ip.indexToKey(id)) {
+                .aggregate => |v| v,
+                else => continue,
+            };
+            if (ip.indexToKey(agg.ty) != .struct_type or agg.storage == .bytes) continue;
+            const info = ip.loadStructType(agg.ty);
+            if (!info.want_layout or info.layout == .@"packed" or info.field_is_comptime_bits.len != 0) continue;
+            const fields = info.field_types.get(ip);
+            if (agg.storage == .elems and agg.storage.elems.len != fields.len) continue;
+            // Keep the existing accessRef encoding for all calls. This
+            // witness is needed only when a descriptor makes it opaque.
+            var saw_descriptor = false;
+            for (fields, 0..) |ty, i| {
+                const v = if (agg.storage == .elems) agg.storage.elems[i] else agg.storage.repeated_elem;
+                if (v == .none or ip.typeOf(v) != ty) continue :operands;
+                if (ip.indexToKey(v) == .slice) {
+                    _ = accessDescriptor(v, zcu) orelse continue :operands;
+                    saw_descriptor = true;
+                } else if (!accessDefined(.fromInterned(v), zcu, 1)) continue :operands;
+            }
+            if (!saw_descriptor) continue;
+            if (!first) try w.writeByte(',');
+            first = false;
+            try w.print("[{d},{d},{d},{d},[", .{ pc, pos, @backingInt(id), @backingInt(agg.ty) });
+            // The declaration and the observed fields are independent.
+            for (fields, 0..) |ty, i| {
+                if (i != 0) try w.writeByte(',');
+                const field = Type.fromInterned(ty);
+                const slice = field.zigTypeTag(zcu) == .pointer and field.ptrInfo(zcu).flags.size == .slice;
+                try w.print("[{d},{d},{d}]", .{ i, @backingInt(ty), @as(u8, @intFromBool(slice)) });
+            }
+            try w.writeAll("],[");
+            for (fields, 0..) |_, i| {
+                if (i != 0) try w.writeByte(',');
+                const v = if (agg.storage == .elems) agg.storage.elems[i] else agg.storage.repeated_elem;
+                try w.print("[{d},{d},{d}", .{ i, @backingInt(ip.typeOf(v)), @backingInt(v) });
+                if (accessDescriptor(v, zcu)) |s| {
+                    try w.print(",{d},{d},{d}", .{ @backingInt(s.ptr), @backingInt(s.len), s.count });
+                }
+                try w.writeByte(']');
+            }
+            try w.writeAll("]]");
+        }
+    }
+    try w.writeByte(']');
+}

@@ -1639,3 +1639,34 @@ pub fn typedContext(comptime label: []const u8, comptime id: usize, comptime sup
         d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),
     };
 }
+
+// Every declaration must occur exactly once in order. A regular field
+// has a compiler-supplied value identity. A slice also needs separate
+// pointer and length identities, even if its length is zero. These are
+// compiler witnesses about representation, never rights to referents.
+pub fn structArgument(comptime label: []const u8, comptime id: usize, comptime formal: u32, comptime required: []const [3]u32, comptime actual: u32, comptime fields: []const []const u32) [2]d.Decl {
+    var expected = d.term("List.nil");
+    for (0..required.len) |i| {
+        const f = required[required.len - 1 - i];
+        expected = d.term(.{ "List.cons", .{ "Prod.mk", .{ "Prod.mk", f[0], f[1] }, f[2] }, expected });
+    }
+    var observed = d.term("List.nil");
+    for (0..fields.len) |i| {
+        const f = fields[fields.len - 1 - i];
+        var components = d.term("List.nil");
+        for (0..f.len - 2) |j| {
+            components = d.term(.{ "List.cons", f[f.len - 1 - j], components });
+        }
+        observed = d.term(.{ "List.cons", .{ "Prod.mk", .{ "Prod.mk", f[0], f[1] }, components }, observed });
+    }
+    const present = d.lambda(.{"v"}, .{ "Nat.blt", "v", 4294967295 });
+    const values = .{ "Prod.snd", "f" };
+    const defined = d.eq(.{ "List.all", values, present }, "true");
+    const width = d.choose(defined, .{ "List.length", values }, 0);
+    const decode = d.lambda(.{"f"}, .{ "Prod.mk", .{ "Prod.fst", "f" }, width });
+    const goal = d.both(d.eq(actual, formal), d.eq(.{ "List.map", decode, observed }, expected));
+    return .{
+        d.define(label, .{}, "Prop", goal),
+        d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, d.seq(.{ d.unfold(label), d.constructor, d.refl, d.refl }))),
+    };
+}

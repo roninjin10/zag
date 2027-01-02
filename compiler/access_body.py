@@ -121,6 +121,8 @@ class Body:
     request: dict | None = None
     allocations: dict = field(default_factory=dict)
     immutable: dict = field(default_factory=dict)
+    struct_args: dict = field(default_factory=dict)
+    missing_args: list = field(default_factory=list)
     loan: dict | None = None
     construction: dict | None = None
     direct_returns: list = field(default_factory=list)
@@ -313,7 +315,8 @@ def analyze(r, checksum, results=None, specialized=None, writers=None, *, select
     if positions is None:
         positions = {}
         b.stop(-1, "runtime argument layout")
-    from . import access_context
+    from . import access_argument, access_context
+    b.struct_args = access_argument.operands(r)
     if not b.inverses:
         b.context = access_context.entry(r, positions, params)
     erased = {}
@@ -943,7 +946,9 @@ def analyze(r, checksum, results=None, specialized=None, writers=None, *, select
                 # Retain that premise across calls, even if a parameter has
                 # no memory demand. Includes SSA scalars and aggregate spills.
                 for p, arg in enumerate(argv):
-                    if not valid(arg) and (pc, p) not in b.immutable:
+                    if not valid(arg) and (pc, p) not in b.immutable and p not in b.struct_args.get(pc, ()):
+                        if schema >= 14 and arg == -1 and node[1] is not None:
+                            b.missing_args.append((pc, node[1], p))
                         b.stop(pc, f"unproved by-value argument {p}")
                 b.calls.append(Edge(pc, target, tuple(
                     b.immutable[pc, p][0] if (pc, p) in b.immutable else

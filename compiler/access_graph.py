@@ -6,7 +6,7 @@ is intentionally absent here, including when a Zig call targets an export.
 """
 from collections import defaultdict, deque
 
-from . import access_context, access_parent, access_scalar
+from . import access_argument, access_context, access_parent, access_scalar
 from .access_body import READ, WRITE, STORE, UPDATE, merge, region, counted, fixed_span
 from .capture import require
 
@@ -62,6 +62,8 @@ def transfer(body, edge, callee, needs):
     if ((callee.context or edge.erasure) and (edge.pc in body.scalar_sites or edge.pc in body.dispatch
             or not access_context.supplies(edge, callee, body))):
         return None, "unproved typed context"
+    if body.struct_args and not access_argument.supplies(body, edge, callee):
+        return None, "unproved struct argument"
     if callee.enclosing and not access_parent.supplies(edge, callee):
         return None, "unproved enclosing object"
     if body.immutable and any(not immutable_slot(body, edge, callee, p, needs.get(p))
@@ -231,11 +233,14 @@ def audit_obligations(bodies, active, body, required, local, calls, end=None):
             "missing local permission")
     for e in calls:
         if e.pc in body.scalar_sites:
-            require(not e.erasure and not bodies[e.target].context, "scalar context transfer")
+            require(not e.erasure and not bodies[e.target].context and e.pc not in body.struct_args,
+                    "unsupported scalar transfer")
             continue
         require(e.target in active, "certificate is not closed under calls")
         callee = bodies[e.target]
         require(len(e.actual) == len(callee.params), "certificate arity mismatch")
+        if body.struct_args:
+            require(access_argument.supplies(body, e, callee), "missing struct argument at call")
         if callee.context or e.erasure:
             require(access_context.passes(body, e, callee) or
                     (callee.context and e.erasure and e.pc not in body.dispatch and

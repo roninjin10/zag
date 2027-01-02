@@ -47,6 +47,33 @@ class Host(unittest.TestCase):
         modes = Counter(mode for e in self.entries if e["pointers"] for mode, _ in e["pointers"].values())
         self.assertEqual(modes, dict(read=74, write=17, borrow=42, callback=23, release=31))
 
+    def test_unchanged_by_value_chain_specs(self):
+        _, b, _, bound = air_access.read_graph(PROJECT, ROOT / "tests/shared-arguments/air")
+        self.assertEqual(set(b), bound)
+        self.assertEqual(len(bound), 24)
+        d = air_access.report(b, bound, {})
+        self.assertEqual(d["conditionalBodies"], [245746])
+        rows = d["structArguments"]
+        self.assertEqual(len(rows), 177)
+        self.assertEqual(d["missingStructArguments"], [])
+        accepted = [w for w in rows if "claim" in w]
+        self.assertEqual(len(accepted), 23)
+        self.assertEqual({w["caller"] for w in accepted}, bound - {245746})
+        groups = call_closure.bindings(d, b)
+        for w in accepted:
+            k, at = w["caller"], w["at"]
+            self.assertEqual((at, w["position"], w["target"], w["formal"], w["status"]),
+                             (8 if k == 247048 else 10, 0, 245746, 236656, "prefix"))
+            fields = w["evidence"]["fields"]
+            self.assertEqual(len(fields), 32)
+            self.assertEqual([i for i, _, view in fields if view], [0, 2, 5, 20, 21, 22])
+            self.assertEqual(d["records"][k]["prefix"]["calls"], [[at, 245746]])
+            self.assertEqual(groups[w["claim"]][0], "structArgument")
+        self.assertEqual(d["records"][255967]["open"], (60, "unproved by-value argument 1"))
+        with tempfile.TemporaryDirectory() as folder:
+            replay = call_closure.verify(Path(folder), 120, groups)
+        self.assertEqual(replay["replay"], "kernel replay accepted 27")
+
     def test_unchanged_typed_context_routes(self):
         _, b, _, bound = air_access.read_graph(PROJECT, ROOT / "tests/shared-context/air")
         self.assertEqual(set(b), bound)

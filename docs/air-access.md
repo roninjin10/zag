@@ -61,7 +61,8 @@ types, calling conventions and typed function stores. V12 preserves the
 operand and ordinal of `field_parent_ptr`, the compiler's byte layouts
 for forward and inverse projections and the actual pointer alignments.
 V13 adds indexed Boolean operands and resolved members of immutable
-table arguments. V2 through V12 fixtures remain readable. Rebuild the
+table arguments. V14 records by-value struct constants that include
+slice descriptors. V2 through V13 fixtures remain readable. Rebuild the
 patched compiler for new captures. Mixing projection
 versions in one graph is rejected.
 
@@ -1075,6 +1076,56 @@ To regenerate the fourteen-body extract from the V13 EVMC stream, use
 the filename rule above with 135, 6547, 8860, 38302, 38305, 38372,
 134767, 238115, 238122, 238140, 238365, 454067, 514645 and 514647.
 Five of these are library bodies outside Guillotine's source tree.
+
+## Check a constant struct at a call
+
+```sh
+./zag check-access tests/argument-example --air tests/argument-example/air
+./zag check-access "$GUILLOTINE" --air tests/shared-arguments/air --record /tmp/arguments.json
+```
+
+A slice inside a record can be copied without reading its elements.
+The [fixture](../tests/argument-example/src/root.zig) passes a record to
+`bound`, which only reads a scalar limit. `both` passes two different
+constants at one call. Every constant in this example has the same
+opaque AIR operand code. Evidence belongs to one caller, instruction
+and argument position.
+
+The example contains eight struct arguments. The compiler emits six
+witnesses. Five participate in checked calls. `useLabel` would need a
+separate proof for the slice access, so its caller stays open. Two more
+arguments have missing values and receive no witness at all.
+Rebuild the fixture with V14, using the guard example's flags and fresh
+caches.
+
+| Receipt item | What it means |
+| --- | --- |
+| `structArguments` | Emitted constant witnesses. The status distinguishes full-body, prefix and open calls. |
+| `missingStructArguments` | Opaque operands without such evidence at direct calls with a resolved struct formal, given as caller, call, target and argument index. |
+| `Struct…At…Arg…` | A kernel claim about the exact struct type and the ordered list of field ordinals, types and component counts. |
+
+Zig supplies the constant identity, declaration and field values. Ordinary
+fields have to pass its recursive defined-value check. A slice must be
+a supported const view with a present pointer and a concrete `usize`
+length, even for an empty view. Zag checks that declarations, constants
+and lengths agree wherever their interned identities recur. The
+[Zag proof](../lib/CallClosure.zag) decodes one present identity per
+ordinary field and three per slice, including the pointer and length
+identities. It compares the result with the declaration in order. The
+compiler's classification of those identities and the operand binding
+are trusted. No padding, backing allocation, lifetime, pointer origin
+or element access follows from this check.
+
+The shared example contains `ChainSpec.validateTxGasLimit#245746`
+and all 23 direct callers from the pinned shared build. Keep those 24
+original lines from V14 when regenerating the fixture. Name each file
+with the SHA-256 of the UTF-8 function name including its ID and append
+`.json`. Of 177 emitted witnesses in these records, 23 establish
+conditional calls to the validator. Each checks 32 fields including
+six slice descriptors. The 23 callers still have open bodies. For
+instance, Monad's `validateTx#255967` passes the check at instruction 10
+and has an open argument at instruction 60 in this extract. The extract
+replays 27 claims. Targets absent from the extract remain open.
 
 ## Trace a typed object through anyopaque
 

@@ -240,7 +240,7 @@ fn writeProjection(w: *Writer, air: *const Air, index: Air.Inst.Index, visited: 
 def access(source):
     """Retain a compact structured, indexed memory projection of every body."""
     from pathlib import Path
-    source = compact(source).replace("zag.air-inventory.v2", "zag.air-access.v13")
+    source = compact(source).replace("zag.air-inventory.v2", "zag.air-access.v14")
     i = source.index("fn writeInstruction(")
     j = source.index("fn writeSwitchRange(", i)
     source = source[:i] + Path(__file__).with_name("air_access.zig").read_text() + "\n" + source[j:]
@@ -255,6 +255,8 @@ def access(source):
     try accessType(w, .fromInterned(signature.return_type), zcu);
     try w.writeAll(",\"immutableArguments\":");
     try accessArguments(w, air, visited, zcu);
+    try w.writeAll(",\"structArguments\":");
+    try accessStructArguments(w, air, visited, zcu);
     try w.writeAll(",\"resultLayout\":");
     try accessResultLayout(w, air, visited, zcu, .fromInterned(signature.return_type));
     try w.writeAll(",\"returnConstants\":");

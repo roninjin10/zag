@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from . import (access_callback, access_context, access_control, access_frame, access_growth, access_issuer, access_parent, access_relay,
+from . import (access_argument, access_callback, access_context, access_control, access_frame, access_growth, access_issuer, access_parent, access_relay,
                access_route, access_search, access_text, access_total)
 from .access_fill import WIDTH as FILL_WIDTH
 from .capture import require
@@ -603,6 +603,7 @@ def bindings(data, bodies=None, entries=None, *, project_scope=None):
     result.update(access_callback.bindings(data, bodies))
     result.update(access_parent.bindings(data, bodies, projected))
     result.update(access_route.bindings(data, bodies))
+    result.update(access_argument.bindings(data, bodies, projected))
     result.update(access_context.bindings(data, bodies, projected))
     result.update(access_issuer.bindings(data, bodies))
     result.update(access_growth.bindings(data, bodies))
@@ -848,6 +849,21 @@ def statement(rows):
             state = mk("both", app("LE.le", at, "i"), mk("both", skipped, mk("both", read, callers)))
             invariant = mk("all", app(app("i", "Nat")), mk("implies", app("LE.le", "i", pos), state))
             return mk("both", app("LE.le", pos, length), mk("all", args, invariant))
+        if kind == "structArgument":
+            def fields(xs):
+                out = "List.nil"
+                for value in reversed(xs):
+                    out = app("List.cons", value, out)
+                return out
+
+            required = fields([app("Prod.mk", app("Prod.mk", i, ty), arity) for i, ty, arity in pos[1]])
+            actual = fields([app("Prod.mk", app("Prod.mk", i, ty), fields(ids)) for i, ty, *ids in length[1]])
+            present = mk("lambda", app("v"), app("Nat.blt", "v", 2**32-1))
+            values = app("Prod.snd", "f")
+            defined = mk("eq", app("List.all", values, present), "true")
+            width = mk("if", defined, app("List.length", values), 0)
+            decode = mk("lambda", app("f"), app("Prod.mk", app("Prod.fst", "f"), width))
+            return mk("both", mk("eq", length[0], pos[0]), mk("eq", app("List.map", decode, actual), required))
         if kind == "typedContext":
             relation = mk("implies", "Nat", mk("implies", "Nat", "Prop"))
             args = app(app("address", "Nat"), app("token", "Nat"), app("grant", mk("implies", "Nat", relation)))
@@ -1399,6 +1415,15 @@ def instantiate(groups):
             if kind == "search":
                 require(all(type(v) is int and 0 <= v < 2**64 for v in (x, n)), "invalid search extent")
                 expr.append(f'searchAt("{label}",{i},{x},{n})')
+                continue
+            if kind == "structArgument":
+                require(access_argument.index(x[0]) and access_argument.index(n[0]) and x[1] and n[1] and
+                        all(len(v) == 3 and v[2] in (1, 3) and all(map(access_argument.index, v)) for v in x[1]) and
+                        all(len(v) >= 2 and all(map(access_callback.index, v)) for v in n[1]),
+                        "invalid struct argument proof")
+                decls = ",".join(".{" + ",".join(map(str, row)) + "}" for row in x[1])
+                observed = ",".join("&.{" + ",".join(map(str, row)) + "}" for row in n[1])
+                expr.append(f'structArgument("{label}",{i},{x[0]},&.{{{decls}}},{n[0]},&.{{{observed}}})')
                 continue
             if kind == "typedContext":
                 require(len(x) == len(n) == 2 and all(access_callback.index(v) for v in (*x, *n)),
