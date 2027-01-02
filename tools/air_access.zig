@@ -1,4 +1,11 @@
 // Inserted into the pinned Zean exporter by air_focus.access().
+// The primitive ids used by the execution rules must agree with the
+// compiler actually producing the projection. All other IDs are local.
+comptime {
+    if (@backingInt(InternPool.Index.u32_type) != 7 or @backingInt(InternPool.Index.usize_type) != 15 or
+        @backingInt(InternPool.Index.bool_type) != 33) @compileError("unexpected Zig primitive indices");
+}
+
 // The first column is a build-local Zig intern pool type identity.
 fn accessType(w: *Writer, ty: Type, zcu: *Zcu) Writer.Error!void {
     const opt = ty.zigTypeTag(zcu) == .optional;
@@ -285,6 +292,48 @@ fn accessArguments(w: *Writer, air: *const Air, visited: std.bit_set.Dynamic, zc
             try json(w, info);
             try w.writeByte(']');
         }
+    }
+    try w.writeByte(']');
+}
+
+// Function pointer assignments can publish new entry points without a
+// direct call. Retain only resolved, type-identical function addresses.
+// Never resolve an indirect call just because its signature matches.
+fn accessFunctions(w: *Writer, air: *const Air, visited: std.bit_set.Dynamic, zcu: *Zcu) Writer.Error!void {
+    const ip = &zcu.intern_pool;
+    try w.writeByte('[');
+    var comma = false;
+    for (air.instructions.items(.tag), 0..) |tag, pc| {
+        if (!visited.isSet(pc) or (tag != .store and tag != .store_safe)) continue;
+        const op = air.instructions.get(pc).data.bin_op;
+        const id = op.rhs.toInterned() orelse continue;
+        if (id == .none) continue;
+        const ty = air.typeOf(op.rhs, ip);
+        const base = if (ty.zigTypeTag(zcu) == .optional) ty.optionalChild(zcu) else ty;
+        if (base.zigTypeTag(zcu) != .pointer or base.ptrInfo(zcu).flags.size != .one or
+            base.childType(zcu).zigTypeTag(zcu) != .@"fn") continue;
+        const payload = switch (ip.indexToKey(id)) {
+            .opt => |o| o.val,
+            else => id,
+        };
+        if (payload == .none) continue;
+        const ptr = switch (ip.indexToKey(payload)) {
+            .ptr => |p| p,
+            else => continue,
+        };
+        if (ptr.ty != base.toIntern()) continue;
+        const val = accessBacking(ptr, zcu) orelse continue;
+        const func = val.getFunction(zcu) orelse continue;
+        if (func.ty != base.childType(zcu).toIntern()) continue;
+        const slot = air.typeOf(op.lhs, ip);
+        if (slot.zigTypeTag(zcu) != .pointer or slot.childType(zcu).toIntern() != ty.toIntern()) continue;
+        if (comma) try w.writeByte(',');
+        comma = true;
+        try w.print("[{d},{d},{d},{d},", .{ pc, @backingInt(id), @backingInt(val.toIntern()), @backingInt(func.ty) });
+        try accessType(w, ty, zcu);
+        try w.writeByte(',');
+        try accessType(w, slot, zcu);
+        try w.writeByte(']');
     }
     try w.writeByte(']');
 }

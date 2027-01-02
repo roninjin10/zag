@@ -56,7 +56,8 @@ storage and operands of division and remainder. V7 adds struct constructor
 types, constant empty views, union tag and error-cast operands. V8 adds
 immutable slice operands at calls. V9 supplies local record layouts and
 empty optional fields in direct constructors. V10 identifies static text,
-exhaustive enum names, Boolean values and null exits. V2 through V9 fixtures remain
+exhaustive enum names, Boolean values and null exits. V11 records function
+types, calling conventions and typed function stores. V2 through V10 fixtures remain
 readable. Rebuild the patched compiler for new captures. Mixing projection
 versions in one graph is rejected.
 
@@ -860,6 +861,70 @@ these proofs. The [binding checks](../compiler/call_closure.py) recheck
 the callees, their table evidence and the original captures alongside
 the generated kernel statements. A proof for one result never changes
 the whole-project completeness gate.
+
+## Follow a stored function to a call
+
+```sh
+./zag check-access tests/callback-example --air tests/callback-example/air \
+  --record /tmp/callbacks.json
+```
+
+In [roundtrip](../tests/callback-example/src/root.zig) Zag follows a
+store at instruction 6 and a load at 9 to resolve the call at 10 to
+`query`. The receiver needs update permission. The callee ignores its
+argument and returns 7. The [Zag theory](../lib/CallClosure.zag) evaluates
+both AIR steps and proves memory and trace preservation after valid
+entry. To regenerate the fixture, run this in its `src` directory with
+fresh paths and an empty export directory.
+
+```sh
+"$ZIG_AIR" build-obj root.zig -OReleaseFast -fllvm -fno-incremental -fstrip \
+  --semantic-export=/tmp/callback-air --cache-dir /tmp/callback-local \
+  --global-cache-dir /tmp/callback-global -femit-bin=/tmp/callback.o
+```
+
+`functionStores` records addresses written. `resolvedDispatch` needs one
+exact field on the same receiver, matching types and a straight path
+without intervening effects that could change the slot. A conditional
+write, an overwritten slot or an unknown incoming table leaves the target
+open. Calls in checked prefixes need the same evidence.
+
+For `returnedTables`, Zag follows a successful pointer through its spill,
+projections, writes and optional return. The kernel checks which function
+remains in each reported field after the ordered writes. The error exit
+returns null. `tableAliases` records direct forwarding. These facts depend
+on defined writes to a live object and grant no permission to call an
+installed function. See the [EVMC example](host-abi.md#methods-on-a-returned-vm).
+
+## Look up every known caller
+
+Each pinned library receipt includes a `projectInventory` built from Git
+and the entire capture. After running the library checks below, list
+incoming calls by target ID, caller ID, instruction and status.
+
+```sh
+python3 - .zag/evmc-access.json evmc_create_guillotine <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+for target, groups in d["projectInventory"]["incoming"]["targets"].items():
+    if sys.argv[2] in d["records"][target]["name"]:
+        for status, sites in groups.items():
+            for caller, pc in sites:
+                print(target, caller, pc, status, d["records"][str(caller)]["name"])
+PY
+```
+
+* `body` means the modeled accesses were checked under the caller's
+  requirements. `prefix` covers the path to that site in an open caller.
+  `open` includes every other known call into source-bound code.
+* A body with zero known incoming calls may still be called indirectly.
+  Unknown targets stay separate. No internal caller inherits host grants.
+* `possibleClosure` starts at exports and every captured stored function
+  with a body. This wider graph can include unused functions and miss
+  indirect targets. It creates no new host grants.
+* `files` lists every tracked Zig file. One matching body counts that file
+  once. Other declarations and configurations still require coverage.
+  Replay reconstructs the inventory, callers and method table.
 
 ## Both Guillotine library compilations
 

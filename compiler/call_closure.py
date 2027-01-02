@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from . import access_control, access_frame, access_relay, access_search, access_text, access_total
+from . import access_callback, access_control, access_frame, access_relay, access_search, access_text, access_total
 from .access_fill import WIDTH as FILL_WIDTH
 from .capture import require
 from .comptime import plan_section
@@ -433,7 +433,7 @@ def check_population(data, bodies, entries):
     require(encoded(roots) == encoded(data["entries"]), "changed export bindings")
 
 
-def bindings(data, bodies=None, entries=None):
+def bindings(data, bodies=None, entries=None, *, project_scope=None):
     """Independently reconstruct each renaming from the checked graph."""
     if bodies is not None:
         check_population(data, bodies, entries)
@@ -590,6 +590,10 @@ def bindings(data, bodies=None, entries=None):
     result.update(access_relay.bindings(data, bodies))
     result.update(access_text.bindings(data, bodies))
     result.update(access_total.bindings(data, bodies))
+    result.update(access_callback.bindings(data, bodies))
+    if project_scope or "projectInventory" in data or "evmcMethods" in data:
+        from . import access_project
+        access_project.audit(data, bodies, project_scope)
     result.update(access_search.bindings(data, bodies))
     for name, spec in access_frame.bindings(data, bodies).items():
         require(result.setdefault(name, spec) == spec, "conflicting record theorem")
@@ -825,6 +829,32 @@ def statement(rows):
             state = mk("both", app("LE.le", at, "i"), mk("both", skipped, mk("both", read, callers)))
             invariant = mk("all", app(app("i", "Nat")), mk("implies", app("LE.le", "i", pos), state))
             return mk("both", app("LE.le", pos, length), mk("all", args, invariant))
+        if kind == "installed":
+            slot, writes = pos
+            fn = mk("implies", "Nat", "Nat")
+            args = app(app("initial", fn), app("other", fn), app("later", fn))
+            at = app("initial", slot)
+            for pc, key, target in writes:
+                value = app("other", pc) if target is None else target
+                at = mk("if", mk("eq", key, slot), value, at)
+            read = app("later", slot)
+            kept = mk("implies", mk("eq", read, at), mk("eq", read, length))
+            return mk("all", args, mk("both", mk("eq", at, length), kept))
+        if kind == "receiver":
+            expected, actual, ty, code = pos
+            args = app(app("receiver", "Nat"), app("mem", mk("implies", "Nat", "Nat")), app("trace", app("List", "Nat")))
+
+            def execution(status, value):
+                state = app("Prod.mk", "mem", "trace")
+                return app("Prod.mk", status, app("Prod.mk", 2*status, app("Prod.mk", value, state)))
+
+            stuck = execution(0, 0)
+            fits = mk("both", app("LE.le", 4, code), app("LT.lt", code, 2**32+4))
+            ok = execution(1, app("Nat.sub", code, 4))
+            returns = mk("if", mk("both", mk("eq", ty, 7), fits), ok, stuck)
+            run = app(mk("lambda", app(["hole"]), returns), "receiver")
+            branch = mk("if", mk("eq", expected, actual), run, stuck)
+            return mk("all", args, mk("eq", branch, execution(1, length)))
         if kind == "immediate":
             ty, code, aux = pos
             args = app(app("mem", mk("implies", "Nat", "Nat")), app("trace", app("List", "Nat")))
@@ -1184,6 +1214,24 @@ def instantiate(groups):
             if kind == "search":
                 require(all(type(v) is int and 0 <= v < 2**64 for v in (x, n)), "invalid search extent")
                 expr.append(f'searchAt("{label}",{i},{x},{n})')
+                continue
+            if kind == "installed":
+                slot, writes = x
+                require(writes and all(access_callback.index(v) for v in (slot, n)), "invalid callback slot")
+                args = []
+                for pc, key, target in writes:
+                    require(access_callback.index(pc) and access_callback.index(key)
+                            and (target is None or access_callback.index(target)), "invalid callback write")
+                    value = "null" if target is None else str(target)
+                    args.append(f".{{.pc={pc},.slot={key},.target={value}}}")
+                steps = "&.{" + ",".join(args) + "}"
+                expr.append(f'installedMethod("{label}",{i},{slot},{steps},{n})')
+                continue
+            if kind == "receiver":
+                require(len(x) == 4 and all(type(v) is int and 0 <= v < 2**64 for v in (*x, n)),
+                        "invalid receiver step")
+                args = ",".join(map(str, (*x, n)))
+                expr.append(f'receiverReturn("{label}",{i},{args})')
                 continue
             if kind == "immediate":
                 require(len(x) == 3 and all(type(v) is int and 0 <= v < 2**64 for v in (x[0], x[2], n))

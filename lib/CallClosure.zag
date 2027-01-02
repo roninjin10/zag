@@ -1190,3 +1190,57 @@ pub fn forwardFields(comptime label: []const u8, comptime id: usize) [2]d.Decl {
         d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),
     };
 }
+
+// AIR arg 0 followed immediately by an unsigned u32 literal return.
+// The first step binds a receiver in the local register file. The second
+// step reads the literal, ignoring all registers. No object is opened.
+fn receiverStep(comptime expectedType: u64, comptime argType: u64, comptime resultType: u64, comptime code: u64) d.Term {
+    const state = .{ "Prod.mk", "mem", "trace" };
+    const fault = .{ "Prod.mk", 0, .{ "Prod.mk", 0, .{ "Prod.mk", 0, state } } };
+    const result = .{ "Prod.mk", .{ "Nat.sub", code, 4 }, state };
+    const done = .{ "Prod.mk", 1, .{ "Prod.mk", 2, result } };
+    const fits = d.both(.{ "LE.le", 4, code }, .{ "LT.lt", code, 4294967300 });
+    const returns = d.choose(d.both(d.eq(resultType, 7), fits), done, fault);
+    const run = d.lambda(.{d.hole}, returns);
+    return d.choose(d.eq(expectedType, argType), .{ run, "receiver" }, fault);
+}
+
+pub fn receiverReturn(comptime label: []const u8, comptime id: usize, comptime expectedType: u64, comptime argType: u64, comptime resultType: u64, comptime code: u64, comptime value: u64) [2]d.Decl {
+    const args = .{ .{ "receiver", "Nat" }, .{ "mem", imp("Nat", "Nat") }, .{ "trace", .{ "List", "Nat" } } };
+    const returned = .{ "Prod.mk", 1, .{ "Prod.mk", 2, .{ "Prod.mk", value, .{ "Prod.mk", "mem", "trace" } } } };
+    const goal = all(args, d.eq(receiverStep(expectedType, argType, resultType, code), returned));
+    const proof = d.seq(.{ d.unfold(label), d.intro(.{ "receiver", "mem", "trace" }), d.refl });
+    return .{
+        d.define(label, .{}, "Prop", goal),
+        d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),
+    };
+}
+
+// Evaluate the sequence of typed writes affecting one field. A value
+// other than a resolved function can be arbitrary at that instruction.
+// The final identity survives until dispatch only if that field is kept.
+pub const FieldWrite = struct { pc: u32, slot: u32, target: ?u32 };
+
+pub fn installedMethod(comptime label: []const u8, comptime id: usize, comptime slot: u32, comptime writes: []const FieldWrite, comptime target: u32) [2]d.Decl {
+    const map = imp("Nat", "Nat");
+    const args = .{ .{ "initial", map }, .{ "other", map }, .{ "later", map } };
+    var at = d.term(.{ "initial", slot });
+    for (writes) |w| {
+        const value = if (w.target) |k| d.term(k) else d.term(.{ "other", w.pc });
+        at = d.choose(d.eq(w.slot, slot), value, at);
+    }
+    const read = .{ "later", slot };
+    const goal = all(args, d.both(d.eq(at, target), imp(d.eq(read, at), d.eq(read, target))));
+    const proof = d.seq(.{
+        d.unfold(label),
+        d.intro(.{ "initial", "other", "later" }),
+        d.constructor,
+        d.refl,
+        d.intro(.{"kept"}),
+        d.exact("kept"),
+    });
+    return .{
+        d.define(label, .{}, "Prop", goal),
+        d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),
+    };
+}

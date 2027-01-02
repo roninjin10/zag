@@ -2,13 +2,14 @@
 from collections import Counter
 from copy import deepcopy
 from pathlib import Path
+import json
 import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from compiler import air_host as host
+from compiler import access_project, air_access, air_host as host, call_closure
 from compiler.air import digest
 from compiler.air_check import encoded
 from compiler.capture import Unsupported
@@ -44,6 +45,63 @@ class Host(unittest.TestCase):
         })
         modes = Counter(mode for e in self.entries if e["pointers"] for mode, _ in e["pointers"].values())
         self.assertEqual(modes, dict(read=74, write=17, borrow=42, callback=23, release=31))
+
+    def test_compiled_evmc_method_inventory(self):
+        # Seven original records from one capture. This subset deliberately
+        # has missing callees. None of them receive host assumptions.
+        base = ROOT / "tests/evmc-methods"
+        header = json.loads((base/"header.json").read_bytes())
+        _, bodies, _, bound = air_access.read_graph(PROJECT, base/"air")
+        entries = air_access.bind(PROJECT, header, bodies, bound, self.data, "evmc")
+        self.assertEqual((len(entries), len(bodies), len(bound)), (3, 7, 7))
+        d = air_access.report(bodies, bound, entries)
+        self.assertEqual(d["conditionalBodies"], [1594])
+        self.assertTrue(all("open body" == e["status"] for e in d["entries"].values()))
+        d["evmcMethods"] = m = access_project.evmc_methods(self.data, d, bodies)
+        self.assertEqual((m["factory"], m["alias"], m["aliasForwards"]), (1420, 740490, True))
+        self.assertEqual((m["allocation"], m["receiverLifetime"], m["releaseCallbacks"]), ("open",)*3)
+        self.assertEqual(m["hostManifest"], self.data["manifest"])
+        expected = {"destroy": (3, 20, 1540), "execute": (4, 22, 1591),
+                    "get_capabilities": (5, 24, 1594), "set_option": (6, 26, 1598)}
+        self.assertEqual({k: (v["slot"], v["store"], v["id"]) for k, v in m["methods"].items()}, expected)
+        for name, item in m["methods"].items():
+            self.assertEqual(item["permissions"], {})
+            self.assertEqual(item["dispatch"], "open")
+            self.assertIs(item["optional"], name == "set_option")
+            if name == "get_capabilities":
+                self.assertEqual((item["value"], item["bodyProof"]), (1, "Receiver1594"))
+            else:
+                self.assertEqual(item["bodyOpen"][1], "field_parent_ptr")
+        d["projectInventory"] = q = access_project.inventory(PROJECT, host.REVISION, bodies, d)
+        self.assertEqual((q["tracked"], q["withBodies"], q["withoutBodies"]), (3601, 1, 3600))
+        self.assertEqual(q["files"]["src/evmc_c_api.zig"]["bodies"], sorted(bodies))
+        self.assertEqual(q["byTree"]["src"]["files"], 545)
+        self.assertEqual(q["additionalStarts"], [1540, 1591, 1594, 1598])
+        self.assertEqual(q["incoming"]["counts"], dict(body=0, prefix=0, open=1))
+        self.assertEqual(q["incoming"]["withoutKnownCallers"], 6)
+        self.assertEqual(q["incoming"]["targets"][1420], dict(body=[], prefix=[], open=[(740490, 0)]))
+        self.assertEqual(q["possibleClosure"], dict(bodies=7, admitted=1, projectBodies=7,
+                         resolvedSites=1, admittedSites=0, prefixSites=0, openSites=1, unresolvedSites=20))
+        scope = (PROJECT, self.data, "evmc")
+        groups = call_closure.bindings(d, bodies, entries, project_scope=scope)
+        self.assertEqual(groups["Receiver1594"], ("receiver", (1417, 1417, 7, 5), 1))
+        self.assertTrue(all(v["installation"] in groups for v in m["methods"].values()))
+        with tempfile.TemporaryDirectory() as tmp:
+            replay = call_closure.verify(Path(tmp), 120, groups)
+        self.assertEqual(replay["replay"], "kernel replay accepted 13")
+        with self.assertRaisesRegex(Unsupported, "original source"):
+            call_closure.bindings(d, bodies, entries)
+        for change in (lambda x: x["projectInventory"]["files"].pop("src/evmc_c_api.zig"),
+                       lambda x: x["projectInventory"]["additionalStarts"].clear(),
+                       lambda x: x["projectInventory"]["incoming"]["targets"][1420]["open"].clear(),
+                       lambda x: x["projectInventory"]["possibleClosure"].update(openSites=0),
+                       lambda x: x["evmcMethods"]["methods"]["execute"].update(dispatch="proved"),
+                       lambda x: x["evmcMethods"]["methods"]["get_capabilities"].update(value=0),
+                       lambda x: x["evmcMethods"].update(receiverLifetime="proved")):
+            other = deepcopy(d)
+            change(other)
+            with self.assertRaises(Unsupported):
+                call_closure.bindings(other, bodies, entries, project_scope=scope)
 
     def test_closed_schema_and_entry_set(self):
         for change, reason in [

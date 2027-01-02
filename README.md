@@ -71,6 +71,10 @@ and prove that scanning a returned static string reaches a zero in bounds.
 [Track a struct through wrappers](docs/air-access.md#track-a-struct-through-wrappers)
 to see why copying an iterator preserves its index while access through its
 pointer requires a separate proof.
+[Follow a stored function](docs/air-access.md#follow-a-stored-function-to-a-call)
+from a table write to a checked call, or [look up known callers](docs/air-access.md#look-up-every-known-caller)
+by target and AIR instruction. The project inventory also lists tracked
+Zig files that have no matching compiler output in that build.
 
 For resolved interprocedural checks, [check-air](docs/air.md) compiles
 Guillotine’s nine upstream verification units unchanged. It checks the

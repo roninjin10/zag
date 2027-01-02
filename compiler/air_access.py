@@ -7,8 +7,8 @@ import subprocess
 import tempfile
 import zlib
 
-from . import (access_allocation, access_capture, access_control, access_fill, access_frame,
-               access_loan, access_relay, access_request, access_result, access_scalar, access_search,
+from . import (access_allocation, access_callback, access_capture, access_control, access_fill, access_frame,
+               access_loan, access_project, access_relay, access_request, access_result, access_scalar, access_search,
                access_text, access_total, air_host, call_closure)
 from .access_body import analyze, READ, WRITE, STORE, counted
 from .access_evidence import metadata, postcondition, prefix_record, spans
@@ -129,8 +129,9 @@ def read_graph(project, path):
             access_fill.recognize(r, body)
             if body.calls and (body.prefix or body.barrier is None):
                 saved[key] = zlib.compress(raw, 1)
-            if access_capture.version(r) >= 10 and (access_text.candidate(r) or access_search.candidate(r)
-                                                    or body.post in ("aggregate", "record")):
+            if access_capture.version(r) >= 10 and (
+                    access_text.candidate(r) or access_search.candidate(r) or body.post in ("aggregate", "record")
+                    or body.function_stores or access_callback.candidate(r)):
                 returned[key] = saved.get(key) or zlib.compress(raw, 1)
             error_leaf = (access_capture.version(r) >= 9 and not body.calls and not body.barrier and
                           len(body.params) == 2 and body.params[1][1] == "error_set")
@@ -238,8 +239,11 @@ def compare_population(header, config, bodies, bound, scope):
         opaque = tuple(sorted(n["unknownCalls"] + [pc for pc, _ in n["missing"]]))
         expected[prior[k], calls, opaque] += 1
     for k, b in bodies.items():
-        calls = tuple(sorted((e.pc, current[e.target]) for e in b.calls if e.target in current))
-        opaque = tuple(sorted(e.pc for e in b.calls if e.target not in current))
+        # The independent compiler inventory describes the original
+        # indirect call. A proved dispatch never changes that evidence.
+        calls = tuple(sorted((e.pc, current[e.target]) for e in b.calls
+                             if e.target in current and e.pc not in b.dispatch))
+        opaque = tuple(sorted(e.pc for e in b.calls if e.target not in current or e.pc in b.dispatch))
         found[current[k], calls, opaque] += 1
     require(expected == found, f"population mismatch: {(expected-found).total()} missing and "
             f"{(found-expected).total()} extra or changed caller groups")
@@ -388,6 +392,7 @@ def report(bodies, bound, entries):
     result.update(access_relay.derive(bodies, active, records))
     result.update(access_text.derive(bodies, active))
     result.update(access_total.derive(bodies, active, bound))
+    result.update(access_callback.derive(bodies, active, bound, records))
     result.update(access_search.derive(bodies, active, result))
     if projections:
         result["controlBoundary"] = (
@@ -508,12 +513,19 @@ def verify(opts):
         population = compare_population(header, config, bodies, bound,
                                         json.loads(opts.against_scope.read_bytes(), object_pairs_hook=_object))
     data = report(bodies, bound, entries)
+    project_scope = None
+    if header and any(b.function_type is not None for b in bodies.values()):
+        project_scope = project, host, opts.target
+        data["projectInventory"] = access_project.inventory(project, header["revision"], bodies, data)
+        if opts.target == "evmc":
+            data["evmcMethods"] = access_project.evmc_methods(host, data, bodies)
     with tempfile.TemporaryDirectory(prefix="zag-access-") as work:
-        theorem = call_closure.verify(Path(work), opts.timeout, call_closure.bindings(data, bodies, entries))
+        groups = call_closure.bindings(data, bodies, entries, project_scope=project_scope)
+        theorem = call_closure.verify(Path(work), opts.timeout, groups)
     return dict(format="zag/air-access/1", status="conditional", complete=False, scope=header,
                 host=host, population=population, configuration=config,
                 boundary=boundary("constructedResults" in data or "directResults" in data, "taggedResults" in data,
-                                  "staticText" in data, "immediateReturns" in data),
+                                  "staticText" in data, "immediateReturns" in data or bool(data.get("receiverReturns"))),
                 induction=theorem, **data)
 
 
@@ -533,16 +545,17 @@ def run(opts, publish):
     else:
         c = data["counts"]["all"]
         print(f"Conditional typed accesses · {c['admitted']} of {c['bodies']} bodies · {c['open']} open")
-        print(f"Direct calls in admitted callers {c['admittedDirectSites']} · "
+        site_label = "Resolved" if data.get("resolvedDispatch") else "Direct"
+        print(f"{site_label} calls in admitted callers {c['admittedDirectSites']} · "
               f"with permission transfer {c['withPermissionTransfer']} · unresolved sites {c['unresolvedSites']}")
-        print(f"Additional direct sites before open effects · {c['prefixDirectSites']} · "
-              f"with permission transfer {c['prefixTransfers']} · remaining direct sites {c['openDirectSites']}")
+        print(f"Additional {site_label.lower()} sites before open effects · {c['prefixDirectSites']} · "
+              f"with permission transfer {c['prefixTransfers']} · remaining {site_label.lower()} sites {c['openDirectSites']}")
         if "directClosure" in data["counts"]:
             d = data["counts"]["directClosure"]
             bound = sum(v["status"] == "conditional typed accesses" for v in data["entries"].values())
             print(f"From exports · {d['admitted']} of {d['bodies']} reachable bodies · "
                   f"{d['admittedDirectSites']} complete-body and {d['prefixDirectSites']} prefix calls of "
-                  f"{d['directSites']} direct calls · {d['unresolvedSites']} unresolved")
+                  f"{d['directSites']} {site_label.lower()} calls · {d['unresolvedSites']} unresolved")
             print(f"Foreign entries with access requirements supplied · {bound} of {len(data['entries'])}")
         if "staticTables" in data or "guardCeilings" in data or "reducedIndices" in data:
             print(f"Immutable table reads · in admitted bodies {c.get('tableReads', 0)} · "
@@ -601,6 +614,30 @@ def run(opts, publish):
             print(f"Whole immediate AIR executions · {len(full)} bodies · "
                   f"{sum(e['id'] in full for e in data['entries'].values())} exports")
             print("  " + data["immediateBoundary"])
+        if "evmcMethods" in data:
+            methods = data["evmcMethods"]
+            for name, row in methods["methods"].items():
+                result = f" · returns {row['value']}" if "bodyProof" in row else ""
+                print(f"EVMC {name} · {row['status']}{result} · dispatch {row['dispatch']}")
+            print("  " + methods["boundary"])
+        if "projectInventory" in data:
+            coverage = data["projectInventory"]
+            possible = coverage["possibleClosure"]
+            print(f"Git inventory · {coverage['withBodies']} of {coverage['tracked']} Zig files have matching AIR · "
+                  f"{coverage['withoutBodies']} have none")
+            print(f"Exports plus stored addresses · {possible['admitted']} of {possible['bodies']} bodies · "
+                  f"{possible['openSites']} open resolved sites · {possible['unresolvedSites']} unresolved")
+            incoming = coverage["incoming"]["counts"]
+            print(f"Known calls into project code · {incoming['body']} in admitted bodies · "
+                  f"{incoming['prefix']} in prefixes · {incoming['open']} open")
+            print("  " + coverage["boundary"])
+        if "functionStores" in data:
+            methods = data["functionStores"]
+            print(f"Stored function addresses · {len(methods)} sites · "
+                  f"{len({x['target'] for x in methods})} distinct targets · "
+                  f"{len(data['receiverReturns'])} total receiver proofs · "
+                  f"{sum(x['checked'] for x in data['resolvedDispatch'])} checked indirect sites")
+            print("  " + data["callbackBoundary"])
         if "staticText" in data:
             print(f"Static NUL-terminated results · {len(data['staticText'])} bodies · "
                   f"{data['staticTextUses']} checked calls")

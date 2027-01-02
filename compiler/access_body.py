@@ -94,6 +94,10 @@ class Body:
     prefix: list = field(default_factory=list)
     control: bytes | None = None
     result_type: tuple = ()
+    function_type: int | None = None
+    convention: str | None = None
+    function_stores: tuple = ()
+    dispatch: dict = field(default_factory=dict)
     relay_exits: list = field(default_factory=list)
     relay_stores: list = field(default_factory=list)
     result_layout: list | None = None
@@ -259,6 +263,12 @@ def analyze(r, checksum, results=None, specialized=None, writers=None, *, select
     require(type(r["varargs"]) is bool, "invalid variadic flag")
     if r["varargs"]:
         b.stop(-1, "variadic function")
+    if schema >= 11:
+        from .access_callback import signatures, dispatch_site
+        b.function_type, b.convention, b.function_stores = signatures(r)
+    else:
+        require(not {"functionType", "callingConvention", "functionStores"}.intersection(r),
+                "unexpected function store metadata")
     if schema >= 10:
         access_text.validate(r)
     else:
@@ -301,6 +311,15 @@ def analyze(r, checksum, results=None, specialized=None, writers=None, *, select
     unsigned = set()
     reductions = {}
     constructors = {}
+    functions = {s[0]: s for s in b.function_stores}
+    # A materialized pointer fact can survive only this straight-line
+    # fragment. No call, control edge or unrelated write may intervene.
+    loaded_functions = {}
+    installed = {}
+    linear = (len(functions) == 1 and selected is None and
+              all(tab[i] and tab[i][0] in FIELDS | {"arg", "alloc", "load", "ptr_cast", "store",
+                                                    "store_safe", "call", "ret"} for i in main) and
+              sum(tab[i][0] == "call" for i in main) == 1)
 
     # Slots are keyed by their allocation and the exact typed subobject
     # path. Initializing a field does not initialize its enclosing struct.
@@ -463,6 +482,15 @@ def analyze(r, checksum, results=None, specialized=None, writers=None, *, select
             elif op in ("store", "store_safe"):
                 dst, src = node[1:]
                 ptr, val = ref(dst), ref(src)
+                installed.clear()
+                loaded_functions.clear()
+                fn = functions.get(pc)
+                if fn and ptr:
+                    require(ptr.ty == fn[5], "wrong function store pointer")
+                    if (linear and ptr.root >= 0 and single(params[ptr.root]) and len(ptr.path) == 1
+                            and integer(ptr.path[0]) and fn[4][3:] == (True, False, True)):
+                        installed[ptr] = fn
+                defined = valid(src) or fn is not None
                 if ptr and b.instantiations.get(src) == "forwarded":
                     b.relay_stores.append((pc, src, dst, ptr.root, ptr.path, ptr.ty[2]))
                 if ptr and b.instantiations.get(src) == "record":
@@ -477,7 +505,7 @@ def analyze(r, checksum, results=None, specialized=None, writers=None, *, select
                         # proof, even when made through another pointer.
                         b.fresh[ptr.root] = (slot, pc, ptr.ty[0])
                         b.events.append((pc, "declare", ptr.root))
-                    elif not valid(src):
+                    elif not defined:
                         b.stop(pc, "unproved stack initialization")
                     elif initialized.get(whole) is not None:
                         # A recovered pointer may never rely on an old spill.
@@ -487,7 +515,7 @@ def analyze(r, checksum, results=None, specialized=None, writers=None, *, select
                         initialized[(ptr.root, ptr.path)] = val if unique and not ptr.path else None
                         b.events.append((pc, "initialize", ptr.root))
                 else:
-                    demand(pc, STORE if valid(src) else WRITE, ptr)
+                    demand(pc, STORE if defined else WRITE, ptr)
                     if src == -2:
                         b.stop(pc, "undefined store")
             elif op in ("ret", "ret_safe"):
@@ -524,6 +552,8 @@ def analyze(r, checksum, results=None, specialized=None, writers=None, *, select
                     returns.append("scalar" if readable and scalar_result and view.ty[2] == result[0] else None)
                 elif readable:
                     ty = kind(node[2])
+                    if view in installed and installed[view][4] == ty:
+                        loaded_functions[pc] = (installed[view], view)
                     if ty[0] != view.ty[2]:
                         b.stop(pc, "load type mismatch")
                     values.add(pc)
@@ -825,7 +855,15 @@ def analyze(r, checksum, results=None, specialized=None, writers=None, *, select
                 require((target is None or integer(target)) and isinstance(argv, list), "invalid call edge")
                 if op == "call_always_tail":
                     b.stop(pc, "forced tail call")
-                if target is None:
+                if target is None and callee in loaded_functions and not b.barrier:
+                    (store, pointer, fn_id, sig, _, _), view = loaded_functions[callee]
+                    if dispatch_site(r, store, callee, pc) == (view.root, view.path[0], view.path[0]):
+                        target = fn_id
+                        b.dispatch[pc] = dict(store=store, load=callee, pointer=pointer, signature=sig,
+                                              root=view.root, field=view.path[0], target=target)
+                    else:
+                        b.stop(pc, "unproved callback slot")
+                elif target is None:
                     b.stop(pc, "indirect or foreign call")
                 else:
                     require(callee == -1, "conflicting direct call")

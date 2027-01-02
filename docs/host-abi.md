@@ -125,3 +125,20 @@ layout at runtime, registry lifetime management, internal allocation,
 cache preservation, worker scheduling or VM correctness. A Zig caller
 inside Guillotine must establish its own obligations even when it calls
 a function that is also exported.
+
+## Methods on a returned VM
+
+The EVMC [library receipt](air-access.md#both-guillotine-library-compilations)
+has an `evmcMethods` section. It matches slots 3 through 6 of the
+returned VM to `destroy`, `execute`, `get_capabilities` and `set_option`.
+Both factories have the same external policy. The alias forwards the
+first factory's result. The installation claims start with a live,
+writable success object and require defined writes to disjoint fields.
+
+On this build, `get_capabilities` returns 1 without reading the receiver
+or changing memory or the event trace. This theorem starts at valid AIR
+entry. A caller must still establish the ABI, the receiver's identity and
+lifetime and the current function in the slot. Zag leaves dispatch open.
+The remaining three method bodies, the allocation, the lifetime of the
+enclosing VM and the release callbacks remain open as well. These internal
+obligations cannot be discharged by assuming the host calls a named slot.
