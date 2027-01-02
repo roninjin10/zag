@@ -57,8 +57,10 @@ types, constant empty views, union tag and error-cast operands. V8 adds
 immutable slice operands at calls. V9 supplies local record layouts and
 empty optional fields in direct constructors. V10 identifies static text,
 exhaustive enum names, Boolean values and null exits. V11 records function
-types, calling conventions and typed function stores. V2 through V10 fixtures remain
-readable. Rebuild the patched compiler for new captures. Mixing projection
+types, calling conventions and typed function stores. V12 preserves the
+operand and ordinal of `field_parent_ptr`, the compiler's byte layouts
+for forward and inverse projections and the actual pointer alignments.
+V2 through V11 fixtures remain readable. Rebuild the patched compiler for new captures. Mixing projection
 versions in one graph is rejected.
 
 ## Read a constant table through a checked index
@@ -895,6 +897,69 @@ remains in each reported field after the ordered writes. The error exit
 returns null. `tableAliases` records direct forwarding. These facts depend
 on defined writes to a live object and grant no permission to call an
 installed function. See the [EVMC example](host-abi.md#methods-on-a-returned-vm).
+
+## Check an enclosing object at the call site
+
+```sh
+./zag check-access tests/parent-example --air tests/parent-example/air \
+  --record /tmp/parents.json
+./zag check-access tests/parent-hop --air tests/parent-hop/air \
+  --record /tmp/parent-hop.json
+./zag check-access tests/parent-cut --air tests/parent-cut/air \
+  --record /tmp/parent-cut.json
+```
+
+The [example](../tests/parent-example/src/root.zig) embeds a counter in a
+16-byte object at offset 8. The `read` function receives a pointer to the
+counter, uses `@fieldParentPtr`, then reads a different field of the
+object. A caller with only a valid counter cannot justify this read.
+
+| Function | What the caller must establish |
+| --- | --- |
+| `read` | This counter belongs to the specified live, readable object. |
+| `exact` | Reading the object is allowed. The argument is its counter field. |
+| `nested` | The wrapper is readable. Its object supplies the same field. |
+| `forward` | The exact caller's read requirement transfers again. |
+| `update` | The whole object permits an exclusive preserving update. |
+| `local` | The inverse consumes the exact field just projected. |
+| `unbound` | Open. No evidence ties the supplied counter to that field. |
+
+`parentRequirements` strengthens a formal's permission to cover the entire
+enclosing object, including separation from mutable arguments. Host
+permissions on the field never supply it. `parentCalls` records both
+proved and open callers. `localParents` checks direct inverse pairs.
+`openParents` lists other inverse operations. A `parentFactories` link
+pairs an installed method with the constructor's returned field. It
+requires the same live object at invocation and leaves dispatch open.
+
+The compiler supplies types, ordinal, offset, sizes and alignments. The
+[structural checker](../compiler/access_parent.py) binds the operand
+chain and checks that the parent alignment and field offset justify all
+intermediate alignments. A cast alone cannot supply that proof. The
+[Zag theorem](../lib/CallClosure.zag) compares both descriptors, proves
+the field fits inside the same address limit, recovers the base address
+by subtraction and transports an arbitrary permission on the original
+allocation token and base. An entry theorem describes a requirement.
+Only a matching caller or local pair supplies an independent projection.
+The allocation, its lifetime and the predicate itself are premises.
+
+The [second example](../tests/parent-hop/src/root.zig) checks offset
+zero, a pointer returned by a helper, a call through an installed method
+and two calls in open functions. In `branch` only the path reaching the
+read is covered. The call to external `finish` remains open. The
+[third example](../tests/parent-cut/src/root.zig) checks a local
+recovery after such a branch. Passing the field and its sibling through
+two parameters cannot establish separation for a parent-wide update.
+Passing a separate input leaves an explicit separation requirement.
+
+When a function unwraps an optional field via `orelse return`, a guarded
+requirement records the test, the sole continuing payload and the null
+exit. The null exit can include calls that remain open. The tag and join
+proofs apply only to the path reaching the inverse. See the
+[VM example](host-abi.md#methods-on-a-returned-vm).
+
+Regenerate each fixture from its `src` directory using the same isolated
+compiler command as the callback example, with fresh output paths.
 
 ## Look up every known caller
 

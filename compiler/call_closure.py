@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from . import access_callback, access_control, access_frame, access_relay, access_search, access_text, access_total
+from . import access_callback, access_control, access_frame, access_parent, access_relay, access_search, access_text, access_total
 from .access_fill import WIDTH as FILL_WIDTH
 from .capture import require
 from .comptime import plan_section
@@ -411,6 +411,11 @@ def check_population(data, bodies, entries):
         if k in active:
             require("open" not in row and encoded(row["requires"]) == encoded(active[k]),
                     "changed admission or requirements")
+            expected_transfers = [[e.pc, pos, e.actual[pos].root, mode]
+                                  for e in b.calls if e.pc not in b.scalar_sites
+                                  for pos, mode in sorted(active[e.target].items())]
+            require(encoded(row.get("transfers")) == encoded(expected_transfers),
+                    "changed call permission transfers")
         else:
             require("requires" not in row and encoded(row["open"]) == encoded(stopped[k]),
                     "changed open effect")
@@ -419,7 +424,7 @@ def check_population(data, bodies, entries):
     if entries is None:
         # Unit-level callers without a host policy must not supply roots.
         require(not data["entries"], "missing independent export bindings")
-        return
+        return projections
     roots = {}
     for name, (k, grant) in entries.items():
         if k not in active:
@@ -427,16 +432,19 @@ def check_population(data, bodies, entries):
             continue
         need = active[k]
         missing = {p: m for p, m in need.items()
-                   if p in bodies[k].minima or grant.get(p) != (WRITE if m == STORE else m)}
+                   if p in bodies[k].minima or (bodies[k].enclosing and p == bodies[k].enclosing["position"])
+                   or grant.get(p) != (WRITE if m == STORE else m)}
         verdict = "missing foreign premise" if missing else "conditional typed accesses"
         roots[name] = dict(id=k, status=verdict, missing=missing, supplied=grant, requires=need)
     require(encoded(roots) == encoded(data["entries"]), "changed export bindings")
+    return projections
 
 
 def bindings(data, bodies=None, entries=None, *, project_scope=None):
     """Independently reconstruct each renaming from the checked graph."""
+    projected = {}
     if bodies is not None:
-        check_population(data, bodies, entries)
+        projected = check_population(data, bodies, entries)
         immutable = []
         for k, caller in bodies.items():
             if not caller.immutable:
@@ -591,6 +599,7 @@ def bindings(data, bodies=None, entries=None, *, project_scope=None):
     result.update(access_text.bindings(data, bodies))
     result.update(access_total.bindings(data, bodies))
     result.update(access_callback.bindings(data, bodies))
+    result.update(access_parent.bindings(data, bodies, projected))
     if project_scope or "projectInventory" in data or "evmcMethods" in data:
         from . import access_project
         access_project.audit(data, bodies, project_scope)
@@ -729,6 +738,10 @@ def bindings(data, bodies=None, entries=None, *, project_scope=None):
             result[f"Layout{k}At{site}To{dst}"] = ("layout", factor, view["stride"])
     result.update(allocation_paths(data))
     result.update(storage)
+    # Keep the entire admitted record tied to AIR, including callers
+    # without any string, allocation or return-specific obligation.
+    if bodies is not None:
+        access_text.audit_dependencies(graph, bodies, data["conditionalBodies"])
     return result
 
 
@@ -829,6 +842,22 @@ def statement(rows):
             state = mk("both", app("LE.le", at, "i"), mk("both", skipped, mk("both", read, callers)))
             invariant = mk("all", app(app("i", "Nat")), mk("implies", app("LE.le", "i", pos), state))
             return mk("both", app("LE.le", pos, length), mk("all", args, invariant))
+        if kind == "embedding":
+            def descriptor(fields):
+                term = fields[7]
+                for f in reversed(fields[:7]):
+                    term = app("Prod.mk", f, term)
+                return term
+            relation = mk("implies", "Nat", mk("implies", "Nat", "Prop"))
+            args = app(app("token", "Nat"), app("base", "Nat"), app("limit", "Nat"), app("need", relation))
+            addr = app("HAdd.hAdd", "base", pos[3])
+            recovered = app("HSub.hSub", addr, length[3])
+            fits = app("LE.le", app("HAdd.hAdd", "base", pos[4]), "limit")
+            bound = app("LE.le", app("HAdd.hAdd", addr, pos[5]), "limit")
+            same = mk("implies", app("need", "token", "base"), app("need", "token", recovered))
+            effect = mk("both", bound, mk("both", mk("eq", recovered, "base"), same))
+            return mk("both", mk("eq", descriptor(pos), descriptor(length)),
+                      mk("all", args, mk("implies", fits, effect)))
         if kind == "installed":
             slot, writes = pos
             fn = mk("implies", "Nat", "Nat")
@@ -1214,6 +1243,12 @@ def instantiate(groups):
             if kind == "search":
                 require(all(type(v) is int and 0 <= v < 2**64 for v in (x, n)), "invalid search extent")
                 expr.append(f'searchAt("{label}",{i},{x},{n})')
+                continue
+            if kind == "embedding":
+                def descriptor(fields):
+                    require(len(fields) == 8 and all(access_text.word(v) for v in fields), "bad field descriptor")
+                    return ".{" + ",".join(map(str, fields)) + "}"
+                expr.append(f'recoverObject("{label}",{i},{descriptor(x)},{descriptor(n)})')
                 continue
             if kind == "installed":
                 slot, writes = x

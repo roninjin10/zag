@@ -142,3 +142,18 @@ lifetime and the current function in the slot. Zag leaves dispatch open.
 The remaining three method bodies, the allocation, the lifetime of the
 enclosing VM and the release callbacks remain open as well. These internal
 obligations cannot be discharged by assuming the host calls a named slot.
+
+V12 records the factory's projection of a 56-byte VM field at offset
+zero in a 96-byte parent on this build. The inverse projections in
+`destroy`, `execute` and `set_option` match that field. For each one,
+`parentFactories` checks the layout against the constructor separately.
+A caller must use the original live field. A copied table with identical
+function pointers cannot satisfy this condition. Host compliance and
+the internal lifetime of the containing object remain separate duties.
+
+In `guillotine_evmc_execute_with_code_hash`, the null receiver path
+returns early. `parentRequirements` records the branch and the unique
+value reaching the inverse. Kernel replay checks the tag and the join.
+This leaves the calls on the null path and the remainder of the wrapper
+subject to their own verification. The receipt gives no internal caller
+the host's promise of an original live receiver.

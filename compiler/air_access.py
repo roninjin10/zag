@@ -8,7 +8,7 @@ import tempfile
 import zlib
 
 from . import (access_allocation, access_callback, access_capture, access_control, access_fill, access_frame,
-               access_loan, access_project, access_relay, access_request, access_result, access_scalar, access_search,
+               access_loan, access_parent, access_project, access_relay, access_request, access_result, access_scalar, access_search,
                access_text, access_total, air_host, call_closure)
 from .access_body import analyze, READ, WRITE, STORE, counted
 from .access_evidence import metadata, postcondition, prefix_record, spans
@@ -131,7 +131,8 @@ def read_graph(project, path):
                 saved[key] = zlib.compress(raw, 1)
             if access_capture.version(r) >= 10 and (
                     access_text.candidate(r) or access_search.candidate(r) or body.post in ("aggregate", "record")
-                    or body.function_stores or access_callback.candidate(r)):
+                    or body.function_stores or access_callback.candidate(r) or body.inverses
+                    or any(e.projections for e in body.calls)):
                 returned[key] = saved.get(key) or zlib.compress(raw, 1)
             error_leaf = (access_capture.version(r) >= 9 and not body.calls and not body.barrier and
                           len(body.params) == 2 and body.params[1][1] == "error_set")
@@ -150,6 +151,9 @@ def read_graph(project, path):
     bound = {i for i, b in bodies.items() if files[b.source] == b.sha}
     require(bound, "no project source matches the capture")
     propagate_results(bodies, saved)
+    for key, stream in saved.items():
+        if any(e.projections for e in bodies[key].calls):
+            returned[key] = stream
     if any(b.relay_exits for b in bodies.values()):
         for key, stream in saved.items():
             b = bodies[key]
@@ -160,7 +164,10 @@ def read_graph(project, path):
     for key, stream in returned.items():
         bodies[key].returned = stream
     for key, stream in control.items():
-        bodies[key].control = stream
+        b = bodies[key]
+        b.control = stream
+        if any(e.target in bodies and bodies[e.target].enclosing for e in b.calls):
+            b.returned = stream
     for key, sites in uses.items():
         bodies[key].allocations = sites
     return header, bodies, config, bound
@@ -334,7 +341,8 @@ def report(bodies, bound, entries):
     for name, (k, permissions) in entries.items():
         if k in active:
             missing = {p: op for p, op in active[k].items()
-                       if p in bodies[k].minima or permissions.get(p) != (WRITE if op == STORE else op)}
+                       if p in bodies[k].minima or (bodies[k].enclosing and p == bodies[k].enclosing["position"])
+                       or permissions.get(p) != (WRITE if op == STORE else op)}
             status = "missing foreign premise" if missing else "conditional typed accesses"
             roots[name] = dict(id=k, status=status, missing=missing, supplied=permissions, requires=active[k])
         else:
@@ -393,6 +401,7 @@ def report(bodies, bound, entries):
     result.update(access_text.derive(bodies, active))
     result.update(access_total.derive(bodies, active, bound))
     result.update(access_callback.derive(bodies, active, bound, records))
+    result.update(access_parent.derive(bodies, result, projections))
     result.update(access_search.derive(bodies, active, result))
     if projections:
         result["controlBoundary"] = (
@@ -631,6 +640,13 @@ def run(opts, publish):
             print(f"Known calls into project code · {incoming['body']} in admitted bodies · "
                   f"{incoming['prefix']} in prefixes · {incoming['open']} open")
             print("  " + coverage["boundary"])
+        if "parentRequirements" in data:
+            sites = data["parentCalls"]
+            print(f"Enclosing objects · {len(data['parentRequirements'])} entry requirements · "
+                  f"{len(data['localParents'])} local recoveries · {len(data['openParents'])} open inverses")
+            print(f"Parent transfers · {sum('claim' in s for s in sites)} of {len(sites)} calls · "
+                  f"{len(data['parentFactories'])} conditional method links")
+            print("  " + data["parentBoundary"])
         if "functionStores" in data:
             methods = data["functionStores"]
             print(f"Stored function addresses · {len(methods)} sites · "

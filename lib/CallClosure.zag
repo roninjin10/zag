@@ -1244,3 +1244,43 @@ pub fn installedMethod(comptime label: []const u8, comptime id: usize, comptime 
         d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),
     };
 }
+
+// Both descriptors come from resolved AIR. Keeping the allocation token
+// separate from its numeric base prevents a change of object at the same
+// address. An arbitrary predicate on the enclosing object must already
+// hold for that token and base. An inner permission never implies it.
+pub const Embedding = [8]u64;
+
+fn descriptor(comptime e: Embedding) d.Term {
+    var value = d.term(e[7]);
+    for (0..7) |j| value = d.term(.{ "Prod.mk", e[6 - j], value });
+    return value;
+}
+
+pub fn recoverObject(comptime label: []const u8, comptime id: usize, comptime out: Embedding, comptime back: Embedding) [2]d.Decl {
+    const args = .{ .{ "token", "Nat" }, .{ "base", "Nat" }, .{ "limit", "Nat" }, .{ "need", relation } };
+    const addr = .{ "HAdd.hAdd", "base", out[3] };
+    const recovered = .{ "HSub.hSub", addr, back[3] };
+    const fits = .{ "LE.le", .{ "HAdd.hAdd", "base", out[4] }, "limit" };
+    const bound = .{ "LE.le", .{ "HAdd.hAdd", addr, out[5] }, "limit" };
+    const transfer = imp(.{ "need", "token", "base" }, .{ "need", "token", recovered });
+    const effect = d.both(bound, d.both(d.eq(recovered, "base"), transfer));
+    const goal = d.both(d.eq(descriptor(out), descriptor(back)), all(args, imp(fits, effect)));
+    const proof = d.seq(.{
+        d.unfold(label),
+        d.constructor,
+        d.refl,
+        d.intro(.{ "token", "base", "limit", "need", "fits" }),
+        d.constructor,
+        d.arithmetic,
+        d.constructor,
+        d.arithmetic,
+        d.simp(.{"Nat.add_sub_cancel"}, null),
+        d.intro(.{"granted"}),
+        d.exact("granted"),
+    });
+    return .{
+        d.define(label, .{}, "Prop", goal),
+        d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),
+    };
+}

@@ -296,6 +296,68 @@ fn accessArguments(w: *Writer, air: *const Air, visited: std.bit_set.Dynamic, zc
     try w.writeByte(']');
 }
 
+fn accessFieldPointer(ty: Type, zcu: *Zcu) bool {
+    const p = ty.ptrInfo(zcu);
+    return p.flags.size == .one and p.flags.address_space == .generic and
+        !p.flags.is_volatile and !p.flags.is_allowzero and p.flags.vector_index == .none and
+        p.packed_offset.host_size == 0 and p.packed_offset.bit_offset == 0 and ty.sentinel(zcu) == null;
+}
+
+// Record the compiler's actual layout at each forward and inverse
+// projection. An unmodelled field stays opaque. Neither a shared type nor
+// a matching address alone establishes the identity of an enclosing object.
+fn accessFields(w: *Writer, air: *const Air, visited: std.bit_set.Dynamic, zcu: *Zcu) Writer.Error!void {
+    const ip = &zcu.intern_pool;
+    try w.writeByte('[');
+    var comma = false;
+    for (air.instructions.items(.tag), 0..) |tag, pc| {
+        if (!visited.isSet(pc)) continue;
+        const data = air.instructions.items(.data)[pc];
+        const operand, const ordinal = switch (tag) {
+            .struct_field_ptr_index_0, .struct_field_ptr_index_1, .struct_field_ptr_index_2, .struct_field_ptr_index_3 => .{
+                data.ty_op.operand, @as(u32, @backingInt(tag) - @backingInt(Air.Inst.Tag.struct_field_ptr_index_0)),
+            },
+            .struct_field_ptr => blk: {
+                const f = air.extraData(Air.StructField, data.ty_pl.payload).data;
+                break :blk .{ f.struct_operand, f.field_index };
+            },
+            .field_parent_ptr => blk: {
+                const f = air.extraData(Air.FieldParentPtr, data.ty_pl.payload).data;
+                break :blk .{ f.field_ptr, f.field_index };
+            },
+            else => continue,
+        };
+        const inverse = tag == .field_parent_ptr;
+        const input = air.typeOf(operand, ip);
+        const result = air.typeOfIndex(@fromBackingInt(@intCast(pc)), ip);
+        const outer = if (inverse) result else input;
+        const inner = if (inverse) input else result;
+        if (outer.zigTypeTag(zcu) != .pointer or inner.zigTypeTag(zcu) != .pointer) continue;
+        if (!accessFieldPointer(outer, zcu) or !accessFieldPointer(inner, zcu)) continue;
+        const parent = outer.childType(zcu);
+        if (ip.indexToKey(parent.toIntern()) != .struct_type) continue;
+        const info = ip.loadStructType(parent.toIntern());
+        if (!info.want_layout or info.layout == .@"packed" or info.field_is_comptime_bits.len != 0 or
+            ordinal >= info.field_types.len) continue;
+        const child = inner.childType(zcu);
+        if (info.field_types.get(ip)[ordinal] != child.toIntern() or !child.hasRuntimeBits(zcu)) continue;
+        if (comma) try w.writeByte(',');
+        comma = true;
+        try w.print("[{d},", .{pc});
+        try accessRef(w, operand, zcu);
+        try w.print(",{},{d},", .{ inverse, ordinal });
+        try accessType(w, outer, zcu);
+        try w.writeByte(',');
+        try accessType(w, inner, zcu);
+        try w.print(",{d},{d},{d},{d},{d},{d},{d}]", .{
+            parent.structFieldOffset(ordinal, zcu),   parent.abiSize(zcu),                     child.abiSize(zcu),
+            parent.abiAlignment(zcu).toByteUnits().?, child.abiAlignment(zcu).toByteUnits().?, outer.ptrAlignment(zcu).toByteUnits().?,
+            inner.ptrAlignment(zcu).toByteUnits().?,
+        });
+    }
+    try w.writeByte(']');
+}
+
 // Function pointer assignments can publish new entry points without a
 // direct call. Retain only resolved, type-identical function addresses.
 // Never resolve an indirect call just because its signature matches.
@@ -358,6 +420,14 @@ fn writeInstruction(w: *Writer, air: *const Air, index: Air.Inst.Index, visited:
     }
     try json(w, @tagName(inst.tag));
     switch (inst.tag) {
+        .field_parent_ptr => {
+            const f = air.extraData(Air.FieldParentPtr, inst.data.ty_pl.payload).data;
+            try w.writeByte(',');
+            try accessRef(w, f.field_ptr, zcu);
+            try w.writeByte(',');
+            try accessType(w, air.typeOfIndex(index, ip), zcu);
+            try w.print(",{d}", .{f.field_index});
+        },
         .arg, .alloc, .ret_ptr => {
             try w.writeByte(',');
             try accessType(w, air.typeOfIndex(index, ip), zcu);

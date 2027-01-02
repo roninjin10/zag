@@ -1,0 +1,1 @@
+{"adapter":"5d77451c4865c4e8784941cb13247b1a406397d0edf53cd93db7057636760213","format":"zag/access-stream/1","revision":"2cf86f4ffcdb82a450870753c1ccde5cf079e673","roots":["evmc_c_api.evmc_create_guillotine","evmc_c_api.evmc_create_guillotine_evmc","evmc_c_api.guillotine_evmc_execute_with_code_hash"],"target":"evmc","zig":"0.17.1"}

@@ -79,6 +79,7 @@ class Edge:
     floors: tuple = ()
     literals: tuple = ()
     output: tuple | None = None
+    projections: dict | None = None
 
 
 @dataclass(slots=True)
@@ -98,6 +99,9 @@ class Body:
     convention: str | None = None
     function_stores: tuple = ()
     dispatch: dict = field(default_factory=dict)
+    enclosing: dict | None = None
+    inverses: tuple = ()
+    cancellations: dict = field(default_factory=dict)
     relay_exits: list = field(default_factory=list)
     relay_stores: list = field(default_factory=list)
     result_layout: list | None = None
@@ -263,6 +267,12 @@ def analyze(r, checksum, results=None, specialized=None, writers=None, *, select
     require(type(r["varargs"]) is bool, "invalid variadic flag")
     if r["varargs"]:
         b.stop(-1, "variadic function")
+    from . import access_parent
+    layouts = access_parent.layouts(r)
+    if schema >= 12:
+        b.inverses = tuple(pc for pc, n in enumerate(tab) if n and n[0] == "field_parent_ptr")
+    if layouts and b.inverses and not b.barrier:
+        b.enclosing = access_parent.receiver(r, layouts)
     if schema >= 11:
         from .access_callback import signatures, dispatch_site
         b.function_type, b.convention, b.function_stores = signatures(r)
@@ -567,9 +577,40 @@ def analyze(r, checksum, results=None, specialized=None, writers=None, *, select
                         saved = initialized[(view.root, ())]
                         if saved and saved.ty == ty:
                             origins[pc] = saved
+            elif op == "ptr_cast" and b.enclosing and pc == b.enclosing["cast"]:
+                # The additional alignment is supplied by the live parent,
+                # never by a pointer permission on the field in isolation.
+                if ref(node[1]) == Origin(b.enclosing["position"], b.enclosing["field"]):
+                    values.add(pc)
+                else:
+                    b.stop(pc, "missing field argument")
+            elif op == "field_parent_ptr" and b.enclosing and pc == b.enclosing["at"]:
+                # The parameter must denote a specific field of a live
+                # parent. All incoming edges must justify the larger region.
+                p = b.enclosing["position"]
+                guard = b.enclosing.get("guard")
+                ptr = ref(guard["block"] if guard else b.enclosing["source"])
+                expected = Origin(p, b.enclosing["field"])
+                if ptr != expected or not demand(pc, READ, ptr):
+                    b.stop(pc, "missing enclosing object")
+                else:
+                    origins[pc] = Origin(p, kind(node[2]), ("parent",))
+                    values.add(pc)
+            elif op == "field_parent_ptr" and (pair := access_parent.cancellation(tab, layouts, pc)):
+                ptr = ref(pair["base"])
+                field_ptr = ref(node[1])
+                layout, parent, child = layouts[node[1]]
+                if (not ptr or ptr.ty != parent or ptr.root < 0 or
+                        field_ptr != ptr.project(child, layout[2]) or not demand(pc, READ, ptr)):
+                    b.stop(pc, "unproved enclosing origin")
+                else:
+                    b.cancellations[pc] = pair
+                    origins[pc] = Origin(ptr.root, kind(node[2]), ptr.path)
+                    values.add(pc)
             elif op in FIELDS:
                 ptr, ty = ref(node[1]), kind(node[2])
-                if ptr and single(ptr.ty) and not ptr.ty[4] and single(ty) and not ty[4]:
+                aligned = pc in layouts and ptr and layouts[pc][1:] == (ptr.ty, ty)
+                if ptr and single(ptr.ty) and not ptr.ty[4] and (single(ty) or aligned) and not ty[4]:
                     if op == "struct_field_ptr":
                         key = node[3]
                         require(integer(key), "bad field")
@@ -881,6 +922,8 @@ def analyze(r, checksum, results=None, specialized=None, writers=None, *, select
                     ptr if ptr and (ptr.root >= 0 or ready(ptr)) else None
                     for p, ptr in enumerate(actual)), tuple(count_arg(k) for k in argv),
                     tuple(count_floor(ptr, bounded) for ptr in actual) if bounded else ()))
+                if layouts:
+                    b.calls[-1].projections = access_parent.projections(tab, layouts, argv, actual, origins)
                 if v7 and before_loop and not b.barrier and writers and target in writers:
                     # The call must immediately follow allocation and the
                     # undefined declaration. There is no intervening alias,
@@ -1048,6 +1091,9 @@ def analyze(r, checksum, results=None, specialized=None, writers=None, *, select
         if (mode == STORE and p >= 0 and single(params[p]) and not params[p][3] and not params[p][4]
                 and b.local == {p: STORE} and positions.get(tab[store][1]) == p):
             b.writer = (p, params[p][0], store)
+    if b.enclosing and isinstance(b.post, Origin):
+        # A child pointer postcondition cannot stand for the parent.
+        b.post = None
     b.calls.sort(key=lambda e: e.pc)
     b.instructions = len(seen)
     return b

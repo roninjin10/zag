@@ -9,7 +9,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from compiler import access_project, air_access, air_host as host, call_closure
+from compiler import access_parent, access_project, air_access, air_host as host, call_closure
 from compiler.air import digest
 from compiler.air_check import encoded
 from compiler.capture import Unsupported
@@ -45,6 +45,44 @@ class Host(unittest.TestCase):
         })
         modes = Counter(mode for e in self.entries if e["pointers"] for mode, _ in e["pointers"].values())
         self.assertEqual(modes, dict(read=74, write=17, borrow=42, callback=23, release=31))
+
+    def test_evmc_parent_contracts_and_optional_guard(self):
+        # Same seven bodies recaptured with layout facts. Older projections
+        # in evmc-methods must keep the inverse opaque.
+        base = ROOT / "tests/evmc-parent"
+        header = json.loads((base/"header.json").read_bytes())
+        _, b, _, bound = air_access.read_graph(PROJECT, base/"air")
+        entries = air_access.bind(PROJECT, header, b, bound, self.data, "evmc")
+        d = air_access.report(b, bound, entries)
+        self.assertEqual(d["conditionalBodies"], [1594])
+        self.assertEqual(d["openParents"], [])
+        required = d["parentRequirements"]
+        self.assertEqual(set(required), {1540, 1591, 1598, 740497})
+        desc = (1461, 1414, 0, 0, 96, 56, 8, 8)
+        self.assertTrue(all(m["layout"] == desc for m in required.values()))
+        self.assertEqual(required[740497]["guard"], dict(test=9, branch=14, block=8, value=10, exit=11, nullReturn=13))
+        self.assertEqual([(s["factory"], s["projection"], s["slot"], s["target"], s["at"], s["dispatch"])
+                          for s in d["parentFactories"]],
+                         [(1420, 38, 3, 1540, 1, "open"), (1420, 38, 4, 1591, 7, "open"),
+                          (1420, 38, 6, 1598, 3, "open")])
+        self.assertTrue(all("open" in d["records"][k] for k in required))
+        goals = call_closure.bindings(d, b, entries)
+        for s in d["parentFactories"]:
+            self.assertIn(s["installation"], goals)
+            self.assertEqual(goals[s["claim"]], ("embedding", desc, desc))
+        self.assertIn("ParentPresent740497", goals)
+        self.assertIn("ParentJoin740497", goals)
+        with tempfile.TemporaryDirectory() as home:
+            replay = call_closure.verify(Path(home), 120, goals)
+        self.assertEqual(replay["replay"], "kernel replay accepted 22")
+        for pc, idx, value in ((9, 1, 4), (10, 1, 4), (11, 2, 0), (13, 0, "br"),
+                               (14, 1, 19), (35, 1, 8)):
+            r = access_parent.capture(b[740497])
+            r["instructions"][pc][idx] = value
+            self.assertIsNone(access_parent.receiver(r, access_parent.layouts(r)))
+        d["parentFactories"][0]["dispatch"] = "proved"
+        with self.assertRaisesRegex(ValueError, "changed enclosing object evidence"):
+            call_closure.bindings(d, b, entries)
 
     def test_compiled_evmc_method_inventory(self):
         # Seven original records from one capture. This subset deliberately

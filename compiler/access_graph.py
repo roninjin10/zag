@@ -6,7 +6,7 @@ is intentionally absent here, including when a Zig call targets an export.
 """
 from collections import defaultdict, deque
 
-from . import access_scalar
+from . import access_parent, access_scalar
 from .access_body import READ, WRITE, STORE, UPDATE, merge, region, counted, fixed_span
 from .capture import require
 
@@ -59,6 +59,8 @@ def transfer(body, edge, callee, needs):
     """
     if len(edge.actual) != len(callee.params):
         return None, "argument count"
+    if callee.enclosing and not access_parent.supplies(edge, callee):
+        return None, "unproved enclosing object"
     if body.immutable and any(not immutable_slot(body, edge, callee, p, needs.get(p))
                               for p in range(len(edge.actual))):
         return None, "unproved immutable operand"
@@ -230,6 +232,8 @@ def audit_obligations(bodies, active, body, required, local, calls, end=None):
         require(e.target in active, "certificate is not closed under calls")
         callee = bodies[e.target]
         require(len(e.actual) == len(callee.params), "certificate arity mismatch")
+        if callee.enclosing:
+            require(access_parent.supplies(e, callee), "missing enclosing object at call")
         require(all(immutable_slot(body, e, callee, p, active[e.target].get(p))
                     for p in range(len(e.actual))), "missing immutable argument")
         groups = defaultdict(list)

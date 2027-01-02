@@ -75,6 +75,9 @@ pointer requires a separate proof.
 from a table write to a checked call, or [look up known callers](docs/air-access.md#look-up-every-known-caller)
 by target and AIR instruction. The project inventory also lists tracked
 Zig files that have no matching compiler output in that build.
+[Check an enclosing object](docs/air-access.md#check-an-enclosing-object-at-the-call-site)
+to see which callers can supply the parent permission required by
+`@fieldParentPtr`.
 
 For resolved interprocedural checks, [check-air](docs/air.md) compiles
 Guillotine’s nine upstream verification units unchanged. It checks the
