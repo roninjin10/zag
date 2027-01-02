@@ -749,3 +749,59 @@ pub fn allocationAt(comptime label: []const u8, comptime id: usize, comptime rul
         d.theorem(fmt("Zag.checked{d}", .{id}), d.claim(label, proof)),
     };
 }
+
+// Model one memcpy as a write of the source snapshot into a destination
+// interval. No bytes outside that interval change. The failure path
+// contains zero copy steps. Allocator effects precede this transition.
+fn copiedByte(comptime pos: anytype, comptime size: anytype) d.Term {
+    const inside = d.both(.{ "LE.le", "out", pos }, .{ "LT.lt", pos, .{ "HAdd.hAdd", "out", size } });
+    const src_addr = .{ "HAdd.hAdd", "input", .{ "HSub.hSub", pos, "out" } };
+    return d.choose(inside, .{ "mem", src_addr }, .{ "mem", pos });
+}
+
+pub fn duplicateAt(comptime label: []const u8, comptime id: usize, comptime source: u64, comptime read: u64, comptime payload: u64, comptime write: u64, comptime returned: u64, comptime stride: u64, comptime scale: u64) [2]d.Decl {
+    const args = .{ .{ "mem", imp("Nat", "Nat") }, .{ "input", "Nat" }, .{ "out", "Nat" }, .{ "sourceLen", "Nat" }, .{ "requestLen", "Nat" }, .{ "payloadLen", "Nat" } };
+    const size = .{ "Nat.mul", "payloadLen", stride };
+    const source_end = .{ "HAdd.hAdd", "input", .{ "Nat.mul", "sourceLen", stride } };
+    const allocated = .{ "Nat.mul", "requestLen", scale };
+    const end = .{ "HAdd.hAdd", "out", allocated };
+    const separate = .{ "Or", .{ "LE.le", source_end, "out" }, .{ "LE.le", end, "input" } };
+    const to = .{ "HAdd.hAdd", "out", "i" };
+    const from = .{ "HAdd.hAdd", "input", "i" };
+    const copied = d.eq(copiedByte(to, size), .{ "mem", from });
+    const stable = d.eq(copiedByte(from, size), .{ "mem", from });
+    const bounds = d.both(.{ "LT.lt", from, source_end }, .{ "LT.lt", to, end });
+    const inside = all(.{index}, imp(.{ "LT.lt", "i", size }, d.both(bounds, d.both(copied, stable))));
+    const other = .{ "Or", .{ "LT.lt", "i", "out" }, .{ "LE.le", end, "i" } };
+    const frame = all(.{index}, imp(other, d.eq(copiedByte("i", size), .{ "mem", "i" })));
+    const unchanged = all(.{index}, d.eq(copiedByte("i", 0), .{ "mem", "i" }));
+    const effect = d.both(unchanged, imp(separate, d.both(inside, frame)));
+    const transition = all(args, imp(d.eq("requestLen", "sourceLen"), imp(d.eq("payloadLen", "requestLen"), effect)));
+    const binding = d.both(d.eq(source, read), d.both(d.eq(payload, write), d.both(d.eq(payload, returned), d.eq(stride, scale))));
+    const proof = d.seq(.{
+        d.unfold(label),
+        d.constructor,
+        d.exact(.{ "And.intro", "rfl", .{ "And.intro", "rfl", .{ "And.intro", "rfl", "rfl" } } }),
+        d.intro(.{ "mem", "input", "out", "sourceLen", "requestLen", "payloadLen", "requested", "delivered" }),
+        d.rewrite(.{ "delivered", "requested" }),
+        d.constructor,
+        d.intro(.{"i"}),
+        d.split(d.arithmetic, d.refl),
+        d.intro(.{"separate"}),
+        d.constructor,
+        d.intro(.{ "i", "within" }),
+        d.constructor,
+        d.constructor,
+        d.arithmetic,
+        d.arithmetic,
+        d.constructor,
+        d.split(d.exact(.{ "congrArg", "mem", d.by(d.arithmetic) }), d.arithmetic),
+        d.split(d.arithmetic, d.refl),
+        d.intro(.{ "i", "other" }),
+        d.split(d.arithmetic, d.refl),
+    });
+    return .{
+        d.define(label, .{}, "Prop", d.both(binding, transition)),
+        d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),
+    };
+}

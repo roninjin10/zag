@@ -132,7 +132,7 @@ def derive(r, b):
 
 
 def recognize(r, b):
-    if r.get("schema") != "zag.air-access.v7" or r["varargs"] or not b.fresh:
+    if r.get("schema") not in {"zag.air-access.v7", "zag.air-access.v8"} or r["varargs"] or not b.fresh:
         return
     try:
         construction, events, fill = derive(r, b)

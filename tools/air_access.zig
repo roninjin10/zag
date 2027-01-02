@@ -177,6 +177,28 @@ fn accessEmpty(ref: Air.Inst.Ref, zcu: *Zcu) ?[3]u64 {
     return .{ @backingInt(slice.ptr), @backingInt(info.child), count };
 }
 
+// Retain the exact call operand separately from the generic opaque
+// reference marker. Only a validated immutable slice gets a descriptor.
+fn accessArguments(w: *Writer, air: *const Air, visited: std.bit_set.Dynamic, zcu: *Zcu) Writer.Error!void {
+    try w.writeByte('[');
+    var first = true;
+    for (air.instructions.items(.tag), 0..) |tag, pc| {
+        if (!visited.isSet(pc) or tag != .call) continue;
+        const call = air.unwrapCall(@fromBackingInt(@intCast(pc)));
+        for (call.args, 0..) |arg, i| {
+            const info = accessTable(arg, zcu) orelse continue;
+            if (!first) try w.writeByte(',');
+            first = false;
+            try w.print("[{d},{d},", .{ pc, i });
+            try accessType(w, air.typeOf(arg, &zcu.intern_pool), zcu);
+            try w.writeByte(',');
+            try json(w, info);
+            try w.writeByte(']');
+        }
+    }
+    try w.writeByte(']');
+}
+
 fn writeInstruction(w: *Writer, air: *const Air, index: Air.Inst.Index, visited: bool, zcu: *Zcu) Writer.Error!void {
     if (!visited) return w.writeAll(switch (air.instructions.get(@backingInt(index)).tag) {
         .call, .call_always_tail, .call_never_inline, .call_never_tail => "[\"opaque_call\"]",

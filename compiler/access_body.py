@@ -98,6 +98,7 @@ class Body:
     reduced_indices: dict = field(default_factory=dict)
     request: dict | None = None
     allocations: dict = field(default_factory=dict)
+    immutable: dict = field(default_factory=dict)
     loan: dict | None = None
     construction: dict | None = None
     direct_returns: list = field(default_factory=list)
@@ -201,10 +202,36 @@ def parameter_positions(tab, main, params):
     return left if left == right else None
 
 
+def immutable_arguments(r, tab):
+    """Bind an opaque constant to one call argument, never to all -1s."""
+    args = {}
+    require(len(tab) <= 2**32, "AIR index exceeds Zig u32")
+    items = r.get("immutableArguments")
+    require(isinstance(items, list), "missing immutable operand inventory")
+    for pc, p, desc, table in items:
+        require(integer(pc) and pc < len(tab) and integer(p) and tab[pc] and tab[pc][0] == "call"
+                and p < len(tab[pc][2]) and tab[pc][2][p] == -1 and (pc, p) not in args,
+                "unmatched immutable operand")
+        ty = kind(desc)
+        require(ty[1] == "slice" and ty[3:] == (True, False, True) and
+                isinstance(table, list) and len(table) == 6 and
+                all(integer(n) and n < 2**64 for n in table), "invalid immutable argument type")
+        ptr, child, size, capacity, stride, width = table
+        require(ty[2] == child and 0 < size <= capacity <= 65536 and 0 < stride and
+                stride * capacity <= width, "invalid immutable argument bounds")
+        # A distinct namespace after all possible private slots. This
+        # capability is used only at the call and can never be written.
+        require(ptr < 2**32, "invalid Zig pointer identity")
+        root = -(2**32)-1-ptr
+        args[pc, p] = (Origin(root, ty, ("immutable",)), tuple(table))
+    return args
+
+
 def analyze(r, checksum, results=None, specialized=None, writers=None):
     params = tuple(map(kind, r["parameters"]))
     result = kind(r["result"])
-    v7 = r.get("schema") == "zag.air-access.v7"
+    v8 = r.get("schema") == "zag.air-access.v8"
+    v7 = v8 or r.get("schema") == "zag.air-access.v7"
     v6 = v7 or r.get("schema") == "zag.air-access.v6"
     v4 = v6 or r.get("schema") in {"zag.air-access.v4", "zag.air-access.v5"}
     extended = v4 or r.get("schema") == "zag.air-access.v3"
@@ -224,6 +251,10 @@ def analyze(r, checksum, results=None, specialized=None, writers=None):
     require(type(r["varargs"]) is bool, "invalid variadic flag")
     if r["varargs"]:
         b.stop(-1, "variadic function")
+    if v8:
+        b.immutable = immutable_arguments(r, tab)
+    else:
+        require("immutableArguments" not in r, "unexpected immutable operands")
     stores = Counter()
     for i, inst in enumerate(tab):
         if inst is None:
@@ -747,11 +778,12 @@ def analyze(r, checksum, results=None, specialized=None, writers=None):
                 # Retain that premise across calls, even if a parameter has
                 # no memory demand. Includes SSA scalars and aggregate spills.
                 for p, arg in enumerate(argv):
-                    if not valid(arg):
+                    if not valid(arg) and (pc, p) not in b.immutable:
                         b.stop(pc, f"unproved by-value argument {p}")
                 b.calls.append(Edge(pc, target, tuple(
+                    b.immutable[pc, p][0] if (pc, p) in b.immutable else
                     ptr if ptr and (ptr.root >= 0 or ready(ptr)) else None
-                    for ptr in actual), tuple(count_arg(k) for k in argv),
+                    for p, ptr in enumerate(actual)), tuple(count_arg(k) for k in argv),
                     tuple(count_floor(ptr, bounded) for ptr in actual) if bounded else ()))
                 if v7 and before_loop and not b.barrier and writers and target in writers:
                     # The call must immediately follow allocation and the
@@ -787,7 +819,7 @@ def analyze(r, checksum, results=None, specialized=None, writers=None):
                     else:
                         p = post.root
                         base = edge.actual[p] if p < len(edge.actual) else None
-                        if base and base.ty == signature[p]:
+                        if base and base.ty == signature[p] and (pc, p) not in b.immutable:
                             origins[pc] = Origin(base.root, post.ty, base.path + post.path)
                             values.add(pc)
                             b.instantiations[pc] = origins[pc]

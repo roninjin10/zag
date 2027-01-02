@@ -228,6 +228,80 @@ def compare_population(header, config, bodies, bound, scope):
 
 
 
+def duplicate_input(body, edge, callee):
+    """Recognize a typed borrow of the exact caller count at the first call.
+
+    Keep these prerequisites separate from an admitted body. Its caller
+    must still discharge them. A prior open effect gives no such prefix.
+    """
+    if not body.prefix or body.prefix[0][0] is not edge or len(edge.actual) != 2:
+        return None
+    _, local, nevents, nbounds = body.prefix[0]
+    arg = edge.actual[1]
+    if (nbounds or not arg or arg.ty != callee.params[1] or not counted(body.params, arg.root)
+            or arg.path != (("span", arg.root+1),) or body.params[arg.root][4]
+            or local.get(arg.root) != READ or any(x != READ for x in local.values())):
+        return None
+    events = body.events[:nevents]
+    if (not any(mode == READ and root == arg.root for _, mode, root in events)
+            or any(mode not in (READ, "initialize") for _, mode, _ in events)
+            or any(body.params[p][1] == "many" and p != arg.root for p in local)):
+        return None
+    return dict(at=edge.pc, target=edge.target, root=arg.root, length=arg.path[0][1], input=body.params[arg.root],
+                view=arg.ty, requires=local, events=events)
+
+
+def immutable_inputs(bodies, result):
+    """One descriptor per direct edge and formal, including open sites."""
+    inputs = []
+    duplicates = {u["caller"]: u for u in result.get("allocationUses", []) if "duplicate" in u}
+    proven, pending, borrowed = [], [], {}
+    for k, b in bodies.items():
+        if not b.immutable and not duplicates:
+            continue
+        for edge in b.calls:
+            if edge.target not in bodies:
+                continue
+            pc = edge.pc
+            callee = bodies[edge.target]
+            if b.immutable:
+                for p in range(len(edge.actual)):
+                    item = b.immutable.get((pc, p))
+                    if item is None:
+                        continue
+                    origin, table = item
+                    require(len(edge.actual) == len(callee.params) and callee.params[p] == origin.ty
+                            and edge.actual[p] == origin, "unbound immutable argument signature")
+                    inputs.append((k, pc, edge.target, p, origin.root, origin.ty, callee.params[p], table))
+            if edge.target in duplicates:
+                copy = duplicates[edge.target]
+                view = result["requestedSlices"][copy["layout"]]
+                src = b.immutable.get((pc, 1))
+                if src and src[1][4] == view["stride"]:
+                    proven.append((k, pc, edge.target))
+                elif borrow := duplicate_input(b, edge, callee):
+                    borrowed[k] = borrow
+                else:
+                    pending.append((k, pc, edge.target))
+    if inputs:
+        result["immutableArguments"] = sorted(inputs)
+        result["immutableBoundary"] = (
+            "Only the exact argument on the listed call has a read-only view of defined scalar elements. "
+            "The compiler supplies its constant identity, alignment and backing object. The kernel checks "
+            "the view length, capacity, stride and storage size. Distinct identities need not be disjoint. "
+            "A source operand in an open caller does not close the call.")
+    if duplicates:
+        result.update(duplicateSources=sorted(proven), duplicateBorrows=borrowed, otherDuplicateCalls=sorted(pending))
+        result["duplicateBoundary"] = (
+            "The structural checker follows a slice length into allocation and a successful payload into "
+            "memcpy and return. Given readable input and a successful allocation of a fresh, live, aligned, "
+            "disjoint writable destination of the requested extent, the kernel checks the copy's logical "
+            "byte effects and frame starting after allocation. The copy step on failure changes no bytes. "
+            "Address fit, the equality of source, requested and delivered lengths across the ABI, "
+            "continued source validity and contents through the callback, storage and lifetime remain premises. "
+            "The proof assigns no defined value to padding. Counted borrows require the listed reads.")
+
+
 def report(bodies, bound, entries):
     active, stopped = solve(bodies)
     partial = prefixes(bodies, active)
@@ -467,6 +541,7 @@ def report(bodies, bound, entries):
             "undefined fill length on ordinary return. Scale is the literal factor in the caller. The zero-size "
             f"return value, {other}, allocator identity, callback safety, alignment, storage, "
             "lifetime and callers outside the matched path remain open. This grants no memory permissions.")
+    immutable_inputs(bodies, result)
     return result
 
 
@@ -563,6 +638,14 @@ def run(opts, publish):
             if "requestedSlices" in data:
                 print(f"Slice counts and ABI strides matched to requests · {len(data['requestedSlices'])}")
                 print("  " + data["sliceBoundary"])
+        if "immutableArguments" in data:
+            print(f"Immutable slice arguments · {len(data['immutableArguments'])}")
+            print("  " + data["immutableBoundary"])
+        if "duplicateSources" in data:
+            print(f"Allocation and copy · immutable inputs {len(data['duplicateSources'])} · "
+                  f"counted borrows {len(data['duplicateBorrows'])} · "
+                  f"source arguments open {len(data['otherDuplicateCalls'])}")
+            print("  " + data["duplicateBoundary"])
         if "allocationUses" in data:
             uses = data["allocationUses"]
             print(f"Allocation callers · checked result branches {len(uses)} · "

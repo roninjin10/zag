@@ -272,8 +272,79 @@ def allocation_paths(data):
     return groups
 
 
+def immutable_paths(data):
+    graph = data["records"]
+    static = {}
+    groups = {}
+    sites = {}
+    for k, pc, dst, p, root, ty, formal, table in data.get("immutableArguments", ()):
+        if k not in sites:
+            sites[k] = dict(graph[k]["calls"])
+        require((k, pc, p) not in static and sites[k].get(pc) == dst and dst in graph and
+                all(type(a) is int and 0 <= a < 2**32 for a in (pc, p, dst)) and
+                len(ty) == 6 and ty == formal and ty[1] == "slice" and ty[3:] == (True, False, True)
+                and len(table) == 6 and all(type(n) is int and 0 <= n < 2**64 for n in table),
+                "unbound immutable slice")
+        ptr, elem, size, cap, stride, width = table
+        require(ptr < 2**32 and root == -(2**32)-1-ptr and ty[2] == elem and 0 < size <= cap and
+                stride > 0 and stride * cap <= width, "wrong immutable storage")
+        static[k, pc, p] = (root, ty, table)
+        # Identical numerical facts share a proof, never a permission.
+        groups[f"Storage{size}In{cap}By{stride}Bytes{width}"] = ("table", (size, cap, stride), width)
+
+    copies = {}
+    for use in data.get("allocationUses", ()):
+        if "duplicate" not in use:
+            continue
+        k, dst = use["caller"], use["target"]
+        dup = use["duplicate"]
+        layout = data["requestedSlices"][use["layout"]]
+        scale = data["byteRequests"][layout["target"]]["caller"]["scale"]
+        require(k not in copies and use["kind"] == "try" and
+                not {"forward", "fill"}.intersection(use) and graph[k]["calls"] == [[use["at"], dst]]
+                and use["count"] == dup["count"] and use["receiver"] == dup["receiver"]
+                and dup["formal"][1:] == ["slice", layout["element"], True, False, True]
+                and dup["fromLen"][0] != dup["toLen"][0]
+                and dup["source"] == dup["read"] == dup["fromLen"][1]
+                and use["payload"] == dup["write"] == dup["returned"] == dup["toLen"][1],
+                "wrong slice duplication")
+        copies[k] = (tuple(dup["formal"]), layout["stride"])
+        ids = dup["source"], dup["read"], use["payload"], dup["write"], dup["returned"]
+        name = f"Duplicate{k}At{dup['copyAt']}From{use['at']}To{dst}"
+        groups[name] = ("duplicate", ids, (layout["stride"], scale))
+    borrowed = dict(data.get("duplicateBorrows", {}))
+    supported, pending = [], []
+    if copies:
+        for k, rec in graph.items():
+            for pc, dst in rec["calls"]:
+                if dst not in copies:
+                    continue
+                arg = static.get((k, pc, 1))
+                if arg and (arg[1], arg[2][4]) == copies[dst]:
+                    supported.append((k, pc, dst))
+                elif k in borrowed and pc == borrowed[k]["at"]:
+                    b = borrowed.pop(k)
+                    root, length, incoming, view = b["root"], b["length"], b["input"], b["view"]
+                    required = b["requires"]
+                    require(type(root) is int and root >= 0 and length == root + 1 and dst == b["target"]
+                            and incoming[1] == "many" and incoming[2] == view[2] and incoming[4:] == (False, True)
+                            and view == copies[dst][0] and not arg and required.get(root) == "read"
+                            and set(required.values()) == {"read"} and
+                            {i for _, mode, i in b["events"] if mode == "read" and i >= 0} == required.keys()
+                            and all(mode == "read" or (mode == "initialize" and i < 0)
+                                    for _, mode, i in b["events"]), "invalid copy source borrow")
+                    groups[f"Borrow{k}At{pc}To{dst}Span"] = ("count", root + 1, length)
+                    groups[f"Borrow{k}At{pc}To{dst}Read"] = [(2*root, MODES["read"], MODES["read"])]
+                else:
+                    pending.append((k, pc, dst))
+    require(not borrowed and sorted(supported) == data.get("duplicateSources", []) and
+            sorted(pending) == data.get("otherDuplicateCalls", []), "wrong duplication caller coverage")
+    return static, groups
+
+
 def bindings(data):
     """Independently reconstruct each renaming from the checked graph."""
+    static, storage = immutable_paths(data)
     graph = data["records"]
     result, spans = {}, {}
     direct_uses = direct_copies = 0
@@ -367,7 +438,11 @@ def bindings(data):
                     require(graph[target]["extents"][p] == p + 1 and body["extents"].get(root) == root + 1,
                             "missing extent relation")
                     spans[f"Count{k}At{pc}Arg{p}"] = ("count", root + 1, substitutions.pop((pc, p)))
-                if root < 0:
+                if root < -(2**32) or (k, pc, p) in static:
+                    require((k, pc, p) in static and static[k, pc, p][0] == root and
+                            need == "read" and pc not in outputs, "invalid immutable transfer")
+                    have, key = "read", -2*root-1
+                elif root < 0:
                     if need != "read":
                         writer = graph[target].get("wholeStore")
                         require(need == "preserving-store" and writer and pc in outputs and root in fresh,
@@ -531,6 +606,7 @@ def bindings(data):
             require(graph[k]["calls"] == [[site, dst]], "wrong typed request binding")
             result[f"Layout{k}At{site}To{dst}"] = ("layout", factor, view["stride"])
     result.update(allocation_paths(data))
+    result.update(storage)
     return result
 
 
@@ -583,6 +659,41 @@ def statement(rows):
 
     if isinstance(rows, tuple):
         kind, pos, length = rows
+        if kind == "duplicate":
+            source, read, payload, write, returned = pos
+            stride, scale = length
+            def add(x, y):
+                return app("HAdd.hAdd", x, y)
+
+            def post(address, size):
+                inside = mk("both", app("LE.le", "out", address), app("LT.lt", address, add("out", size)))
+                origin = add("input", app("HSub.hSub", address, "out"))
+                return mk("if", inside, app("mem", origin), app("mem", address))
+
+            params = app(app("mem", mk("implies", "Nat", "Nat")), app("input", "Nat"),
+                         app("out", "Nat"), app("sourceLen", "Nat"), app("requestLen", "Nat"),
+                         app("payloadLen", "Nat"))
+            size = app("Nat.mul", "payloadLen", stride)
+            source_end = add("input", app("Nat.mul", "sourceLen", stride))
+            end = add("out", app("Nat.mul", "requestLen", scale))
+            separate = app("Or", app("LE.le", source_end, "out"), app("LE.le", end, "input"))
+            to, src = add("out", "i"), add("input", "i")
+            same = mk("eq", post(to, size), app("mem", src))
+            stable = mk("eq", post(src, size), app("mem", src))
+            i = app(app("i", "Nat"))
+            bounds = mk("both", app("LT.lt", src, source_end), app("LT.lt", to, end))
+            effect = mk("both", bounds, mk("both", same, stable))
+            inside = mk("all", i, mk("implies", app("LT.lt", "i", size), effect))
+            other = app("Or", app("LT.lt", "i", "out"), app("LE.le", end, "i"))
+            frame = mk("all", i, mk("implies", other, mk("eq", post("i", size), app("mem", "i"))))
+            failure = mk("all", i, mk("eq", post("i", 0), app("mem", "i")))
+            postcondition = mk("both", failure, mk("implies", separate, mk("both", inside, frame)))
+            requested = mk("eq", "requestLen", "sourceLen")
+            delivered = mk("eq", "payloadLen", "requestLen")
+            outcome = mk("all", params, mk("implies", requested, mk("implies", delivered, postcondition)))
+            identity = mk("both", mk("eq", source, read), mk("both", mk("eq", payload, write),
+                          mk("both", mk("eq", payload, returned), mk("eq", stride, scale))))
+            return mk("both", identity, outcome)
         if kind == "allocation":
             if pos is None:
                 site = test = pay = error = "site"
@@ -807,6 +918,12 @@ def instantiate(groups):
     for i, (label, rows) in enumerate(groups.items(), start=len(CLAIMS)):
         if isinstance(rows, tuple):
             kind, x, n = rows
+            if kind == "duplicate":
+                require(len(x) == 5 and len(n) == 2 and min(n) > 0 and
+                        all(type(q) is int and 0 <= q < 2**64 for q in (*x, *n)), "invalid duplication")
+                bindings = ",".join(str(v) for v in (*x, *n))
+                expr.append(f'duplicateAt("{label}",{i},{bindings})')
+                continue
             if kind == "allocation":
                 if x is None:
                     require(allocation is None and n is None, "duplicate allocation rule")

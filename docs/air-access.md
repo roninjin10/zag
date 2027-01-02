@@ -53,8 +53,8 @@ opaque. V4 adds overflow operands, error payload sources, try inputs and
 constant error returns. V5 records the element stride on pointer addition
 and the layout of aggregate result slots. V6 retains immutable scalar array
 storage and operands of division and remainder. V7 adds struct constructor
-types, constant empty views, union tag and error-cast operands. V2 through V6 fixtures remain
-readable. Rebuild the patched compiler for new captures. Mixing projection
+types, constant empty views, union tag and error-cast operands. V8 adds
+immutable slice operands at calls. V2 through V7 fixtures remain readable. Rebuild the patched compiler for new captures. Mixing projection
 versions in one graph is rejected.
 
 ## Read a constant table through a checked index
@@ -552,6 +552,77 @@ A tag and a logical byte bound give no permission to access the storage.
 The final ABI conversion, the relationship of the observed tag to the
 allocator's response, allocation validity, lifetime, and later operations
 remain open. These claims do not increase the checked direct call count.
+
+## Check the source of a slice copy
+
+```sh
+./zag check-access tests/static-example --air tests/static-example/air \
+  --record /tmp/static.json
+```
+
+This [fixture](../tests/static-example/src/root.zig) calls the standard
+allocator's `dupe` function with five inputs. The checker establishes
+three immutable sources and one conditional borrow. The fifth call uses
+a count unrelated to the incoming span and stays open. Six of the 22
+bodies pass the typed access checks. Both duplication functions and
+their callers still need proofs about allocation. The two indirect
+calls in this fixture remain unresolved. Regenerate the fixture from its
+source directory using the V8 compiler, the first example's capture
+command, `-fstrip` and fresh caches.
+
+### Establish a read at a specific call
+
+For an immutable slice passed by value, V8 records its call site,
+argument index, type, pointer identity, element type, view length,
+array capacity, stride and backing byte size. The exporter requires a
+nonempty, zero-offset view starting at an immutable scalar array with
+defined elements. The capacity excludes any array sentinel. The storage
+size can include that sentinel. The [checker](../compiler/access_body.py)
+matches one descriptor to one operand. Unrelated operands with the
+same opaque constant marker acquire no permissions.
+
+At a resolved direct call, the argument must match the formal exactly.
+An origin key of `-2^32 - 1 - pointer_id` lies below the private slot
+range of `-2^32` through `-1`. A static origin permits a read only.
+It cannot supply a mutable slot or escape as a pointer summary. Different
+keys do not establish disjointness. The numerical theorem for a storage
+layout can be shared across calls. Every binding stays in
+`immutableArguments`, even if the containing caller is open.
+
+### Connect the source to the allocator and result
+
+The [body matcher](../compiler/access_allocation.py) requires the whole
+two-argument function. It tracks the source length through a private
+spill into an allocation and checks that failure immediately returns
+the propagated error. Success must copy from that same slice into the
+selected payload and return that payload. The allocation analysis
+independently checks the length passed to the byte request and used to
+build the successful view. Changing the allocator's slice length can
+therefore invalidate the copy proof even with the copy body unchanged.
+
+Each direct caller falls into one of three groups.
+
+| Receipt field | Established at this call | Remaining source obligation |
+| --- | --- | --- |
+| `duplicateSources` | Exact immutable operand and compatible stride | Compiler storage and layout facts |
+| `duplicateBorrows` | A first call forwards the original counted span at offset zero | Callers must transfer the listed reads, including this pointer and count |
+| `otherDuplicateCalls` | Direct call identity only | Source access still open |
+
+The [Zag proof](../lib/CallClosure.zag) quantifies source, request and
+returned lengths separately. Given the two length equalities and disjoint
+intervals, it proves the byte bounds, that the destination receives the
+source snapshot, that the source stays unchanged and that all memory
+outside the destination is preserved. A zero-byte copy changes nothing.
+On failure the structural check excludes a copy. The memory snapshot
+begins **after allocator effects**. To relate it to the original input,
+the allocator must preserve the input's lifetime, readability and contents.
+
+The byte model uses opaque values. For example, a `u24` can occupy four
+bytes in the array. Proving its element initialized gives no defined value
+to padding. Natural-number bounds still require real machine addresses
+and sizes to fit. The returned slice's ABI correspondence, alignment,
+writable disjoint storage, callback and lifetime obligations all remain
+explicit premises. The copy proof grants no heap authority.
 
 ## Both Guillotine library compilations
 

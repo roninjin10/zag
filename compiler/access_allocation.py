@@ -100,8 +100,37 @@ def wrapper(r, t, item):
     return dict(receiver=owner, count=count, payload=selected, wrap=out, end=end)
 
 
+def duplicate(r, t, item):
+    """Consume both the error exit and the whole successful copy."""
+    allocator, view = r["parameters"]
+    check(allocator[1] == "struct" and matches(view, [ANY, "slice", ANY, True, False, True])
+          and item["kind"] == "try" and r["result"][1] == "error_union")
+    seq = Sequence(t, r["body"])
+    owner = seq.take("arg", allocator, ANY)
+    source = seq.take("arg", view, ANY)
+    saved = seq.spill(owner, allocator[0])
+    descriptor = seq.spill(source, view[0])
+    receiver = seq.take("load", saved, allocator)
+    cell = seq.take("ptr_slice_len_ptr", descriptor, [ANY, "one", WORD[0], True, False, True])
+    length = seq.take("load", cell, WORD)
+    send = seq.take("call", item["target"], [receiver, length], -1)
+    check((send, receiver, length) == (item["at"], item["receiver"], item["count"]))
+    value = seq.take("try_cold" if seq.peek("try_cold") else "try", ANY, send)
+    check(value == item["payload"])
+    to_len = seq.take("slice_len", value, WORD)
+    from_len = seq.take("slice_len", source, WORD)
+    ptr = seq.take("slice_ptr", source, [ANY, "many", view[2], True, False, True])
+    move = seq.take("memcpy", value, ptr)
+    wrap = seq.take("wrap_errunion_payload", value, r["result"])
+    end = seq.take("ret", wrap)
+    seq.done()
+    return dict(formal=view, source=source, count=length, receiver=receiver,
+                fromLen=(from_len, t[from_len][1]), toLen=(to_len, t[to_len][1]), ptr=ptr, read=t[ptr][1], write=t[move][1], copyAt=move,
+                returned=t[wrap][1], end=end)
+
+
 def identify(r, body):
-    if (r["schema"] != "zag.air-access.v7" or r["varargs"] or
+    if (r["schema"] not in {"zag.air-access.v7", "zag.air-access.v8"} or r["varargs"] or
             not any(e.target is not None and len(e.actual) == 2 for e in body.calls)):
         return {}
     t = r["instructions"]
@@ -132,7 +161,10 @@ def identify(r, body):
             all(integer(t[p][2]) for p in r["body"][:2]) and t[r["body"][0]][2] < t[r["body"][1]][2]):
         item = next(iter(found.values()))
         try:
-            item["forward"] = wrapper(r, t, item)
+            if r["schema"] == "zag.air-access.v8" and len(body.params) == 2 and body.params[1][1] == "slice":
+                item["duplicate"] = duplicate(r, t, item)
+            else:
+                item["forward"] = wrapper(r, t, item)
         except (Different, TypeError, IndexError, ValueError):
             pass
     return found
@@ -162,6 +194,11 @@ def connect(bodies, layouts):
                 queue.append((k, root))
             else:
                 use.pop("forward", None)
+            if "duplicate" in use:
+                copy = use["duplicate"]
+                if (copy["formal"][2] != layouts[root]["element"] or
+                        bodies[k].params[0] != bodies[target].params[0]):
+                    del use["duplicate"]
             selected.append(use)
     if not selected and not pending:
         return {}

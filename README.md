@@ -58,7 +58,8 @@ These results cover a subset of typed accesses. For an example of a
 separate arithmetic guarantee, [trace an allocation request](docs/air-access.md#trace-an-allocation-request)
 through checked multiplication, overflow and null recovery. You can also
 [follow a result to its caller](docs/air-access.md#follow-an-allocation-result-to-the-caller)
-through `try`, `catch` and forwarding functions.
+through `try`, `catch` and forwarding functions. The [slice copy example](docs/air-access.md#check-the-source-of-a-slice-copy)
+connects a source argument to an allocation, a copy and its returned view.
 
 For resolved interprocedural checks, [check-air](docs/air.md) compiles
 Guillotine’s nine upstream verification units unchanged. It checks the

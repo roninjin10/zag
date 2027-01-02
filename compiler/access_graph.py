@@ -37,6 +37,18 @@ def whole_output(body, edge, callee, position, mode):
                 sum(1 for v in edge.actual if v and v.root == root) == 1)
 
 
+def immutable_slot(body, edge, callee, p, mode):
+    """Immutable argument IDs are separate from all u32 stack slots."""
+    actual = edge.actual[p]
+    info = body.immutable.get((edge.pc, p))
+    if info is None:
+        return actual is None or actual.root >= -(2**32)
+    ptr, facts = info
+    return (mode in (None, READ) and actual == ptr and ptr.ty == callee.params[p]
+            and ptr.ty[1] == "slice" and ptr.ty[3:] == (True, False, True)
+            and ptr.root == -(2**32)-1-facts[0] and ptr.path == ("immutable",))
+
+
 def transfer(body, edge, callee, needs):
     """Return the caller premises, or the reason the implication stays open.
 
@@ -47,6 +59,9 @@ def transfer(body, edge, callee, needs):
     """
     if len(edge.actual) != len(callee.params):
         return None, "argument count"
+    if body.immutable and any(not immutable_slot(body, edge, callee, p, needs.get(p))
+                              for p in range(len(edge.actual))):
+        return None, "unproved immutable operand"
     incoming = {}
     for i, mode in needs.items():
         param = callee.params[i]
@@ -61,6 +76,10 @@ def transfer(body, edge, callee, needs):
             elif (not counted(callee.params, i) or not counted(body.params, k) or actual.path
                     or len(edge.counts) != len(edge.actual) or edge.counts[i+1] != k+1):
                 return None, "unproved count substitution " + str(i)
+        if k < -(2**32):
+            if not immutable_slot(body, edge, callee, i, mode):
+                return None, "unproved immutable argument"
+            continue
         if k < 0:
             if mode != READ and not whole_output(body, edge, callee, i, mode):
                 return None, "mutable stack argument"
@@ -211,6 +230,8 @@ def audit_obligations(bodies, active, body, required, local, calls, end=None):
         require(e.target in active, "certificate is not closed under calls")
         callee = bodies[e.target]
         require(len(e.actual) == len(callee.params), "certificate arity mismatch")
+        require(all(immutable_slot(body, e, callee, p, active[e.target].get(p))
+                    for p in range(len(e.actual))), "missing immutable argument")
         groups = defaultdict(list)
         for p, mode in active[e.target].items():
             ptr = e.actual[p]
@@ -228,7 +249,9 @@ def audit_obligations(bodies, active, body, required, local, calls, end=None):
                 require(not ptr.path and counted(callee.params, p) and counted(body.params, ptr.root)
                         and len(e.counts) == len(e.actual) and e.counts[p+1] == ptr.root+1,
                         "counted parameter does not forward the same count")
-            if ptr.root < 0:
+            if ptr.root < -(2**32):
+                require(mode == READ and (e.pc, p) in body.immutable, "unverified immutable read")
+            elif ptr.root < 0:
                 if mode != READ:
                     require(whole_output(body, e, callee, p, mode) and
                             (e.pc, "initialize-call", ptr.root) in body.events[:limit],
