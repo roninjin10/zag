@@ -1284,3 +1284,58 @@ pub fn recoverObject(comptime label: []const u8, comptime id: usize, comptime ou
         d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),
     };
 }
+
+// A runtime guard constrains a pointer field of this particular receiver.
+// The invariant carries authority on the enclosing allocation, including
+// its generation, independently of the address bits stored in the field.
+// No instance of the invariant is introduced by the guard itself.
+pub fn guardedParent(comptime label: []const u8, comptime id: usize, comptime flag: Embedding, comptime link: Embedding, comptime parent: Embedding) [2]d.Decl {
+    const unary = imp("Nat", "Nat");
+    const binary = imp("Nat", unary);
+    const args = .{
+        .{ "slot", "Nat" },     .{ "load", unary },    .{ "test", relation },
+        .{ "address", binary }, .{ "token", binary },  .{ "base", "Nat" },
+        .{ "limit", "Nat" },    .{ "need", relation },
+    };
+    const receiver = .{ "load", "slot" };
+    const selected = .{ "test", receiver, flag[3] };
+    const addr = .{ "address", receiver, link[3] };
+    const token = .{ "token", receiver, link[3] };
+    const source = d.eq(addr, .{ "HAdd.hAdd", "base", parent[3] });
+    const fits = .{ "LE.le", .{ "HAdd.hAdd", "base", parent[4] }, "limit" };
+    const invariant = imp(selected, d.both(source, d.both(fits, .{ "need", token, "base" })));
+    const result = .{ "HSub.hSub", addr, parent[3] };
+    const inside = .{ "LE.le", .{ "HAdd.hAdd", addr, parent[5] }, "limit" };
+    const span = .{ "LE.le", .{ "HAdd.hAdd", "start", "width" }, parent[4] };
+    const finish = .{ "HAdd.hAdd", .{ "HAdd.hAdd", result, "start" }, "width" };
+    const subrange = all(.{ .{ "start", "Nat" }, .{ "width", "Nat" } }, imp(span, .{ "LE.le", finish, "limit" }));
+    const recovered = d.both(d.eq(result, "base"), d.both(.{ "need", token, result }, subrange));
+    const step = all(args, imp(invariant, imp(selected, d.both(inside, recovered))));
+    const validFlag = .{ "LE.le", .{ "HAdd.hAdd", flag[3], flag[5] }, flag[4] };
+    const validLink = .{ "LE.le", .{ "HAdd.hAdd", link[3], link[5] }, flag[4] };
+    const goal = d.both(validFlag, d.both(validLink, step));
+    const proof = d.seq(.{
+        d.unfold(label),
+        d.constructor,
+        d.arithmetic,
+        d.constructor,
+        d.arithmetic,
+        d.intro(.{ "slot", "load", "test", "address", "token", "base", "limit", "need", "inv", "selected" }),
+        d.lemma("valid", d.claim(d.both(source, d.both(fits, .{ "need", token, "base" })), d.exact(.{ "inv", "selected" }))),
+        d.rewrite(.{"valid.1"}),
+        d.lemma("room", d.claim(fits, d.exact("valid.2.1"))),
+        d.constructor,
+        d.arithmetic,
+        d.constructor,
+        d.arithmetic,
+        d.constructor,
+        d.simp(.{"Nat.add_sub_cancel"}, null),
+        d.exact("valid.2.2"),
+        d.intro(.{ "start", "width", "span" }),
+        d.arithmetic,
+    });
+    return .{
+        d.define(label, .{}, "Prop", goal),
+        d.theorem(@import("std").fmt.comptimePrint("Zag.checked{d}", .{id}), d.claim(label, proof)),
+    };
+}

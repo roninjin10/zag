@@ -961,6 +961,66 @@ proofs apply only to the path reaching the inverse. See the
 Regenerate each fixture from its `src` directory using the same isolated
 compiler command as the callback example, with fresh output paths.
 
+## Trace a guarded pointer
+
+```sh
+./zag check-access tests/guard-example --air tests/guard-example/air \
+  --record /tmp/guard.json
+```
+
+The [fixture](../tests/guard-example/src/root.zig) has two callers that
+test a flag and follow a link on the same receiver. One calls `owner`
+directly. The other goes through `maybe`, which can return early.
+The structural checker replays the prefix through the call, confirms
+that it only reads through the formal and that the exact same SSA
+argument reaches `owner`. It binds the slot, the true branch, the two
+field projections and the exact target. A test on a different receiver,
+an intervening call or a missing guard leaves the site open.
+
+The proof obligation on each receiver is precise. If its flag is true,
+its link must point to the designated field of a live readable parent.
+A live initialized slot, the receiver, the parent permission, the
+allocation identity and the borrow generation must remain valid through
+the selected accesses. Other argument values must be defined. The
+[Zag proof](../lib/CallClosure.zag) derives the parent address and
+transports the permission for that token. It proves bounds on every
+subrange of the recovered object. Additional goals prove separation of
+the guard and link, and of the embedded object and the sibling field
+read after the call. Identical layouts share a universal proof.
+[Replay](../compiler/access_route.py) reconstructs the complete list
+of matching calls and the complementary list from the AIR.
+
+| Receipt field | What it records |
+| --- | --- |
+| `inverseReturns` | A complete inverse returning the enclosing pointer, conditional on entry permission |
+| `forwardedParents` | A formal that still requires the enclosing object at entry |
+| `guardedParents` | A conditional implication for each true arm, including the exact spill and read when matched |
+| `otherParentRoutes` | Remaining calls to these targets with no such implication |
+
+These tables leave the ordinary caller verdicts intact. A guard does
+not prove its own invariant. In particular, the constructor, every
+relevant update, and the lifetime of the parent still need proofs.
+The result confers no write permission. Run the fixture capture command
+above with `-fstrip` from `tests/guard-example/src` to reproduce the AIR.
+
+### Check the original Guillotine instructions
+
+```sh
+./zag check-access "$GUILLOTINE" --air tests/evmc-guard/air
+```
+
+This is a three-body extract of the pinned EVMC compilation below.
+`get_u256_evm` calls `Reservation.commit` at instruction 143. Inside
+`commit`, the first argument is forwarded to `Reservation.of` at
+instruction 15. A second path calls `of` directly at instruction 194
+and loads `dirty` at instruction 200. The eight-byte read ends at byte
+40 of the 40-byte reservation. The proof requires the `reserved` flag
+to imply the correct origin of `buffer_ptr`. The fixture has no host
+grants. Only `of` has a conditional whole-body result. To regenerate
+this extract, select records 134767, 38302 and 38372 by the suffix of
+`name` from the V12 EVMC stream and save each original JSON line with
+the SHA-256 of its UTF-8 name as the filename, followed by `.json`.
+
 ## Look up every known caller
 
 Each pinned library receipt includes a `projectInventory` built from Git

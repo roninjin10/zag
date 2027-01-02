@@ -46,6 +46,32 @@ class Host(unittest.TestCase):
         modes = Counter(mode for e in self.entries if e["pointers"] for mode, _ in e["pointers"].values())
         self.assertEqual(modes, dict(read=74, write=17, borrow=42, callback=23, release=31))
 
+    def test_evmc_route_at_both_levels(self):
+        # Unmodified get_u256_evm, Reservation.commit and Reservation.of
+        # from the same production capture. No export policy grants here.
+        _, b, _, bound = air_access.read_graph(PROJECT, ROOT / "tests/evmc-guard/air")
+        self.assertEqual(bound, {134767, 38302, 38372})
+        d = air_access.report(b, bound, {})
+        self.assertEqual(d["conditionalBodies"], [38372])
+        self.assertEqual(list(d["forwardedParents"]), [38302])
+        self.assertEqual(d["forwardedParents"][38302]["at"], 15)
+        self.assertEqual(d["forwardedParents"][38302]["target"], 38372)
+        self.assertEqual(d["otherParentRoutes"], [])
+        self.assertEqual([(s["caller"], s["at"], s["target"], s["inverse"], s["argument"])
+                          for s in d["guardedParents"]],
+                         [(134767, 143, 38302, 38372, 142), (134767, 194, 38372, 38372, 193)])
+        self.assertTrue(all(s["obligation"] == "open receiver invariant" for s in d["guardedParents"]))
+        read = d["guardedParents"][1]["read"]
+        self.assertEqual(read["load"], 200)
+        self.assertEqual(read["layout"], (6503, 15, 2, 32, 40, 8, 8, 8))
+        groups = call_closure.bindings(d, b)
+        label = "Guard2625Field3Link5Parent6503Field0"
+        self.assertEqual(groups[label+"Apart"], ("fieldPair", (16, 24, 29, 30), 32))
+        self.assertEqual(groups[label+"Read2Apart"], ("fieldPair", (0, 24, 32, 40), 40))
+        with tempfile.TemporaryDirectory() as folder:
+            result = call_closure.verify(Path(folder), 120, groups)
+        self.assertEqual(result["replay"], "kernel replay accepted 9")
+
     def test_evmc_parent_contracts_and_optional_guard(self):
         # Same seven bodies recaptured with layout facts. Older projections
         # in evmc-methods must keep the inverse opaque.

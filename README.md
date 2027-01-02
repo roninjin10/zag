@@ -77,7 +77,9 @@ by target and AIR instruction. The project inventory also lists tracked
 Zig files that have no matching compiler output in that build.
 [Check an enclosing object](docs/air-access.md#check-an-enclosing-object-at-the-call-site)
 to see which callers can supply the parent permission required by
-`@fieldParentPtr`.
+`@fieldParentPtr`. [Trace a guarded pointer](docs/air-access.md#trace-a-guarded-pointer)
+through a second function and see which receiver invariant still needs
+a proof.
 
 For resolved interprocedural checks, [check-air](docs/air.md) compiles
 Guillotine’s nine upstream verification units unchanged. It checks the

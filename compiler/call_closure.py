@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from . import access_callback, access_control, access_frame, access_parent, access_relay, access_search, access_text, access_total
+from . import access_callback, access_control, access_frame, access_parent, access_route, access_relay, access_search, access_text, access_total
 from .access_fill import WIDTH as FILL_WIDTH
 from .capture import require
 from .comptime import plan_section
@@ -600,6 +600,7 @@ def bindings(data, bodies=None, entries=None, *, project_scope=None):
     result.update(access_total.bindings(data, bodies))
     result.update(access_callback.bindings(data, bodies))
     result.update(access_parent.bindings(data, bodies, projected))
+    result.update(access_route.bindings(data, bodies))
     if project_scope or "projectInventory" in data or "evmcMethods" in data:
         from . import access_project
         access_project.audit(data, bodies, project_scope)
@@ -842,6 +843,31 @@ def statement(rows):
             state = mk("both", app("LE.le", at, "i"), mk("both", skipped, mk("both", read, callers)))
             invariant = mk("all", app(app("i", "Nat")), mk("implies", app("LE.le", "i", pos), state))
             return mk("both", app("LE.le", pos, length), mk("all", args, invariant))
+        if kind == "guardedParent":
+            flag, link = pos
+            unary = mk("implies", "Nat", "Nat")
+            binary = mk("implies", "Nat", unary)
+            relation = mk("implies", "Nat", mk("implies", "Nat", "Prop"))
+            args = app(app("slot", "Nat"), app("load", unary), app("test", relation), app("address", binary),
+                       app("token", binary), app("base", "Nat"), app("limit", "Nat"), app("need", relation))
+            receiver = app("load", "slot")
+            selected = app("test", receiver, flag[3])
+            addr = app("address", receiver, link[3])
+            token = app("token", receiver, link[3])
+            source = mk("eq", addr, app("HAdd.hAdd", "base", length[3]))
+            fits = app("LE.le", app("HAdd.hAdd", "base", length[4]), "limit")
+            inv = mk("implies", selected, mk("both", source, mk("both", fits, app("need", token, "base"))))
+            result = app("HSub.hSub", addr, length[3])
+            inside = app("LE.le", app("HAdd.hAdd", addr, length[5]), "limit")
+            span = app("LE.le", app("HAdd.hAdd", "start", "width"), length[4])
+            finish = app("HAdd.hAdd", app("HAdd.hAdd", result, "start"), "width")
+            subrange = mk("all", app(app("start", "Nat"), app("width", "Nat")),
+                          mk("implies", span, app("LE.le", finish, "limit")))
+            recovered = mk("both", mk("eq", result, "base"), mk("both", app("need", token, result), subrange))
+            step = mk("all", args, mk("implies", inv, mk("implies", selected, mk("both", inside, recovered))))
+            guard = app("LE.le", app("HAdd.hAdd", flag[3], flag[5]), flag[4])
+            field = app("LE.le", app("HAdd.hAdd", link[3], link[5]), flag[4])
+            return mk("both", guard, mk("both", field, step))
         if kind == "embedding":
             def descriptor(fields):
                 term = fields[7]
@@ -1244,11 +1270,15 @@ def instantiate(groups):
                 require(all(type(v) is int and 0 <= v < 2**64 for v in (x, n)), "invalid search extent")
                 expr.append(f'searchAt("{label}",{i},{x},{n})')
                 continue
-            if kind == "embedding":
+            if kind in ("embedding", "guardedParent"):
                 def descriptor(fields):
                     require(len(fields) == 8 and all(access_text.word(v) for v in fields), "bad field descriptor")
                     return ".{" + ",".join(map(str, fields)) + "}"
-                expr.append(f'recoverObject("{label}",{i},{descriptor(x)},{descriptor(n)})')
+                if kind == "guardedParent":
+                    flag, link = map(descriptor, x)
+                    expr.append(f'guardedParent("{label}",{i},{flag},{link},{descriptor(n)})')
+                else:
+                    expr.append(f'recoverObject("{label}",{i},{descriptor(x)},{descriptor(n)})')
                 continue
             if kind == "installed":
                 slot, writes = x

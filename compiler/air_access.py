@@ -8,7 +8,7 @@ import tempfile
 import zlib
 
 from . import (access_allocation, access_callback, access_capture, access_control, access_fill, access_frame,
-               access_loan, access_parent, access_project, access_relay, access_request, access_result, access_scalar, access_search,
+               access_loan, access_parent, access_route, access_project, access_relay, access_request, access_result, access_scalar, access_search,
                access_text, access_total, air_host, call_closure)
 from .access_body import analyze, READ, WRITE, STORE, counted
 from .access_evidence import metadata, postcondition, prefix_record, spans
@@ -152,7 +152,7 @@ def read_graph(project, path):
     require(bound, "no project source matches the capture")
     propagate_results(bodies, saved)
     for key, stream in saved.items():
-        if any(e.projections for e in bodies[key].calls):
+        if any(e.projections or (e.target in bodies and bodies[e.target].enclosing) for e in bodies[key].calls):
             returned[key] = stream
     if any(b.relay_exits for b in bodies.values()):
         for key, stream in saved.items():
@@ -402,6 +402,7 @@ def report(bodies, bound, entries):
     result.update(access_total.derive(bodies, active, bound))
     result.update(access_callback.derive(bodies, active, bound, records))
     result.update(access_parent.derive(bodies, result, projections))
+    result.update(access_route.derive(bodies, result))
     result.update(access_search.derive(bodies, active, result))
     if projections:
         result["controlBoundary"] = (
@@ -647,6 +648,13 @@ def run(opts, publish):
             print(f"Parent transfers · {sum('claim' in s for s in sites)} of {len(sites)} calls · "
                   f"{len(data['parentFactories'])} conditional method links")
             print("  " + data["parentBoundary"])
+        if "inverseReturns" in data:
+            routes = data["guardedParents"]
+            print(f"Enclosing routes · {len(data['inverseReturns'])} exact returns · "
+                  f"{len(data['forwardedParents'])} forwarded premises · {len(routes)} conditional guards · "
+                  f"{sum('read' in s for s in routes)} subsequent reads · "
+                  f"{len(data['otherParentRoutes'])} other calls")
+            print("  " + data["routeBoundary"])
         if "functionStores" in data:
             methods = data["functionStores"]
             print(f"Stored function addresses · {len(methods)} sites · "
